@@ -1,0 +1,172 @@
+/*
+ * Copyright (C) 2026 Marcus Hirt
+ *
+ * This software is free:
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions
+ * are met:
+ *
+ * 1. Redistributions of source code must retain the above copyright
+ *    notice, this list of conditions and the following disclaimer.
+ * 2. Redistributions in binary form must reproduce the above copyright
+ *    notice, this list of conditions and the following disclaimer in the
+ *    documentation and/or other materials provided with the distribution.
+ * 3. The name of the author may not be used to endorse or promote products
+ *    derived from this software without specific prior written permission.
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE AUTHOR ``AS IS'' AND ANY EXPRESSED OR
+ * IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES
+ * OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED.
+ * IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY DIRECT, INDIRECT,
+ * INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT
+ * NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+ * DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+ * THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+ * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF
+ * THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ */
+package se.hirt.mcp.tigerteam;
+
+import io.quarkus.runtime.Quarkus;
+import io.quarkus.runtime.annotations.QuarkusMain;
+
+import java.io.IOException;
+import java.net.InetSocketAddress;
+import java.net.ServerSocket;
+import java.util.Map;
+import java.util.Properties;
+import java.util.function.IntPredicate;
+
+/**
+ * Zero-configuration entrypoint for {@code tigerteam-mcp-server}.
+ * <p>
+ * Allows the exact same binary or uber-jar to run with <b>zero flags or environment variables</b>
+ * in every deployment topology while honoring any explicit user overrides:
+ * <ul>
+ * <li><b>Interactive terminal ({@code System.console() != null}):</b> runs as an HTTP Hub +
+ * Operator Web Console with console logging enabled and STDIO disabled.</li>
+ * <li><b>Harness-spawned pipe ({@code System.console() == null}):</b> automatically enables MCP
+ * STDIO transport and disables stdout console logging so stdout remains pure JSON-RPC.</li>
+ * <li><b>Multi-instance same-machine launch:</b> the first node claims default port {@code 8089};
+ * subsequent zero-config instances detect {@code 8089} is busy and automatically bind ephemeral
+ * port {@code 0}, attaching to the Hub as hot-standby Spokes without {@code BindException}.</li>
+ * </ul>
+ */
+@QuarkusMain
+public final class TigerTeamMain {
+
+	public static final int DEFAULT_HTTP_PORT = 8089;
+
+	TigerTeamMain() {
+	}
+
+	public static void main(String[] args) {
+		applyZeroConfigBootstrap(args, System.console() != null, System.getenv(), System.getProperties(),
+				TigerTeamMain::isTcpPortAvailable);
+		Quarkus.run(args);
+	}
+
+	static void applyZeroConfigBootstrap(
+		String[] args, boolean hasConsole, Map<String, String> env, Properties sysProps,
+		IntPredicate portAvailability) {
+		if (args != null) {
+			for (String arg : args) {
+				if (arg == null) {
+					continue;
+				}
+				if ("--stdio".equals(arg)) {
+					sysProps.setProperty("quarkus.mcp.server.stdio.enabled", "true");
+					if (!hasExplicitConsoleLogSetting(env, sysProps)) {
+						sysProps.setProperty("quarkus.log.console.enabled", "false");
+					}
+				} else if ("--http-only".equals(arg) || "--daemon".equals(arg)) {
+					sysProps.setProperty("quarkus.mcp.server.stdio.enabled", "false");
+					if (!hasExplicitConsoleLogSetting(env, sysProps)) {
+						sysProps.setProperty("quarkus.log.console.enabled", "true");
+					}
+				} else if (arg.startsWith("--port=")) {
+					sysProps.setProperty("quarkus.http.port", arg.substring("--port=".length()).trim());
+				} else if (arg.startsWith("--host=")) {
+					sysProps.setProperty("quarkus.http.host", arg.substring("--host=".length()).trim());
+				} else if (arg.startsWith("--hub=")) {
+					sysProps.setProperty("tigerteam.hub-url", arg.substring("--hub=".length()).trim());
+				} else if (arg.startsWith("--data-dir=")) {
+					sysProps.setProperty("tigerteam.data-dir", arg.substring("--data-dir=".length()).trim());
+				} else if (arg.startsWith("--auth-token=")) {
+					sysProps.setProperty("tigerteam.auth-token", arg.substring("--auth-token=".length()).trim());
+				} else if (arg.startsWith("--operator-token=")) {
+					sysProps.setProperty("tigerteam.operator-token",
+							arg.substring("--operator-token=".length()).trim());
+				} else if (arg.startsWith("--lan-port=")) {
+					sysProps.setProperty("tigerteam.lan-port", arg.substring("--lan-port=".length()).trim());
+				} else if ("--no-lan".equals(arg)) {
+					sysProps.setProperty("tigerteam.lan-enabled", "false");
+				}
+			}
+		}
+
+		// 1. Auto-detect STDIO vs standalone HTTP daemon if user didn't explicitly configure STDIO
+		if (!hasExplicitStdioSetting(env, sysProps)) {
+			boolean enableStdio = !hasConsole;
+			sysProps.setProperty("quarkus.mcp.server.stdio.enabled", Boolean.toString(enableStdio));
+			if (!hasExplicitConsoleLogSetting(env, sysProps)) {
+				sysProps.setProperty("quarkus.log.console.enabled", Boolean.toString(!enableStdio));
+			}
+		} else if ("true".equalsIgnoreCase(resolveStdioSetting(env, sysProps))
+				&& !hasExplicitConsoleLogSetting(env, sysProps)) {
+			// Whenever STDIO is enabled without an explicit console-log override, keep stdout clean for JSON-RPC.
+			sysProps.setProperty("quarkus.log.console.enabled", "false");
+		}
+
+		// 2. Auto-select HTTP port: bind 8089 if free; fall back to ephemeral port 0 if 8089 is already bound
+		if (!hasExplicitHttpPortSetting(env, sysProps)) {
+			int port = portAvailability.test(DEFAULT_HTTP_PORT) ? DEFAULT_HTTP_PORT : 0;
+			sysProps.setProperty("quarkus.http.port", Integer.toString(port));
+		}
+	}
+
+	static boolean isTcpPortAvailable(int port) {
+		try (ServerSocket socket = new ServerSocket()) {
+			socket.setReuseAddress(false);
+			socket.bind(new InetSocketAddress("127.0.0.1", port));
+			return true;
+		} catch (IOException e) {
+			return false;
+		}
+	}
+
+	private static boolean hasExplicitStdioSetting(Map<String, String> env, Properties sysProps) {
+		return nonBlank(sysProps.getProperty("quarkus.mcp.server.stdio.enabled"))
+				|| nonBlank(env.get("TIGERTEAM_STDIO_ENABLED"))
+				|| nonBlank(env.get("QUARKUS_MCP_SERVER_STDIO_ENABLED"));
+	}
+
+	private static String resolveStdioSetting(Map<String, String> env, Properties sysProps) {
+		String sys = sysProps.getProperty("quarkus.mcp.server.stdio.enabled");
+		if (nonBlank(sys)) {
+			return sys.trim();
+		}
+		String tigerTeamEnv = env.get("TIGERTEAM_STDIO_ENABLED");
+		if (nonBlank(tigerTeamEnv)) {
+			return tigerTeamEnv.trim();
+		}
+		String qEnv = env.get("QUARKUS_MCP_SERVER_STDIO_ENABLED");
+		return nonBlank(qEnv) ? qEnv.trim() : "false";
+	}
+
+	private static boolean hasExplicitConsoleLogSetting(Map<String, String> env, Properties sysProps) {
+		return nonBlank(sysProps.getProperty("quarkus.log.console.enabled"))
+				|| nonBlank(env.get("TIGERTEAM_LOG_CONSOLE_ENABLED"))
+				|| nonBlank(env.get("QUARKUS_LOG_CONSOLE_ENABLED"));
+	}
+
+	private static boolean hasExplicitHttpPortSetting(Map<String, String> env, Properties sysProps) {
+		return nonBlank(sysProps.getProperty("quarkus.http.port")) || nonBlank(env.get("TIGERTEAM_PORT"))
+				|| nonBlank(env.get("QUARKUS_HTTP_PORT"));
+	}
+
+	private static boolean nonBlank(String s) {
+		return s != null && !s.isBlank();
+	}
+}

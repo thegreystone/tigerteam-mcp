@@ -1,0 +1,740 @@
+/*
+ * Copyright (C) 2026 Marcus Hirt
+ *
+ * This software is free:
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions
+ * are met:
+ *
+ * 1. Redistributions of source code must retain the above copyright
+ *    notice, this list of conditions and the following disclaimer.
+ * 2. Redistributions in binary form must reproduce the above copyright
+ *    notice, this list of conditions and the following disclaimer in the
+ *    documentation and/or other materials provided with the distribution.
+ * 3. The name of the author may not be used to endorse or promote products
+ *    derived from this software without specific prior written permission.
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE AUTHOR ``AS IS'' AND ANY EXPRESSED OR
+ * IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES
+ * OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED.
+ * IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY DIRECT, INDIRECT,
+ * INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT
+ * NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+ * DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+ * THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+ * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF
+ * THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ */
+package se.hirt.mcp.tigerteam;
+
+import io.quarkus.runtime.annotations.RegisterForReflection;
+import org.jboss.logging.Logger;
+
+import java.io.ByteArrayOutputStream;
+import java.io.DataOutputStream;
+import java.io.IOException;
+import java.net.DatagramPacket;
+import java.net.Inet4Address;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.MulticastSocket;
+import java.net.NetworkInterface;
+import java.net.StandardSocketOptions;
+import java.nio.charset.StandardCharsets;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.Collections;
+import java.util.Enumeration;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Objects;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.function.Consumer;
+
+/**
+ * Zero-dependency RFC 6762 Multicast DNS + RFC 6763 DNS-SD advertiser and browser for
+ * {@code _tigerteam-mcp._tcp.local.}.
+ * <p>
+ * Speaks standard DNS wire format ({@code PTR}, {@code SRV}, {@code TXT}, and {@code A} records,
+ * plus {@code TTL=0} goodbye announcements) across all multicast-capable IPv4 network interfaces so
+ * participants on the same machine or across machines on a LAN (Windows, Linux, macOS) discover the
+ * active {@code tigerteam-mcp} Hub automatically — and {@code dns-sd -B _tigerteam-mcp._tcp} /
+ * {@code avahi-browse -r _tigerteam-mcp._tcp} see it natively.
+ */
+public final class TigerTeamMdnsService implements AutoCloseable {
+
+	private static final Logger LOG = Logger.getLogger(TigerTeamMdnsService.class);
+
+	public static final String SERVICE_TYPE = "_tigerteam-mcp._tcp.local.";
+
+	static final int TYPE_A = 1;
+	static final int TYPE_PTR = 12;
+	static final int TYPE_TXT = 16;
+	static final int TYPE_SRV = 33;
+	static final int TYPE_ANY = 255;
+
+	static final int CLASS_IN = 1;
+	static final int CLASS_IN_CACHE_FLUSH = 0x8001;
+	static final int FLAGS_QUERY = 0x0000;
+	static final int FLAGS_RESPONSE_AA = 0x8400;
+	static final int DEFAULT_TTL_SECONDS = 120;
+
+	@RegisterForReflection
+	public record DiscoveredPeer(String nodeId, String role, long epoch, long lastSeq, String host, int port,
+			String baseUrl, String os, String arch, int ttlSeconds, boolean goodbye, Instant seenAt) {
+		public boolean isExpired(Instant now) {
+			return goodbye || now.isAfter(seenAt.plusSeconds(Math.max(5, ttlSeconds)));
+		}
+	}
+
+	@RegisterForReflection
+	public record AdvertisedHub(String nodeId, String hostLabel, String scheme, int httpPort, long epoch, long lastSeq,
+			String os, String arch, boolean authRequired) {
+
+		public AdvertisedHub(String nodeId, String hostLabel, int httpPort, long epoch, long lastSeq, String os,
+				String arch, boolean authRequired) {
+			this(nodeId, hostLabel, "http", httpPort, epoch, lastSeq, os, arch, authRequired);
+		}
+	}
+
+	private final InetAddress multicastGroup;
+	private final int port;
+	private final boolean includeLoopback;
+	private final List<BoundInterface> sockets = new ArrayList<>();
+	private final List<Thread> receiverThreads = new ArrayList<>();
+	private final Map<String, DiscoveredPeer> peersByNodeId = new ConcurrentHashMap<>();
+	private final Map<String, Integer> peerInterfacePriority = new ConcurrentHashMap<>();
+	private final Map<String, CopyOnWriteArrayList<String>> candidateUrlsByNodeId = new ConcurrentHashMap<>();
+	private final List<Consumer<DiscoveredPeer>> peerListeners = new CopyOnWriteArrayList<>();
+
+	private volatile boolean running;
+	private volatile AdvertisedHub advertisedHub;
+
+	public TigerTeamMdnsService(String groupAddress, int port, boolean includeLoopback) throws IOException {
+		this.multicastGroup = InetAddress.getByName(groupAddress);
+		this.port = port;
+		this.includeLoopback = includeLoopback;
+	}
+
+	public void addPeerListener(Consumer<DiscoveredPeer> listener) {
+		peerListeners.add(Objects.requireNonNull(listener, "listener"));
+	}
+
+	public synchronized void start() throws IOException {
+		if (running) {
+			return;
+		}
+		List<NicAddress> nics = discoverEligibleInterfaces(includeLoopback);
+		if (nics.isEmpty()) {
+			LOG.warn("No multicast-capable IPv4 network interfaces found for mDNS");
+			return;
+		}
+		InetSocketAddress groupSockAddr = new InetSocketAddress(multicastGroup, port);
+		for (NicAddress nic : nics) {
+			try {
+				MulticastSocket sock = new MulticastSocket(null);
+				sock.setReuseAddress(true);
+				sock.bind(new InetSocketAddress(port));
+				sock.setOption(StandardSocketOptions.IP_MULTICAST_TTL, 255);
+				sock.setOption(StandardSocketOptions.IP_MULTICAST_LOOP, true);
+				sock.setOption(StandardSocketOptions.IP_MULTICAST_IF, nic.networkInterface());
+				sock.joinGroup(groupSockAddr, nic.networkInterface());
+				BoundInterface bound = new BoundInterface(nic.networkInterface(), nic.ipv4(), sock, nic.priority());
+				sockets.add(bound);
+			} catch (IOException e) {
+				LOG.debugf("Skipping mDNS bind on interface %s (%s): %s", nic.networkInterface().getName(),
+						nic.ipv4().getHostAddress(), e.getMessage());
+			}
+		}
+		if (sockets.isEmpty()) {
+			throw new IOException("Could not bind mDNS MulticastSocket on port " + port + " across any interface");
+		}
+
+		running = true;
+		for (BoundInterface bound : sockets) {
+			Thread t = new Thread(() -> receiveLoop(bound), "tigerteam-mdns-rx-" + bound.networkInterface().getName());
+			t.setDaemon(true);
+			receiverThreads.add(t);
+			t.start();
+		}
+	}
+
+	public void setAdvertisedHub(AdvertisedHub hub) {
+		this.advertisedHub = hub;
+		if (hub != null && running) {
+			announceNow();
+		}
+	}
+
+	public void clearAdvertisedHubAndSendGoodbye() {
+		AdvertisedHub prev = this.advertisedHub;
+		this.advertisedHub = null;
+		if (prev != null && running) {
+			sendAnnouncementPackets(prev, 0);
+		}
+	}
+
+	public void announceNow() {
+		AdvertisedHub hub = this.advertisedHub;
+		if (hub != null && running) {
+			sendAnnouncementPackets(hub, DEFAULT_TTL_SECONDS);
+		}
+	}
+
+	public void sendDiscoveryQuery() {
+		if (!running) {
+			return;
+		}
+		byte[] packet = encodePtrQueryPacket(SERVICE_TYPE);
+		for (BoundInterface bound : sockets) {
+			try {
+				DatagramPacket dp = new DatagramPacket(packet, packet.length, multicastGroup, port);
+				bound.socket().send(dp);
+			} catch (IOException e) {
+				LOG.debugf("mDNS query send failed on %s: %s", bound.networkInterface().getName(), e.getMessage());
+			}
+		}
+	}
+
+	public Collection<DiscoveredPeer> discoveredPeers() {
+		Instant now = Instant.now();
+		peersByNodeId.entrySet().removeIf(e -> {
+			boolean expired = e.getValue().isExpired(now);
+			if (expired) {
+				peerInterfacePriority.remove(e.getKey());
+				candidateUrlsByNodeId.remove(e.getKey());
+			}
+			return expired;
+		});
+		return List.copyOf(peersByNodeId.values());
+	}
+
+	public List<String> candidateUrlsFor(DiscoveredPeer peer) {
+		if (peer == null) {
+			return List.of();
+		}
+		CopyOnWriteArrayList<String> urls = candidateUrlsByNodeId.get(peer.nodeId());
+		if (urls == null || urls.isEmpty()) {
+			return List.of(peer.baseUrl());
+		}
+		List<String> ordered = new ArrayList<>(urls.size() + 1);
+		ordered.add(peer.baseUrl());
+		for (String u : urls) {
+			if (!ordered.contains(u)) {
+				ordered.add(u);
+			}
+		}
+		return ordered;
+	}
+
+	public String preferredLanHostAddress() {
+		for (BoundInterface b : sockets) {
+			if (!b.ipv4().isLoopbackAddress()) {
+				return b.ipv4().getHostAddress();
+			}
+		}
+		return "127.0.0.1";
+	}
+
+	@Override
+	public synchronized void close() {
+		if (!running) {
+			return;
+		}
+		clearAdvertisedHubAndSendGoodbye();
+		running = false;
+		InetSocketAddress groupSockAddr = new InetSocketAddress(multicastGroup, port);
+		for (BoundInterface bound : sockets) {
+			try {
+				bound.socket().leaveGroup(groupSockAddr, bound.networkInterface());
+			} catch (IOException ignored) {
+			}
+			bound.socket().close();
+		}
+		sockets.clear();
+		for (Thread t : receiverThreads) {
+			t.interrupt();
+		}
+		receiverThreads.clear();
+	}
+
+	private void sendAnnouncementPackets(AdvertisedHub hub, int ttlSeconds) {
+		for (BoundInterface bound : sockets) {
+			try {
+				byte[] pkt = encodeAnnouncementPacket(hub, bound.ipv4(), ttlSeconds);
+				DatagramPacket dp = new DatagramPacket(pkt, pkt.length, multicastGroup, port);
+				bound.socket().send(dp);
+			} catch (IOException e) {
+				LOG.debugf("mDNS announce send failed on %s: %s", bound.networkInterface().getName(), e.getMessage());
+			}
+		}
+	}
+
+	private void receiveLoop(BoundInterface bound) {
+		byte[] buf = new byte[4096];
+		while (running && !bound.socket().isClosed()) {
+			try {
+				DatagramPacket packet = new DatagramPacket(buf, buf.length);
+				bound.socket().receive(packet);
+				handleIncomingPacket(bound, packet.getData(), packet.getOffset(), packet.getLength(),
+						packet.getAddress());
+			} catch (IOException e) {
+				if (running && !bound.socket().isClosed()) {
+					LOG.debugf("mDNS receive error on %s: %s", bound.networkInterface().getName(), e.getMessage());
+				}
+			} catch (Exception e) {
+				LOG.debug("Ignoring malformed mDNS packet", e);
+			}
+		}
+	}
+
+	private void handleIncomingPacket(
+		BoundInterface bound, byte[] data, int offset, int length, InetAddress senderAddress) {
+		DecodedMdnsPacket parsed = decodePacket(data, offset, length, senderAddress);
+		if (parsed == null) {
+			return;
+		}
+		if (parsed.queriesTigerTeamService()) {
+			AdvertisedHub hub = this.advertisedHub;
+			if (hub != null && running) {
+				try {
+					byte[] resp = encodeAnnouncementPacket(hub, bound.ipv4(), DEFAULT_TTL_SECONDS);
+					bound.socket().send(new DatagramPacket(resp, resp.length, multicastGroup, port));
+				} catch (IOException ignored) {
+				}
+			}
+		}
+		for (DiscoveredPeer peer : parsed.discoveredPeers()) {
+			AdvertisedHub self = this.advertisedHub;
+			if (self != null && self.nodeId().equals(peer.nodeId())) {
+				continue;
+			}
+			if (peer.goodbye()) {
+				peersByNodeId.remove(peer.nodeId());
+				peerInterfacePriority.remove(peer.nodeId());
+				candidateUrlsByNodeId.remove(peer.nodeId());
+			} else {
+				candidateUrlsByNodeId.computeIfAbsent(peer.nodeId(), k -> new CopyOnWriteArrayList<>())
+						.addIfAbsent(peer.baseUrl());
+				DiscoveredPeer prev = peersByNodeId.get(peer.nodeId());
+				int prevPrio = peerInterfacePriority.getOrDefault(peer.nodeId(), Integer.MAX_VALUE);
+				boolean shouldReplace = prev == null || prev.isExpired(Instant.now()) || peer.epoch() > prev.epoch()
+						|| (peer.epoch() == prev.epoch() && bound.priority() <= prevPrio);
+				if (shouldReplace) {
+					peersByNodeId.put(peer.nodeId(), peer);
+					peerInterfacePriority.put(peer.nodeId(), bound.priority());
+				}
+			}
+			for (Consumer<DiscoveredPeer> listener : peerListeners) {
+				try {
+					listener.accept(peer);
+				} catch (Exception e) {
+					LOG.debug("mDNS peer listener threw", e);
+				}
+			}
+		}
+	}
+
+	// ── Pure RFC 1035 / 6762 / 6763 DNS Wire Codec (package-private for deterministic unit tests) ──
+
+	static byte[] encodePtrQueryPacket(String serviceType) {
+		try {
+			ByteArrayOutputStream baos = new ByteArrayOutputStream(128);
+			DataOutputStream out = new DataOutputStream(baos);
+			out.writeShort(0); // ID = 0 per RFC 6762
+			out.writeShort(FLAGS_QUERY); // Standard mDNS query
+			out.writeShort(1); // QDCOUNT = 1
+			out.writeShort(0); // ANCOUNT
+			out.writeShort(0); // NSCOUNT
+			out.writeShort(0); // ARCOUNT
+
+			writeDomainName(out, serviceType);
+			out.writeShort(TYPE_PTR);
+			out.writeShort(CLASS_IN);
+			out.flush();
+			return baos.toByteArray();
+		} catch (IOException e) {
+			throw new IllegalStateException(e);
+		}
+	}
+
+	static byte[] encodeAnnouncementPacket(AdvertisedHub hub, Inet4Address interfaceIp, int ttlSeconds) {
+		try {
+			String instanceName = "tigerteam-" + sanitizeDnsLabel(hub.nodeId()) + "." + SERVICE_TYPE;
+			String hostFqdn = sanitizeDnsLabel(hub.hostLabel()) + ".local.";
+			String ipStr = interfaceIp.getHostAddress();
+			String scheme = (hub.scheme() != null && !hub.scheme().isBlank())
+					? hub.scheme().trim().toLowerCase(Locale.ROOT) : "http";
+			String baseUrl = scheme + "://" + ipStr + ":" + hub.httpPort();
+
+			ByteArrayOutputStream baos = new ByteArrayOutputStream(512);
+			DataOutputStream out = new DataOutputStream(baos);
+			out.writeShort(0); // ID = 0
+			out.writeShort(FLAGS_RESPONSE_AA); // QR=1, AA=1
+			out.writeShort(0); // QDCOUNT = 0
+			out.writeShort(4); // ANCOUNT = 4 (PTR, SRV, TXT, A)
+			out.writeShort(0); // NSCOUNT = 0
+			out.writeShort(0); // ARCOUNT = 0
+
+			// 1. PTR: _tigerteam-mcp._tcp.local. -> tigerteam-<nodeId>._tigerteam-mcp._tcp.local.
+			byte[] ptrRdata = encodeDomainNameBytes(instanceName);
+			writeResourceRecord(out, SERVICE_TYPE, TYPE_PTR, CLASS_IN, ttlSeconds, ptrRdata);
+
+			// 2. SRV: instanceName -> priority=0, weight=0, port, target=hostFqdn
+			ByteArrayOutputStream srvBaos = new ByteArrayOutputStream(64);
+			DataOutputStream srvOut = new DataOutputStream(srvBaos);
+			srvOut.writeShort(0);
+			srvOut.writeShort(0);
+			srvOut.writeShort(hub.httpPort());
+			writeDomainName(srvOut, hostFqdn);
+			srvOut.flush();
+			writeResourceRecord(out, instanceName, TYPE_SRV, CLASS_IN_CACHE_FLUSH, ttlSeconds, srvBaos.toByteArray());
+
+			// 3. TXT: key=value metadata
+			List<String> txtPairs = List.of("nodeId=" + hub.nodeId(), "role=HUB", "epoch=" + hub.epoch(),
+					"seq=" + hub.lastSeq(), "port=" + hub.httpPort(), "url=" + baseUrl,
+					"tls=" + "https".equalsIgnoreCase(scheme), "os=" + PlatformInfo.resolveOs(hub.os()),
+					"arch=" + PlatformInfo.resolveArch(hub.arch()), "mcp=/mcp", "auth=" + hub.authRequired());
+			ByteArrayOutputStream txtBaos = new ByteArrayOutputStream(256);
+			for (String kv : txtPairs) {
+				byte[] utf8 = kv.getBytes(StandardCharsets.UTF_8);
+				if (utf8.length <= 255) {
+					txtBaos.write(utf8.length);
+					txtBaos.write(utf8);
+				}
+			}
+			writeResourceRecord(out, instanceName, TYPE_TXT, CLASS_IN_CACHE_FLUSH, ttlSeconds, txtBaos.toByteArray());
+
+			// 4. A: hostFqdn -> 4-byte IPv4 address
+			writeResourceRecord(out, hostFqdn, TYPE_A, CLASS_IN_CACHE_FLUSH, ttlSeconds, interfaceIp.getAddress());
+
+			out.flush();
+			return baos.toByteArray();
+		} catch (IOException e) {
+			throw new IllegalStateException(e);
+		}
+	}
+
+	record DecodedMdnsPacket(boolean queriesTigerTeamService, List<DiscoveredPeer> discoveredPeers) {
+	}
+
+	static DecodedMdnsPacket decodePacket(byte[] buf, int offset, int length, InetAddress senderAddress) {
+		int end = offset + length;
+		if (length < 12 || end > buf.length) {
+			return null;
+		}
+		int flags = readU16(buf, offset + 2);
+		boolean isResponse = (flags & 0x8000) != 0;
+		int qdCount = readU16(buf, offset + 4);
+		int anCount = readU16(buf, offset + 6);
+		int nsCount = readU16(buf, offset + 8);
+		int arCount = readU16(buf, offset + 10);
+
+		int pos = offset + 12;
+		boolean queriesTigerTeam = false;
+
+		for (int i = 0; i < qdCount; i++) {
+			NameRead qName = readDomainName(buf, offset, end, pos);
+			if (qName == null || qName.nextOffset() + 4 > end) {
+				return null;
+			}
+			int qType = readU16(buf, qName.nextOffset());
+			pos = qName.nextOffset() + 4;
+			if (!isResponse && SERVICE_TYPE.equalsIgnoreCase(qName.name())
+					&& (qType == TYPE_PTR || qType == TYPE_ANY)) {
+				queriesTigerTeam = true;
+			}
+		}
+
+		int totalRecords = anCount + nsCount + arCount;
+		if (totalRecords == 0) {
+			return new DecodedMdnsPacket(queriesTigerTeam, List.of());
+		}
+
+		Map<String, SrvData> srvByInstance = new LinkedHashMap<>();
+		Map<String, Map<String, String>> txtByInstance = new LinkedHashMap<>();
+		Map<String, Integer> minTtlByInstance = new HashMap<>();
+		Map<String, String> ipv4ByHost = new HashMap<>();
+
+		for (int i = 0; i < totalRecords; i++) {
+			NameRead rrName = readDomainName(buf, offset, end, pos);
+			if (rrName == null || rrName.nextOffset() + 10 > end) {
+				break;
+			}
+			int p = rrName.nextOffset();
+			int type = readU16(buf, p);
+			long ttl = Integer.toUnsignedLong(readS32(buf, p + 4));
+			int rdLen = readU16(buf, p + 8);
+			int rdataStart = p + 10;
+			int rdataEnd = rdataStart + rdLen;
+			if (rdataEnd > end) {
+				break;
+			}
+			pos = rdataEnd;
+
+			String nameLower = rrName.name().toLowerCase(Locale.ROOT);
+			if (type == TYPE_PTR && SERVICE_TYPE.equalsIgnoreCase(nameLower)) {
+				NameRead target = readDomainName(buf, offset, rdataEnd, rdataStart);
+				if (target != null) {
+					String inst = target.name().toLowerCase(Locale.ROOT);
+					minTtlByInstance.merge(inst, (int) Math.min(Integer.MAX_VALUE, ttl), Math::min);
+				}
+			} else if (type == TYPE_SRV && nameLower.endsWith("." + SERVICE_TYPE)) {
+				if (rdLen >= 7) {
+					int srvPort = readU16(buf, rdataStart + 4);
+					NameRead targetHost = readDomainName(buf, offset, rdataEnd, rdataStart + 6);
+					if (targetHost != null) {
+						srvByInstance.put(nameLower, new SrvData(srvPort, targetHost.name().toLowerCase(Locale.ROOT)));
+						minTtlByInstance.merge(nameLower, (int) Math.min(Integer.MAX_VALUE, ttl), Math::min);
+					}
+				}
+			} else if (type == TYPE_TXT && nameLower.endsWith("." + SERVICE_TYPE)) {
+				Map<String, String> kvs = parseTxtRecords(buf, rdataStart, rdataEnd);
+				txtByInstance.put(nameLower, kvs);
+				minTtlByInstance.merge(nameLower, (int) Math.min(Integer.MAX_VALUE, ttl), Math::min);
+			} else if (type == TYPE_A && rdLen == 4) {
+				String ip = Byte.toUnsignedInt(buf[rdataStart]) + "." + Byte.toUnsignedInt(buf[rdataStart + 1]) + "."
+						+ Byte.toUnsignedInt(buf[rdataStart + 2]) + "." + Byte.toUnsignedInt(buf[rdataStart + 3]);
+				ipv4ByHost.put(nameLower, ip);
+			}
+		}
+
+		List<DiscoveredPeer> peers = new ArrayList<>();
+		Instant now = Instant.now();
+		for (Map.Entry<String, Map<String, String>> entry : txtByInstance.entrySet()) {
+			String inst = entry.getKey();
+			Map<String, String> txt = entry.getValue();
+			String nodeId = txt.get("nodeId");
+			if (nodeId == null || nodeId.isBlank()) {
+				continue;
+			}
+			SrvData srv = srvByInstance.get(inst);
+			int httpPort = srv != null ? srv.port() : parseIntOrDefault(txt.get("port"), 0);
+			String hostIp = (srv != null && ipv4ByHost.containsKey(srv.targetHost())) ? ipv4ByHost.get(srv.targetHost())
+					: (senderAddress != null ? senderAddress.getHostAddress() : "127.0.0.1");
+			String scheme = "true".equalsIgnoreCase(txt.get("tls")) ? "https" : "http";
+			String url = txt.get("url");
+			if (url == null || url.isBlank()) {
+				url = scheme + "://" + hostIp + ":" + httpPort;
+			}
+			long epoch = parseLongOrDefault(txt.get("epoch"), 0L);
+			long seq = parseLongOrDefault(txt.get("seq"), 0L);
+			String role = txt.getOrDefault("role", "HUB");
+			String os = PlatformInfo.normalizeOs(txt.get("os"));
+			String arch = PlatformInfo.normalizeArch(txt.get("arch"));
+			int effectiveTtl = minTtlByInstance.getOrDefault(inst, DEFAULT_TTL_SECONDS);
+			boolean goodbye = effectiveTtl == 0;
+			if (httpPort > 0 || goodbye) {
+				peers.add(new DiscoveredPeer(nodeId, role, epoch, seq, hostIp, httpPort, url, os, arch, effectiveTtl,
+						goodbye, now));
+			}
+		}
+		return new DecodedMdnsPacket(queriesTigerTeam, peers);
+	}
+
+	private static Map<String, String> parseTxtRecords(byte[] buf, int start, int end) {
+		Map<String, String> out = new LinkedHashMap<>();
+		int p = start;
+		while (p < end) {
+			int len = Byte.toUnsignedInt(buf[p++]);
+			if (p + len > end) {
+				break;
+			}
+			if (len > 0) {
+				String s = new String(buf, p, len, StandardCharsets.UTF_8);
+				int eq = s.indexOf('=');
+				if (eq > 0) {
+					out.put(s.substring(0, eq), s.substring(eq + 1));
+				}
+			}
+			p += len;
+		}
+		return out;
+	}
+
+	private static void writeResourceRecord(
+		DataOutputStream out, String name, int type, int rrClass, int ttlSeconds, byte[] rdata) throws IOException {
+		writeDomainName(out, name);
+		out.writeShort(type);
+		out.writeShort(rrClass);
+		out.writeInt(ttlSeconds);
+		out.writeShort(rdata.length);
+		out.write(rdata);
+	}
+
+	private static byte[] encodeDomainNameBytes(String fqdn) throws IOException {
+		ByteArrayOutputStream baos = new ByteArrayOutputStream(64);
+		DataOutputStream out = new DataOutputStream(baos);
+		writeDomainName(out, fqdn);
+		out.flush();
+		return baos.toByteArray();
+	}
+
+	private static void writeDomainName(DataOutputStream out, String fqdn) throws IOException {
+		String trimmed = fqdn.endsWith(".") ? fqdn.substring(0, fqdn.length() - 1) : fqdn;
+		if (!trimmed.isEmpty()) {
+			for (String label : trimmed.split("\\.")) {
+				byte[] utf8 = label.getBytes(StandardCharsets.UTF_8);
+				if (utf8.length == 0 || utf8.length > 63) {
+					throw new IllegalArgumentException("Invalid DNS label '" + label + "' in " + fqdn);
+				}
+				out.writeByte(utf8.length);
+				out.write(utf8);
+			}
+		}
+		out.writeByte(0);
+	}
+
+	private record NameRead(String name, int nextOffset) {
+	}
+
+	private static NameRead readDomainName(byte[] buf, int msgStart, int msgEnd, int startPos) {
+		StringBuilder sb = new StringBuilder(64);
+		int pos = startPos;
+		int nextOffsetAfterFirstPointer = -1;
+		int jumps = 0;
+
+		while (pos < msgEnd && jumps <= 16) {
+			int len = Byte.toUnsignedInt(buf[pos]);
+			if (len == 0) {
+				int finalNext = (nextOffsetAfterFirstPointer >= 0) ? nextOffsetAfterFirstPointer : (pos + 1);
+				return new NameRead(sb.toString(), finalNext);
+			}
+			if ((len & 0xC0) == 0xC0) {
+				if (pos + 1 >= msgEnd) {
+					return null;
+				}
+				int ptrOffset = ((len & 0x3F) << 8) | Byte.toUnsignedInt(buf[pos + 1]);
+				if (nextOffsetAfterFirstPointer < 0) {
+					nextOffsetAfterFirstPointer = pos + 2;
+				}
+				int target = msgStart + ptrOffset;
+				if (target < msgStart || target >= msgEnd) {
+					return null;
+				}
+				pos = target;
+				jumps++;
+				continue;
+			}
+			if ((len & 0xC0) != 0) {
+				return null;
+			}
+			pos++;
+			if (pos + len > msgEnd) {
+				return null;
+			}
+			sb.append(new String(buf, pos, len, StandardCharsets.UTF_8)).append('.');
+			pos += len;
+		}
+		return null;
+	}
+
+	private static int readU16(byte[] buf, int off) {
+		return ((buf[off] & 0xFF) << 8) | (buf[off + 1] & 0xFF);
+	}
+
+	private static int readS32(byte[] buf, int off) {
+		return ((buf[off] & 0xFF) << 24) | ((buf[off + 1] & 0xFF) << 16) | ((buf[off + 2] & 0xFF) << 8)
+				| (buf[off + 3] & 0xFF);
+	}
+
+	private static String sanitizeDnsLabel(String raw) {
+		if (raw == null || raw.isBlank()) {
+			return "node";
+		}
+		StringBuilder sb = new StringBuilder();
+		for (int i = 0; i < raw.length() && sb.length() < 48; i++) {
+			char c = raw.charAt(i);
+			if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-') {
+				sb.append(Character.toLowerCase(c));
+			} else {
+				sb.append('-');
+			}
+		}
+		String s = sb.toString();
+		return s.isEmpty() ? "node" : s;
+	}
+
+	private static int parseIntOrDefault(String s, int fallback) {
+		if (s == null) {
+			return fallback;
+		}
+		try {
+			return Integer.parseInt(s.trim());
+		} catch (NumberFormatException e) {
+			return fallback;
+		}
+	}
+
+	private static long parseLongOrDefault(String s, long fallback) {
+		if (s == null) {
+			return fallback;
+		}
+		try {
+			return Long.parseLong(s.trim());
+		} catch (NumberFormatException e) {
+			return fallback;
+		}
+	}
+
+	private static List<NicAddress> discoverEligibleInterfaces(boolean includeLoopback) throws IOException {
+		List<NicAddress> realLan = new ArrayList<>();
+		List<NicAddress> virtualLan = new ArrayList<>();
+		List<NicAddress> loopback = new ArrayList<>();
+
+		Enumeration<NetworkInterface> ifaces = NetworkInterface.getNetworkInterfaces();
+		for (NetworkInterface nif : Collections.list(ifaces)) {
+			try {
+				if (!nif.isUp() || !nif.supportsMulticast()) {
+					continue;
+				}
+				boolean isLoop = nif.isLoopback();
+				if (isLoop && !includeLoopback) {
+					continue;
+				}
+				String displayLower = (nif.getName() + " " + nif.getDisplayName()).toLowerCase(Locale.ROOT);
+				boolean looksVirtual = displayLower.contains("vethernet") || displayLower.contains("wsl")
+						|| displayLower.contains("docker") || displayLower.contains("hyper-v")
+						|| displayLower.contains("vbox") || displayLower.contains("vmware");
+
+				for (InetAddress addr : Collections.list(nif.getInetAddresses())) {
+					if (addr instanceof Inet4Address ipv4) {
+						if (isLoop || ipv4.isLoopbackAddress()) {
+							loopback.add(new NicAddress(nif, ipv4, 0));
+						} else if (looksVirtual) {
+							virtualLan.add(new NicAddress(nif, ipv4, 2));
+						} else {
+							realLan.add(new NicAddress(nif, ipv4, 1));
+						}
+						break;
+					}
+				}
+			} catch (IOException ignored) {
+			}
+		}
+
+		List<NicAddress> ordered = new ArrayList<>(realLan.size() + virtualLan.size() + loopback.size());
+		ordered.addAll(realLan);
+		ordered.addAll(virtualLan);
+		if (includeLoopback || ordered.isEmpty()) {
+			ordered.addAll(loopback);
+		}
+		return ordered;
+	}
+
+	private record NicAddress(NetworkInterface networkInterface, Inet4Address ipv4, int priority) {
+	}
+
+	private record BoundInterface(NetworkInterface networkInterface, Inet4Address ipv4, MulticastSocket socket,
+			int priority) {
+	}
+
+	private record SrvData(int port, String targetHost) {
+	}
+}

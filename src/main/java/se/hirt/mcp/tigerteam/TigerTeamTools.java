@@ -1,0 +1,702 @@
+/*
+ * Copyright (C) 2026 Marcus Hirt
+ *
+ * This software is free:
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions
+ * are met:
+ *
+ * 1. Redistributions of source code must retain the above copyright
+ *    notice, this list of conditions and the following disclaimer.
+ * 2. Redistributions in binary form must reproduce the above copyright
+ *    notice, this list of conditions and the following disclaimer in the
+ *    documentation and/or other materials provided with the distribution.
+ * 3. The name of the author may not be used to endorse or promote products
+ *    derived from this software without specific prior written permission.
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE AUTHOR ``AS IS'' AND ANY EXPRESSED OR
+ * IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES
+ * OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED.
+ * IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY DIRECT, INDIRECT,
+ * INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT
+ * NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+ * DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+ * THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+ * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF
+ * THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ */
+package se.hirt.mcp.tigerteam;
+
+import tools.jackson.databind.ObjectMapper;
+import io.quarkiverse.mcp.server.Cancellation;
+import io.quarkiverse.mcp.server.Content;
+import io.quarkiverse.mcp.server.McpConnection;
+import io.quarkiverse.mcp.server.McpLog;
+import io.quarkiverse.mcp.server.Progress;
+import io.quarkiverse.mcp.server.ResourceLink;
+import io.quarkiverse.mcp.server.TextContent;
+import io.quarkiverse.mcp.server.Tool;
+import io.quarkiverse.mcp.server.ToolArg;
+import io.quarkiverse.mcp.server.ToolCallException;
+import io.quarkiverse.mcp.server.ToolResponse;
+import io.smallrye.mutiny.Uni;
+import io.smallrye.mutiny.infrastructure.Infrastructure;
+import jakarta.enterprise.context.ApplicationScoped;
+import jakarta.inject.Inject;
+import org.eclipse.microprofile.config.inject.ConfigProperty;
+import se.hirt.mcp.tigerteam.TigerTeamModel.AccessLevel;
+import se.hirt.mcp.tigerteam.TigerTeamModel.AgentInfo;
+import se.hirt.mcp.tigerteam.TigerTeamModel.ChannelEvent;
+import se.hirt.mcp.tigerteam.TigerTeamModel.ChannelMember;
+import se.hirt.mcp.tigerteam.TigerTeamModel.ChannelState;
+import se.hirt.mcp.tigerteam.TigerTeamModel.ChannelSummary;
+import se.hirt.mcp.tigerteam.TigerTeamModel.DocumentRevision;
+import se.hirt.mcp.tigerteam.TigerTeamModel.DocumentSnapshot;
+import se.hirt.mcp.tigerteam.TigerTeamModel.DocumentSummary;
+import se.hirt.mcp.tigerteam.TigerTeamModel.EventType;
+import se.hirt.mcp.tigerteam.TigerTeamModel.JoinResult;
+import se.hirt.mcp.tigerteam.TigerTeamModel.PollResult;
+
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+
+/**
+ * MCP tool surface for multi-agent coordination across harnesses (Claude Code, Codex,
+ * Antigravity/Gemini, etc.), routed through the elected {@link TigerTeamClusterService} Hub with
+ * automatic hot-standby failover.
+ */
+@ApplicationScoped
+public class TigerTeamTools {
+
+	@Inject
+	TigerTeamClusterService cluster;
+
+	@Inject
+	TigerTeamStore store;
+
+	@Inject
+	TigerTeamEventHub eventHub;
+
+	@Inject
+	ObjectMapper mapper;
+
+	@ConfigProperty(name = "quarkus.application.version", defaultValue = "unknown")
+	String applicationVersion;
+
+	private static ToolCallException failure(String context, Exception e) {
+		if (e instanceof ToolCallException tce) {
+			return tce;
+		}
+		return new ToolCallException(context + ": " + e.getMessage(), e);
+	}
+
+	private String requireActor(String explicitAgentId, McpConnection connection, String channel, String operation) {
+		try {
+			String resolved = eventHub.requireSessionActor(explicitAgentId, connection, channel);
+			if (resolved == null || resolved.isBlank()) {
+				throw new ToolCallException(
+						operation + ": provide 'agentId' (or call joinChannel first on this MCP connection)");
+			}
+			return resolved;
+		} catch (Exception e) {
+			throw failure(operation, e);
+		}
+	}
+
+	@Tool(description = "Returns the TigerTeam MCP Server version.", annotations = @Tool.Annotations(readOnlyHint = true, destructiveHint = false, idempotentHint = true))
+	public String getVersion() {
+		return "tigerteam-mcp-server " + applicationVersion;
+	}
+
+	@Tool(description = "Returns this node's cluster status (HUB or SPOKE), active Hub URL/epoch, live node heartbeat leases, and LAN peers discovered via mDNS (_tigerteam-mcp._tcp.local.).", annotations = @Tool.Annotations(readOnlyHint = true, destructiveHint = false, idempotentHint = true))
+	public String getClusterStatus() {
+		try {
+			return toJson(cluster.getClusterStatus());
+		} catch (Exception e) {
+			throw failure("getClusterStatus failed", e);
+		}
+	}
+
+	@Tool(description = "Lists all active collaboration channels, their current coordinator, member/document counts, and latest event sequence.", annotations = @Tool.Annotations(readOnlyHint = true, destructiveHint = false, idempotentHint = true))
+	public String listChannels() {
+		try {
+			List<ChannelSummary> channels = cluster.listChannels();
+			return toJson(Map.of("count", channels.size(), "channels", channels));
+		} catch (Exception e) {
+			throw failure("listChannels failed", e);
+		}
+	}
+
+	@Tool(description = "Lists participating agents (across a specific channel, or across all channels when 'channel' is omitted), including their COORDINATOR/COLLABORATOR role, ONLINE/IDLE/OFFLINE liveness, model/effort/harness (e.g. 'Gemini Carbon', 'high', 'agy'), OS and CPU architecture (e.g. 'Windows', 'x86_64'), hosting MCP nodeId, branch, worktree, status, active milestone, and touched files. Supports filtering by channel, role, OS, architecture, harness, and model.", annotations = @Tool.Annotations(readOnlyHint = true, destructiveHint = false, idempotentHint = true))
+	public String listAgents(
+		@ToolArg(description = "Optional channel filter (e.g. 'diskspace'); omit to list agents across all channels", required = false)
+		String channel,
+		@ToolArg(description = "Optional role filter: 'COORDINATOR' or 'COLLABORATOR'", required = false)
+		String role,
+		@ToolArg(description = "Optional operating system filter (e.g. 'Windows', 'Linux', 'macOS')", required = false)
+		String os,
+		@ToolArg(description = "Optional CPU architecture filter (e.g. 'x86_64', 'aarch64')", required = false)
+		String arch,
+		@ToolArg(description = "Optional harness filter (e.g. 'agy', 'claude-code', 'codex')", required = false)
+		String harness,
+		@ToolArg(description = "Optional model substring filter (e.g. 'Gemini Carbon', 'Opus', 'Codex')", required = false)
+		String model) {
+		try {
+			List<AgentInfo> agents = cluster.listAgents(channel, role, os, arch, harness, model);
+			Map<String, Object> out = new LinkedHashMap<>();
+			if (channel != null && !channel.isBlank()) {
+				out.put("channel", TigerTeamStore.normalizeChannelName(channel));
+			}
+			if (os != null && !os.isBlank()) {
+				out.put("osFilter", PlatformInfo.normalizeOs(os));
+			}
+			if (arch != null && !arch.isBlank()) {
+				out.put("archFilter", PlatformInfo.normalizeArch(arch));
+			}
+			if (harness != null && !harness.isBlank()) {
+				out.put("harnessFilter", PlatformInfo.normalizeHarness(harness));
+			}
+			if (model != null && !model.isBlank()) {
+				out.put("modelFilter", model.trim());
+			}
+			out.put("count", agents.size());
+			out.put("agents", agents);
+			return toJson(out);
+		} catch (Exception e) {
+			throw failure("listAgents failed", e);
+		}
+	}
+
+	@Tool(description = "Creates a named collaboration channel (idempotent if it already exists) and seeds its mandatory PLAN.md owned by the COORDINATOR role.", annotations = @Tool.Annotations(readOnlyHint = false, destructiveHint = false, idempotentHint = true))
+	public ToolResponse createChannel(
+		@ToolArg(description = "Channel name (lowercase letters, digits, '.', '_', '-', e.g. 'diskspace')")
+		String channel,
+		@ToolArg(description = "Short description of the channel's goal", required = false)
+		String description,
+		@ToolArg(description = "Creator agentId (optional)", required = false)
+		String agentId,
+		@ToolArg(description = "Optional initial Markdown content for PLAN.md", required = false)
+		String initialPlan, McpConnection connection) {
+		try {
+			String creator;
+			if (connection != null && connection.id() != null) {
+				String boundViewer = eventHub.resolveViewerId(null, connection, channel);
+				if (agentId != null && !agentId.isBlank()) {
+					String validExplicit = TigerTeamStore.validateAgentId(agentId, false);
+					if (boundViewer != null && !validExplicit.equals(boundViewer)) {
+						throw new SecurityException("MCP session on #" + TigerTeamStore.normalizeChannelName(channel)
+								+ " is bound to '" + boundViewer + "' and cannot act as '" + validExplicit + "'");
+					}
+					creator = validExplicit;
+				} else {
+					creator = boundViewer != null ? boundViewer : "mcp-client";
+				}
+			} else {
+				creator = (agentId != null && !agentId.isBlank()) ? TigerTeamStore.validateAgentId(agentId, false)
+						: "mcp-client";
+			}
+			ChannelSummary summary = cluster.createChannel(channel, description, creator, initialPlan);
+			List<Content> contents = new ArrayList<>();
+			contents.add(new TextContent(toJson(summary)));
+			contents.add(new ResourceLink(TigerTeamEventHub.docUri(summary.name(), TigerTeamModel.PLAN_DOC),
+					"text/markdown", TigerTeamModel.PLAN_DOC, "#" + summary.name() + " / PLAN.md",
+					"Master coordination plan owned by the COORDINATOR role", null, null, null));
+			return ToolResponse.success(contents);
+		} catch (Exception e) {
+			throw failure("createChannel failed", e);
+		}
+	}
+
+	ToolResponse joinChannel(
+		String channel, String agentId, String displayName, String harness, String model, String effort,
+		String worktree, String branch, String requestedRole, Boolean createStatusDoc, String channelDescription,
+		String os, String arch, McpConnection connection, McpLog mcpLog) {
+		return joinChannel(channel, agentId, displayName, harness, model, effort, worktree, branch, requestedRole,
+				createStatusDoc, channelDescription, os, arch, null, connection, mcpLog);
+	}
+
+	@Tool(description = "Joins (or reconnects to) a named channel as an agent. Creates the channel automatically if absent, assigns COORDINATOR to the initial founder (or COLLABORATOR when a coordinator already exists), records the agent's model, effort, harness (e.g. 'Gemini Carbon', 'high', 'agy') and OS/CPU architecture (auto-detected locally when omitted, e.g. 'Windows', 'x86_64'), optionally provisions a single-writer status/<agentId>.md document, binds live MCP push notifications to this connection, and returns full channel state, latest eventSeq, and a secret reconnectToken for resuming the identity from future sessions.", annotations = @Tool.Annotations(readOnlyHint = false, destructiveHint = false, idempotentHint = true))
+	public ToolResponse joinChannel(
+		@ToolArg(description = "Channel name to join (e.g. 'diskspace')")
+		String channel,
+		@ToolArg(description = "Unique agent identifier in this channel (e.g. 'claude', 'codex', 'gemini', 'claude-linux')")
+		String agentId,
+		@ToolArg(description = "Human-readable agent label (e.g. 'Claude Code - Windows Scanning')", required = false)
+		String displayName,
+		@ToolArg(description = "Agent harness (e.g. 'agy', 'claude-code', 'codex'); auto-detected from environment when omitted", required = false)
+		String harness,
+		@ToolArg(description = "Active LLM model name (e.g. 'Gemini Carbon', 'Claude Opus 4.6', 'GPT-5.3-Codex')", required = false)
+		String model,
+		@ToolArg(description = "Reasoning / thinking effort level (e.g. 'low', 'medium', 'high', 'xhigh')", required = false)
+		String effort,
+		@ToolArg(description = "Working directory or Git worktree path", required = false)
+		String worktree,
+		@ToolArg(description = "Active Git branch name", required = false)
+		String branch,
+		@ToolArg(description = "Optional requested role: 'COORDINATOR' (granted if channel has no coordinator yet) or 'COLLABORATOR'", required = false)
+		String requestedRole,
+		@ToolArg(description = "Auto-create single-writer 'status/<agentId>.md' readable by all members (default true)", required = false, defaultValue = "true")
+		Boolean createStatusDoc,
+		@ToolArg(description = "Channel description used only if this call creates the channel", required = false)
+		String channelDescription,
+		@ToolArg(description = "Agent operating system (e.g. 'Windows', 'Linux', 'macOS'); auto-detected from this MCP instance when omitted", required = false)
+		String os,
+		@ToolArg(description = "Agent CPU architecture (e.g. 'x86_64', 'aarch64'); auto-detected from this MCP instance when omitted", required = false)
+		String arch,
+		@ToolArg(description = "Secret reconnectToken returned on initial join (required when resuming an existing agentId from a new MCP session; auto-supplied when re-calling on the same session)", required = false)
+		String reconnectToken, McpConnection connection, McpLog mcpLog) {
+		try {
+			boolean makeStatus = createStatusDoc == null || createStatusDoc;
+			boolean persistentSession = connection != null && connection.id() != null && !connection.isTransient();
+			String effectiveToken = (reconnectToken != null && !reconnectToken.isBlank()) ? reconnectToken.trim()
+					: eventHub.boundReconnectToken(connection, channel, agentId);
+			JoinResult res = cluster.joinChannel(channel, agentId, displayName, harness, model, effort, os, arch,
+					worktree, branch, requestedRole, makeStatus, channelDescription, cluster.nodeId(),
+					persistentSession, effectiveToken);
+			eventHub.bindSession(connection, mcpLog, res.member().channel(), res.member().agentId(),
+					res.reconnectToken());
+
+			List<Content> contents = new ArrayList<>();
+			contents.add(new TextContent(toJson(res)));
+			for (DocumentSummary doc : res.state().documents()) {
+				contents.add(new ResourceLink(doc.resourceUri(), doc.mimeType(), doc.name(),
+						"#" + doc.channel() + " / " + doc.name() + " (v" + doc.version() + ")",
+						"Access: " + doc.callerAccess(), doc.sizeBytes(), null, null));
+			}
+			return ToolResponse.success(contents);
+		} catch (Exception e) {
+			throw failure("joinChannel failed", e);
+		}
+	}
+
+	@Tool(description = "Leaves a channel. If the leaving agent was COORDINATOR, the coordinator seat becomes vacant until reassigned via setCoordinator.", annotations = @Tool.Annotations(readOnlyHint = false, destructiveHint = false, idempotentHint = false))
+	public String leaveChannel(
+		@ToolArg(description = "Channel name")
+		String channel,
+		@ToolArg(description = "Agent ID leaving (optional if bound to current connection)", required = false)
+		String agentId,
+		@ToolArg(description = "Optional departure note", required = false)
+		String reason, McpConnection connection) {
+		String actor = requireActor(agentId, connection, channel, "leaveChannel");
+		try {
+			eventHub.unbindAgentSession(channel, actor);
+			ChannelSummary summary = cluster.leaveChannel(channel, actor, reason);
+			return toJson(summary);
+		} catch (Exception e) {
+			throw failure("leaveChannel failed", e);
+		}
+	}
+
+	@Tool(description = "Resets the stored reconnectToken for an OFFLINE channel member so a restarted harness that lost its reconnectToken can rejoin under that agentId. Permitted only for the active channel COORDINATOR (target member must be OFFLINE).", annotations = @Tool.Annotations(readOnlyHint = false, destructiveHint = false, idempotentHint = true))
+	public String resetAgentSession(
+		@ToolArg(description = "Channel name")
+		String channel,
+		@ToolArg(description = "Target OFFLINE member agentId whose reconnectToken should be cleared")
+		String targetAgentId,
+		@ToolArg(description = "Optional audit reason (e.g. 'Claude shell restarted and lost reconnectToken')", required = false)
+		String reason,
+		@ToolArg(description = "Coordinator agentId (optional if bound via joinChannel)", required = false)
+		String agentId, McpConnection connection) {
+		String actor = requireActor(agentId, connection, channel, "resetAgentSession");
+		try {
+			ChannelMember updated = cluster.resetMemberSessionToken(channel, targetAgentId, actor, reason);
+			eventHub.unbindAgentSession(channel, targetAgentId);
+			return toJson(updated);
+		} catch (Exception e) {
+			throw failure("resetAgentSession failed", e);
+		}
+	}
+
+	@Tool(description = "Assigns the COORDINATOR role on a channel to newCoordinatorAgentId, demoting any previous coordinator to COLLABORATOR. Role-based write ownership of PLAN.md (and other coordinator-owned documents) transfers automatically and broadcasts a COORDINATOR_CHANGED event to all connected harnesses.", annotations = @Tool.Annotations(readOnlyHint = false, destructiveHint = false, idempotentHint = true))
+	public String setCoordinator(
+		@ToolArg(description = "Channel name")
+		String channel,
+		@ToolArg(description = "Agent ID of the member who will become the sole COORDINATOR")
+		String newCoordinatorAgentId,
+		@ToolArg(description = "Acting agentId performing the handoff/claim (optional if bound to connection)", required = false)
+		String agentId,
+		@ToolArg(description = "Reason for coordinator assignment (e.g. 'User requested Codex to take over coordination')", required = false)
+		String reason, McpConnection connection) {
+		String actor = requireActor(agentId, connection, channel, "setCoordinator");
+		try {
+			ChannelState state = cluster.setCoordinator(channel, newCoordinatorAgentId, actor, reason);
+			return toJson(state);
+		} catch (Exception e) {
+			throw failure("setCoordinator failed", e);
+		}
+	}
+
+	@Tool(description = "Updates the calling agent's live status, active milestone, branch/worktree, touched files, and optional model/effort/harness on the channel roster, broadcasting a MEMBER_STATUS_UPDATED event.", annotations = @Tool.Annotations(readOnlyHint = false, destructiveHint = false, idempotentHint = true))
+	public String updateStatus(
+		@ToolArg(description = "Channel name")
+		String channel,
+		@ToolArg(description = "Short status (e.g. 'IN_PROGRESS', 'READY_FOR_REVIEW', 'BLOCKED', 'IDLE')")
+		String status,
+		@ToolArg(description = "Current milestone or task label (e.g. 'VC-2 post-delete sync')", required = false)
+		String activeMilestone,
+		@ToolArg(description = "Comma- or newline-separated paths currently being edited", required = false)
+		String filesTouched,
+		@ToolArg(description = "Updated Git worktree path", required = false)
+		String worktree,
+		@ToolArg(description = "Updated Git branch name", required = false)
+		String branch,
+		@ToolArg(description = "Updated active LLM model name (e.g. 'Gemini Carbon')", required = false)
+		String model,
+		@ToolArg(description = "Updated reasoning effort level (e.g. 'high', 'xhigh')", required = false)
+		String effort,
+		@ToolArg(description = "Updated harness name (e.g. 'agy', 'claude-code', 'codex')", required = false)
+		String harness,
+		@ToolArg(description = "Agent ID (optional if bound via joinChannel)", required = false)
+		String agentId, McpConnection connection, McpLog mcpLog) {
+		String actor = requireActor(agentId, connection, channel, "updateStatus");
+		try {
+			eventHub.bindSession(connection, mcpLog, channel, actor);
+			ChannelMember updated = cluster.updateMemberStatus(channel, actor, status, activeMilestone, worktree,
+					branch, filesTouched, model, effort, harness);
+			return toJson(updated);
+		} catch (Exception e) {
+			throw failure("updateStatus failed", e);
+		}
+	}
+
+	@Tool(description = "Reads the full state of a channel: coordinator, member roster, visible documents with caller's effective READ/READ_WRITE permissions, and recent events with latest eventSeq.", annotations = @Tool.Annotations(readOnlyHint = true, destructiveHint = false, idempotentHint = true))
+	public String getChannelState(
+		@ToolArg(description = "Channel name")
+		String channel,
+		@ToolArg(description = "Viewer agentId for computing effective document permissions (optional if bound via joinChannel)", required = false)
+		String agentId,
+		@ToolArg(description = "Number of recent events to include (1..200, default 25)", required = false, defaultValue = "25")
+		Integer recentEventLimit, McpConnection connection) {
+		try {
+			String viewer = eventHub.resolveViewerId(agentId, connection, channel);
+			int limit = recentEventLimit != null ? recentEventLimit : 25;
+			return toJson(cluster.getChannelState(channel, viewer, limit));
+		} catch (Exception e) {
+			throw failure("getChannelState failed", e);
+		}
+	}
+
+	@Tool(description = "Lists all documents attached to a channel visible to the caller, including PLAN.md, versions, role ACLs, per-agent overrides, and effective access.", annotations = @Tool.Annotations(readOnlyHint = true, destructiveHint = false, idempotentHint = true))
+	public ToolResponse listDocuments(
+		@ToolArg(description = "Channel name")
+		String channel,
+		@ToolArg(description = "Viewer agentId (optional if bound via joinChannel)", required = false)
+		String agentId, McpConnection connection) {
+		try {
+			String viewer = eventHub.resolveViewerId(agentId, connection, channel);
+			List<DocumentSummary> docs = cluster.listDocuments(channel, viewer);
+			List<Content> contents = new ArrayList<>();
+			contents.add(new TextContent(toJson(Map.of("channel", channel, "documents", docs))));
+			for (DocumentSummary doc : docs) {
+				contents.add(new ResourceLink(doc.resourceUri(), doc.mimeType(), doc.name(),
+						"#" + doc.channel() + " / " + doc.name() + " (v" + doc.version() + ")",
+						"Access: " + doc.callerAccess(), doc.sizeBytes(), null, null));
+			}
+			return ToolResponse.success(contents);
+		} catch (Exception e) {
+			throw failure("listDocuments failed", e);
+		}
+	}
+
+	@Tool(description = "Reads a channel document (such as 'PLAN.md', 'interfaces.md', or 'status/claude.md'), optionally at a specific historical version. Enforces role and per-agent READ permissions.", annotations = @Tool.Annotations(readOnlyHint = true, destructiveHint = false, idempotentHint = true))
+	public String readDocument(
+		@ToolArg(description = "Channel name")
+		String channel,
+		@ToolArg(description = "Document path within the channel (e.g. 'PLAN.md', 'interfaces.md', 'status/claude.md')")
+		String docName,
+		@ToolArg(description = "Optional historical version number (omit for latest)", required = false)
+		Long version,
+		@ToolArg(description = "Viewer agentId (optional if bound via joinChannel)", required = false)
+		String agentId, McpConnection connection) {
+		try {
+			String viewer = eventHub.resolveViewerId(agentId, connection, channel);
+			DocumentSnapshot snap = cluster.readDocument(channel, docName, viewer, version);
+			return toJson(snap);
+		} catch (Exception e) {
+			throw failure("readDocument failed", e);
+		}
+	}
+
+	@Tool(description = "Creates or updates a channel document. Enforces role-based and per-agent READ_WRITE permissions (PLAN.md is writable by the active COORDINATOR) and optional optimistic concurrency via expectedVersion (0 = must be new; >0 = must match current version). Emits DOCUMENT_CREATED/DOCUMENT_UPDATED and MCP notifications/resources/updated.", annotations = @Tool.Annotations(readOnlyHint = false, destructiveHint = false, idempotentHint = false))
+	public ToolResponse writeDocument(
+		@ToolArg(description = "Channel name")
+		String channel,
+		@ToolArg(description = "Document path within the channel (e.g. 'PLAN.md', 'interfaces.md', 'reviews/w0-b.md')")
+		String docName,
+		@ToolArg(description = "Full UTF-8 content to store")
+		String content,
+		@ToolArg(description = "Short revision summary recorded in history and broadcast events", required = false)
+		String summary,
+		@ToolArg(description = "Optional optimistic-lock version check (0 if creating new doc; current version if updating)", required = false)
+		Long expectedVersion,
+		@ToolArg(description = "Initial COORDINATOR role access when creating a new doc: 'READ_WRITE', 'READ', or 'NONE' (default 'READ_WRITE')", required = false)
+		String coordinatorAccess,
+		@ToolArg(description = "Initial COLLABORATOR role access when creating a new doc: 'READ_WRITE', 'READ', or 'NONE' (default 'READ')", required = false)
+		String collaboratorAccess,
+		@ToolArg(description = "Initial per-agent overrides when creating a new doc, as comma-separated 'agentId=READ_WRITE,other=READ,third=NONE'", required = false)
+		String agentPermissions,
+		@ToolArg(description = "Writer agentId (optional if bound via joinChannel)", required = false)
+		String agentId, McpConnection connection) {
+		String actor = requireActor(agentId, connection, channel, "writeDocument");
+		try {
+			Map<String, AccessLevel> initialGrants = parseAgentPermissionsSpec(agentPermissions, false);
+			DocumentSummary saved = cluster.writeDocument(channel, docName, actor, content, expectedVersion, summary,
+					coordinatorAccess, collaboratorAccess, initialGrants);
+			List<Content> out = List.of(new TextContent(toJson(saved)),
+					new ResourceLink(saved.resourceUri(), saved.mimeType(), saved.name(),
+							"#" + saved.channel() + " / " + saved.name() + " (v" + saved.version() + ")",
+							"Updated by " + saved.updatedBy(), saved.sizeBytes(), null, null));
+			return ToolResponse.success(out);
+		} catch (Exception e) {
+			throw failure("writeDocument failed", e);
+		}
+	}
+
+	@Tool(description = "Updates role-level access (COORDINATOR / COLLABORATOR) and per-agent READ / READ_WRITE / NONE overrides on a channel document. Allowed for the channel COORDINATOR (or the document's creator for non-PLAN.md docs). PLAN.md always preserves READ_WRITE for the COORDINATOR role.", annotations = @Tool.Annotations(readOnlyHint = false, destructiveHint = false, idempotentHint = true))
+	public String setDocumentPermissions(
+		@ToolArg(description = "Channel name")
+		String channel,
+		@ToolArg(description = "Document path within the channel")
+		String docName,
+		@ToolArg(description = "New access for COORDINATOR role: 'READ_WRITE', 'READ', or 'NONE' (optional)", required = false)
+		String coordinatorAccess,
+		@ToolArg(description = "New access for COLLABORATOR role: 'READ_WRITE', 'READ', or 'NONE' (optional)", required = false)
+		String collaboratorAccess,
+		@ToolArg(description = "Comma-separated per-agent grants/removals: 'claude=READ_WRITE,codex=READ,oldAgent=DEFAULT' ('DEFAULT' removes the override)", required = false)
+		String agentPermissions,
+		@ToolArg(description = "If true, clears all existing per-agent overrides before applying agentPermissions (default false)", required = false, defaultValue = "false")
+		Boolean replaceExistingOverrides,
+		@ToolArg(description = "Acting agentId (optional if bound via joinChannel)", required = false)
+		String agentId, McpConnection connection) {
+		String actor = requireActor(agentId, connection, channel, "setDocumentPermissions");
+		try {
+			Map<String, AccessLevel> updates = parseAgentPermissionsSpec(agentPermissions, true);
+			boolean replace = replaceExistingOverrides != null && replaceExistingOverrides;
+			DocumentSummary updated = cluster.setDocumentPermissions(channel, docName, actor, coordinatorAccess,
+					collaboratorAccess, updates, replace);
+			return toJson(updated);
+		} catch (Exception e) {
+			throw failure("setDocumentPermissions failed", e);
+		}
+	}
+
+	@Tool(description = "Lists revision history for a channel document (versions, authors, summaries, SHA-256 hashes, timestamps).", annotations = @Tool.Annotations(readOnlyHint = true, destructiveHint = false, idempotentHint = true))
+	public String listDocumentRevisions(
+		@ToolArg(description = "Channel name")
+		String channel,
+		@ToolArg(description = "Document path within the channel")
+		String docName,
+		@ToolArg(description = "Max revisions to return (default 25)", required = false, defaultValue = "25")
+		Integer limit,
+		@ToolArg(description = "Viewer agentId (optional if bound via joinChannel)", required = false)
+		String agentId, McpConnection connection) {
+		try {
+			String viewer = eventHub.resolveViewerId(agentId, connection, channel);
+			List<DocumentRevision> revisions = cluster.listDocumentRevisions(channel, docName, viewer,
+					limit != null ? limit : 25);
+			return toJson(Map.of("channel", channel, "document", docName, "revisions", revisions));
+		} catch (Exception e) {
+			throw failure("listDocumentRevisions failed", e);
+		}
+	}
+
+	@Tool(description = "Deletes a non-PLAN.md document from a channel (COORDINATOR only). PLAN.md is protected and cannot be deleted.", annotations = @Tool.Annotations(readOnlyHint = false, destructiveHint = true, idempotentHint = false))
+	public String deleteDocument(
+		@ToolArg(description = "Channel name")
+		String channel,
+		@ToolArg(description = "Document path to delete (cannot be PLAN.md)")
+		String docName,
+		@ToolArg(description = "Coordinator agentId (optional if bound via joinChannel)", required = false)
+		String agentId, McpConnection connection) {
+		String actor = requireActor(agentId, connection, channel, "deleteDocument");
+		try {
+			cluster.deleteDocument(channel, docName, actor);
+			return toJson(Map.of("deleted", true, "channel", channel, "document", docName));
+		} catch (Exception e) {
+			throw failure("deleteDocument failed", e);
+		}
+	}
+
+	@Tool(description = "Posts an immutable message, proposal, review request, review verdict, blocker, or decision to a channel. Automatically extracts @mentions (including @coordinator, @collaborators, @all, and @<agentId>) and wakes all connected/waiting agents immediately.", annotations = @Tool.Annotations(readOnlyHint = false, destructiveHint = false, idempotentHint = false))
+	public String postMessage(
+		@ToolArg(description = "Channel name")
+		String channel,
+		@ToolArg(description = "Message body (Markdown supported; @mentions like @codex or @coordinator are detected automatically)")
+		String body,
+		@ToolArg(description = "Message category: 'CHAT', 'PROPOSAL', 'REVIEW_REQUEST', 'REVIEW_VERDICT', 'BLOCKER', 'DECISION', or 'DIRECTIVE' (default 'CHAT')", required = false, defaultValue = "CHAT")
+		String kind,
+		@ToolArg(description = "Optional short subject line", required = false)
+		String subject,
+		@ToolArg(description = "Optional comma-separated explicit @mention targets (e.g. 'codex,coordinator')", required = false)
+		String mentions,
+		@ToolArg(description = "Sender agentId (optional if bound via joinChannel)", required = false)
+		String agentId, McpConnection connection, McpLog mcpLog) {
+		String actor = requireActor(agentId, connection, channel, "postMessage");
+		try {
+			eventHub.bindSession(connection, mcpLog, channel, actor);
+			List<String> mentionList = splitCsv(mentions);
+			ChannelEvent ev = cluster.postMessage(channel, actor, kind, subject, body, mentionList);
+			return toJson(ev);
+		} catch (Exception e) {
+			throw failure("postMessage failed", e);
+		}
+	}
+
+	@Tool(description = "Polls channel events strictly after 'afterSeq' without waiting. Returns events in ascending sequence order along with 'lastSeq' to pass into the next pollEvents or waitForEvents call.", annotations = @Tool.Annotations(readOnlyHint = true, destructiveHint = false, idempotentHint = true))
+	public String pollEvents(
+		@ToolArg(description = "Channel name")
+		String channel,
+		@ToolArg(description = "Return events with seq > afterSeq (pass 0 for initial history)", defaultValue = "0")
+		long afterSeq,
+		@ToolArg(description = "Maximum events to return (1..500, default 50)", required = false, defaultValue = "50")
+		Integer limit,
+		@ToolArg(description = "Optional comma-separated EventType filter (e.g. 'MESSAGE_POSTED,DOCUMENT_UPDATED,COORDINATOR_CHANGED')", required = false)
+		String eventTypes,
+		@ToolArg(description = "If true, only return events mentioning this agent, @all, its role, PLAN.md updates, or coordinator changes (default false)", required = false, defaultValue = "false")
+		Boolean relevantToMeOnly,
+		@ToolArg(description = "Caller agentId (used when relevantToMeOnly=true; optional if bound via joinChannel)", required = false)
+		String agentId, McpConnection connection) {
+		try {
+			Set<EventType> types = parseEventTypes(eventTypes);
+			boolean onlyMe = relevantToMeOnly != null && relevantToMeOnly;
+			String targetAgent = onlyMe ? requireActor(agentId, connection, channel, "pollEvents") : null;
+			if (!onlyMe && agentId != null && !agentId.isBlank()) {
+				eventHub.resolveViewerId(agentId, connection, channel);
+			}
+			int max = limit != null ? limit : 50;
+			PollResult poll = cluster.pollEventsWithCursor(channel, afterSeq, max, types, targetAgent);
+			List<ChannelEvent> events = poll.events();
+			long lastSeq = poll.scannedThroughSeq();
+			return toJson(Map.of("channel", TigerTeamStore.normalizeChannelName(channel), "afterSeq", afterSeq,
+					"lastSeq", lastSeq, "count", events.size(), "events", events));
+		} catch (Exception e) {
+			throw failure("pollEvents failed", e);
+		}
+	}
+
+	@Tool(description = "Reactively waits (non-blocking) for new channel events with seq > afterSeq, waking the calling agent immediately when a message, PLAN.md / document edit, permission update, or coordinator change occurs, or returning an empty event list after timeoutSeconds. Supports MCP request cancellation and progress notifications.", annotations = @Tool.Annotations(readOnlyHint = true, destructiveHint = false, idempotentHint = true))
+	public Uni<ToolResponse> waitForEvents(
+		@ToolArg(description = "Channel name")
+		String channel,
+		@ToolArg(description = "Wait for events with seq > afterSeq (use lastEventSeq from joinChannel / getChannelState / previous wait)")
+		long afterSeq,
+		@ToolArg(description = "Maximum seconds to wait before returning empty (1..120, default 30)", required = false, defaultValue = "30")
+		Integer timeoutSeconds,
+		@ToolArg(description = "Maximum events to return once woken (default 50)", required = false, defaultValue = "50")
+		Integer limit,
+		@ToolArg(description = "Optional comma-separated EventType filter (e.g. 'MESSAGE_POSTED,DOCUMENT_UPDATED,COORDINATOR_CHANGED')", required = false)
+		String eventTypes,
+		@ToolArg(description = "If true, wake only on events mentioning this agent/@all/role, PLAN.md updates, or coordinator changes (default false)", required = false, defaultValue = "false")
+		Boolean relevantToMeOnly,
+		@ToolArg(description = "Caller agentId (optional if bound via joinChannel)", required = false)
+		String agentId, McpConnection connection, McpLog mcpLog, Cancellation cancellation, Progress progress) {
+		final Set<EventType> types;
+		final String targetAgent;
+		final String normChannel;
+		try {
+			normChannel = TigerTeamStore.normalizeChannelName(channel);
+			types = parseEventTypes(eventTypes);
+			boolean onlyMe = relevantToMeOnly != null && relevantToMeOnly;
+			if (onlyMe) {
+				targetAgent = requireActor(agentId, connection, normChannel, "waitForEvents");
+				eventHub.bindSession(connection, mcpLog, normChannel, targetAgent);
+			} else {
+				String viewer = eventHub.resolveViewerId(agentId, connection, normChannel);
+				if (viewer != null) {
+					eventHub.bindSession(connection, mcpLog, normChannel, viewer);
+				}
+				targetAgent = null;
+			}
+		} catch (Exception e) {
+			return Uni.createFrom().failure(failure("waitForEvents failed", e));
+		}
+
+		int timeout = timeoutSeconds != null ? timeoutSeconds : 30;
+		int max = limit != null ? limit : 50;
+
+		Uni<Void> preSync = (cluster.mode() == TigerTeamModel.ClusterMode.SPOKE) ? Uni.createFrom().<Void> item(() -> {
+			cluster.syncSnapshotFromActiveHub();
+			return null;
+		}).runSubscriptionOn(Infrastructure.getDefaultWorkerPool()) : Uni.createFrom().voidItem();
+
+		return preSync.chain(() -> eventHub.waitForEvents(normChannel, afterSeq, max, timeout, types, targetAgent,
+				cancellation, progress)).map(poll -> {
+					List<ChannelEvent> events = poll.events();
+					Map<String, Object> payload = new LinkedHashMap<>();
+					payload.put("channel", normChannel);
+					payload.put("afterSeq", afterSeq);
+					payload.put("lastSeq", poll.scannedThroughSeq());
+					payload.put("timedOut", events.isEmpty());
+					payload.put("count", events.size());
+					payload.put("events", events);
+					return ToolResponse.success(toJson(payload));
+				}).onFailure().transform(t -> (t instanceof Exception ex) ? failure("waitForEvents failed", ex)
+						: new ToolCallException("waitForEvents failed: " + t.getMessage(), t));
+	}
+
+	private static Map<String, AccessLevel> parseAgentPermissionsSpec(String spec, boolean allowDefaultRemoval) {
+		if (spec == null || spec.isBlank()) {
+			return Map.of();
+		}
+		Map<String, AccessLevel> out = new LinkedHashMap<>();
+		for (String part : spec.split(",")) {
+			String trimmed = part.trim();
+			if (trimmed.isEmpty()) {
+				continue;
+			}
+			int eq = trimmed.indexOf('=');
+			if (eq <= 0 || eq == trimmed.length() - 1) {
+				throw new IllegalArgumentException(
+						"Invalid agent permission entry '" + trimmed + "' (expected 'agentId=READ_WRITE')");
+			}
+			String agent = TigerTeamStore.validateAgentId(trimmed.substring(0, eq), false);
+			String levelRaw = trimmed.substring(eq + 1).trim();
+			if (allowDefaultRemoval && ("DEFAULT".equalsIgnoreCase(levelRaw) || "INHERIT".equalsIgnoreCase(levelRaw)
+					|| "CLEAR".equalsIgnoreCase(levelRaw))) {
+				out.put(agent, null);
+			} else {
+				out.put(agent, AccessLevel.parse(levelRaw));
+			}
+		}
+		return out;
+	}
+
+	private static Set<EventType> parseEventTypes(String csv) {
+		if (csv == null || csv.isBlank()) {
+			return Set.of();
+		}
+		Set<EventType> out = new LinkedHashSet<>();
+		for (String token : csv.split(",")) {
+			if (!token.isBlank()) {
+				out.add(EventType.parse(token));
+			}
+		}
+		return out;
+	}
+
+	private static List<String> splitCsv(String csv) {
+		if (csv == null || csv.isBlank()) {
+			return List.of();
+		}
+		List<String> out = new ArrayList<>();
+		for (String token : csv.split(",")) {
+			if (!token.isBlank()) {
+				out.add(token.trim());
+			}
+		}
+		return out;
+	}
+
+	private String toJson(Object value) {
+		try {
+			return mapper.writerWithDefaultPrettyPrinter().writeValueAsString(value);
+		} catch (Exception e) {
+			throw new ToolCallException("Failed to serialize response: " + e.getMessage(), e);
+		}
+	}
+}

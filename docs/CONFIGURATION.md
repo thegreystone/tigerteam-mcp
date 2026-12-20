@@ -1,0 +1,47 @@
+# Configuration & Optional Overrides
+
+`tigerteam-mcp-server` requires **zero configuration** for single-machine multi-shell coordination (loopback-only by default), and **one shared `TIGERTEAM_AUTH_TOKEN`** to enable encrypted TLS 1.3 multi-machine LAN coordination. Every setting has a safe default and can be overridden via environment variables, CLI flags, or Java `-D` system properties.
+
+---
+
+## 1. Environment Variables & System Properties
+
+| Environment Variable | System Property / CLI Flag | Default | Description |
+|----------------------|----------------------------|---------|-------------|
+| `TIGERTEAM_DATA_DIR` | `-Dtigerteam.data-dir` / `--data-dir=...` | `~/.tigerteam-mcp` | Directory (`~` expanded to `user.home`) storing `tigerteam.db` (SQLite WAL), `hub.json`, `hub.lock`, `local-cluster.key`, `logs/`, and mirrored channel Markdown files. |
+| `TIGERTEAM_HOST` | `-Dquarkus.http.host` / `--host=...` | `127.0.0.1` | Bind address for the local HTTP server (`/mcp`, Operator Web Console `/`, and loopback cluster routes). |
+| `TIGERTEAM_PORT` | `-Dquarkus.http.port` / `--port=...` | `8089` *(auto `0` if busy)* | Local HTTP port for Streamable HTTP MCP (`/mcp`) and the localhost Operator Web Console (`/`). |
+| `TIGERTEAM_AUTH_TOKEN` | `-Dtigerteam.auth-token` / `--auth-token=...` | *(unset — local only)* | Shared cluster secret. Setting this automatically enables mDNS discovery and starts a dedicated **TLS 1.3 (`https://`)** LAN cluster listener on `0.0.0.0:${TIGERTEAM_LAN_PORT:0}` authenticated via mutual certificate-bound HMAC-SHA256. |
+| `TIGERTEAM_LAN_PORT` | `-Dtigerteam.lan-port` / `--lan-port=...` | `0` *(ephemeral)* | TCP port for the dedicated TLS 1.3 LAN cluster listener when `TIGERTEAM_AUTH_TOKEN` is set (set a fixed port like `8443` when crossing firewalls or using `TIGERTEAM_HUB_URL`). |
+| `TIGERTEAM_LAN_ENABLED` | `-Dtigerteam.lan-enabled` / `--no-lan` | *Auto* (`true` when `TIGERTEAM_AUTH_TOKEN` set) | Explicit toggle for the LAN TLS listener & mDNS (cannot be enabled without `TIGERTEAM_AUTH_TOKEN`). |
+| `TIGERTEAM_OPERATOR_TOKEN` | `-Dtigerteam.operator-token` / `--operator-token=...` | *(unset — loopback gated)* | Optional password/token required (`Authorization: Bearer <token>` or HTTP Basic Auth) on all Operator Web Console routes. |
+| `TIGERTEAM_STDIO_ENABLED` | `-Dquarkus.mcp.server.stdio.enabled` / `--stdio` / `--daemon` | *Auto* (`true` on pipe, `false` in TTY) | Force MCP STDIO transport on (`--stdio`) or off (`--daemon` / `--http-only`). |
+| `TIGERTEAM_LOG_CONSOLE_ENABLED` | `-Dquarkus.log.console.enabled` | *Auto* (`false` in STDIO, `true` in TTY) | Console log output toggle. Always `false` by default in STDIO mode so stdout remains pure JSON-RPC. |
+| `TIGERTEAM_CLUSTER_ENABLED` | `-Dtigerteam.cluster-enabled` | `true` | Enable automatic Hub election, Spoke hot-standby replication, and failover. |
+| `TIGERTEAM_HUB_URL` | `-Dtigerteam.hub-url` / `--hub=...` | *(unset — auto)* | Explicit Hub cluster URL (e.g. `https://10.0.0.5:8443` with `TIGERTEAM_AUTH_TOKEN`) overriding `hub.json` and mDNS discovery across subnets, VPNs, or Tailscale. Startup fails fast with a non-zero exit code if an explicit `TIGERTEAM_HUB_URL` is unreachable or fails TLS/token authentication. |
+| `TIGERTEAM_DISCOVERY_TIMEOUT_MS` | `-Dtigerteam.discovery-timeout-ms` | `350` | Milliseconds to listen for an existing mDNS Hub on startup before promoting self to `HUB`. |
+| `TIGERTEAM_HEARTBEAT_INTERVAL_SECONDS` | `-Dtigerteam.heartbeat-interval-seconds` | `3` | Interval between automatic Spoke-to-Hub and local `McpConnection` lease heartbeats. |
+| `TIGERTEAM_LEASE_TIMEOUT_SECONDS` | `-Dtigerteam.lease-timeout-seconds` | `10` | Seconds without a heartbeat after which a hard-crashed node and its persistent agents are marked `OFFLINE`. |
+| `TIGERTEAM_MDNS_ENABLED` | `-Dtigerteam.mdns.enabled` | `true` | Enable RFC 6762 / DNS-SD mDNS (`_tigerteam-mcp._tcp.local.`) advertisement and discovery. |
+| `TIGERTEAM_MDNS_GROUP` | `-Dtigerteam.mdns.group` | `224.0.0.251` | IPv4 multicast group for mDNS. |
+| `TIGERTEAM_MDNS_PORT` | `-Dtigerteam.mdns.port` | `5353` | UDP multicast port for mDNS. |
+| `TIGERTEAM_MDNS_ANNOUNCE_INTERVAL_SECONDS` | `-Dtigerteam.mdns.announce-interval-seconds` | `15` | Periodic mDNS announcement cadence while acting as `HUB`. |
+| `TIGERTEAM_MIRROR_MARKDOWN` | `-Dtigerteam.mirror-markdown` | `true` | Mirror channel documents as plain files on disk under `<data-dir>/channels/<channel>/docs/`. |
+| `TIGERTEAM_ALLOW_AGENT_COORDINATOR_CLAIM` | `-Dtigerteam.allow-agent-coordinator-claim` | `true` | Allow a collaborator agent to call `setCoordinator` when instructed by the user in its shell. Set `false` to restrict coordinator changes strictly to the current coordinator and the localhost Operator Console. |
+| `TIGERTEAM_MAX_WAIT_SECONDS` | `-Dtigerteam.max-wait-seconds` | `120` | Upper bound in seconds for a single `waitForEvents` long-poll call. |
+| `TIGERTEAM_HARNESS` | — | *(auto-detected)* | Optional default harness label (`agy`, `claude-code`, `codex`) when omitted in `joinChannel`. |
+| `TIGERTEAM_MODEL` | — | *(auto-detected)* | Optional default LLM model name (e.g. `Gemini Carbon`) when omitted in `joinChannel`. |
+| `TIGERTEAM_EFFORT` | — | *(auto-detected)* | Optional default reasoning effort (`minimal`, `low`, `medium`, `high`, `xhigh`) when omitted in `joinChannel`. |
+
+---
+
+## 2. Common Deployment Recipes
+
+### A. Single Machine, Multiple Shells (Zero Config — Loopback Default)
+Register the binary/jar in every harness with no extra flags. All local shells bind strictly to `127.0.0.1`, share `~/.tigerteam-mcp`, discover the `:8089` Hub via `~/.tigerteam-mcp/hub.json`, and fail over cleanly if the `:8089` shell exits — with zero LAN listeners or firewall prompts.
+
+### B. Multiple Machines on a LAN or Shared Wi-Fi (`TIGERTEAM_AUTH_TOKEN`)
+Set an identical `TIGERTEAM_AUTH_TOKEN=<strong-random-secret>` in the MCP server environment on your Windows workstation, Linux box, and Mac. Each node keeps its Operator Console and `/mcp` strictly on `127.0.0.1` while enabling mDNS (`_tigerteam-mcp._tcp.local.`) and an auto-generated **TLS 1.3 (`https://`)** cluster listener authenticated with zero-secret-leak mutual certificate-bound HMAC-SHA256 — no TLS certificates or CA truststores to configure.
+
+### C. Cross-Subnet / Tailscale / Firewall-Friendly Fixed Port
+When multicast UDP is not routed across subnets (e.g. Tailscale or a cloud VM), pick an initial Hub machine with `TIGERTEAM_AUTH_TOKEN=<secret>` and `TIGERTEAM_LAN_PORT=8443`, and set `TIGERTEAM_AUTH_TOKEN=<secret>` + `TIGERTEAM_HUB_URL=https://<hub-tailscale-ip>:8443` on remote machines.

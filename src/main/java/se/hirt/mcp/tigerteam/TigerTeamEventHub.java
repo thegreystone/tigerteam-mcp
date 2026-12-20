@@ -1,0 +1,804 @@
+/*
+ * Copyright (C) 2026 Marcus Hirt
+ *
+ * This software is free:
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions
+ * are met:
+ *
+ * 1. Redistributions of source code must retain the above copyright
+ *    notice, this list of conditions and the following disclaimer.
+ * 2. Redistributions in binary form must reproduce the above copyright
+ *    notice, this list of conditions and the following disclaimer in the
+ *    documentation and/or other materials provided with the distribution.
+ * 3. The name of the author may not be used to endorse or promote products
+ *    derived from this software without specific prior written permission.
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE AUTHOR ``AS IS'' AND ANY EXPRESSED OR
+ * IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES
+ * OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED.
+ * IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY DIRECT, INDIRECT,
+ * INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT
+ * NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+ * DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+ * THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+ * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF
+ * THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ */
+package se.hirt.mcp.tigerteam;
+
+import tools.jackson.databind.ObjectMapper;
+import io.quarkiverse.mcp.server.Cancellation;
+import io.quarkiverse.mcp.server.McpConnection;
+import io.quarkiverse.mcp.server.McpLog;
+import io.quarkiverse.mcp.server.McpMethod;
+import io.quarkiverse.mcp.server.Progress;
+import io.quarkiverse.mcp.server.ResourceManager;
+import io.quarkiverse.mcp.server.ResourceManager.ResourceInfo;
+import io.quarkiverse.mcp.server.ResourceResponse;
+import io.quarkiverse.mcp.server.TextResourceContents;
+import io.quarkiverse.mcp.server.runtime.Messages;
+import io.quarkiverse.mcp.server.runtime.Sender;
+import io.quarkus.runtime.Startup;
+import io.smallrye.mutiny.Uni;
+import io.smallrye.mutiny.subscription.UniEmitter;
+import io.vertx.core.json.JsonObject;
+import jakarta.annotation.PostConstruct;
+import jakarta.annotation.PreDestroy;
+import jakarta.enterprise.context.ApplicationScoped;
+import jakarta.inject.Inject;
+import org.jboss.logging.Logger;
+import se.hirt.mcp.tigerteam.TigerTeamModel.ChannelAgentRef;
+import se.hirt.mcp.tigerteam.TigerTeamModel.ChannelEvent;
+import se.hirt.mcp.tigerteam.TigerTeamModel.ChannelState;
+import se.hirt.mcp.tigerteam.TigerTeamModel.ChannelSummary;
+import se.hirt.mcp.tigerteam.TigerTeamModel.DocumentSnapshot;
+import se.hirt.mcp.tigerteam.TigerTeamModel.DocumentSummary;
+import se.hirt.mcp.tigerteam.TigerTeamModel.EventType;
+import se.hirt.mcp.tigerteam.TigerTeamModel.PollResult;
+import se.hirt.mcp.tigerteam.TigerTeamStore.StoreMutation;
+
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Consumer;
+
+/**
+ * Coordinates real-time MCP events across connected harnesses and browser operators:
+ * <ul>
+ * <li>Dynamic MCP {@link ResourceManager} registration with {@code notifications/resources/updated}
+ * and {@code notifications/resources/list_changed} push events.</li>
+ * <li>Session-bound {@link McpLog} {@code notifications/message} push notifications over Streamable
+ * HTTP / SSE.</li>
+ * <li>Non-blocking Mutiny {@link Uni} waiters for {@code waitForEvents} with MCP
+ * {@link Cancellation}, {@link Progress} heartbeats, and cross-process SQLite WAL change
+ * detection.</li>
+ * </ul>
+ */
+@Startup
+@ApplicationScoped
+public class TigerTeamEventHub {
+
+	private static final Logger LOG = Logger.getLogger(TigerTeamEventHub.class);
+
+	@Inject
+	TigerTeamStore store;
+
+	@Inject
+	TigerTeamConfig config;
+
+	@Inject
+	ResourceManager resourceManager;
+
+	@Inject
+	ObjectMapper mapper;
+
+	private final Map<String, BoundSession> sessionsByKey = new ConcurrentHashMap<>();
+	private final Map<String, String> knownAgentTokens = new ConcurrentHashMap<>();
+	private final Map<String, ResourceInfo> registeredResources = new ConcurrentHashMap<>();
+	private final Map<String, CopyOnWriteArrayList<EventWaiter>> waitersByChannel = new ConcurrentHashMap<>();
+	private final CopyOnWriteArrayList<Consumer<ChannelEvent>> sseSubscribers = new CopyOnWriteArrayList<>();
+	private final CopyOnWriteArrayList<Consumer<ChannelAgentRef>> disconnectListeners = new CopyOnWriteArrayList<>();
+	private final Map<String, Long> lastObservedSeqByChannel = new ConcurrentHashMap<>();
+
+	private ScheduledExecutorService scheduler;
+
+	@PostConstruct
+	void init() {
+		scheduler = Executors.newSingleThreadScheduledExecutor(r -> {
+			Thread t = new Thread(r, "tigerteam-mcp-event-hub");
+			t.setDaemon(true);
+			return t;
+		});
+
+		store.addMutationListener(this::onStoreMutation);
+		initializeCursorsAndResourcesFromStore();
+
+		// Cross-process WAL tailer (wakes waiters if a separate STDIO process writes directly to tigerteam.db).
+		scheduler.scheduleWithFixedDelay(this::pollCrossProcessChangesIfNeeded, 500, 500, TimeUnit.MILLISECONDS);
+		// Fast local MCP session close detector (marks disconnected stdio / SSE agents OFFLINE within <= 1s).
+		scheduler.scheduleWithFixedDelay(this::reapClosedSessions, 1000, 1000, TimeUnit.MILLISECONDS);
+	}
+
+	@PreDestroy
+	void shutdown() {
+		if (scheduler != null) {
+			scheduler.shutdownNow();
+		}
+	}
+
+	public void addDisconnectListener(Consumer<ChannelAgentRef> listener) {
+		disconnectListeners.add(Objects.requireNonNull(listener, "listener"));
+	}
+
+	public void bindSession(McpConnection connection, McpLog log, String channel, String agentId) {
+		bindSession(connection, log, channel, agentId, null);
+	}
+
+	public void bindSession(
+		McpConnection connection, McpLog log, String channel, String agentId, String reconnectToken) {
+		String normChannel = TigerTeamStore.normalizeChannelName(channel);
+		String validAgent = TigerTeamStore.validateAgentId(agentId, false);
+		if (reconnectToken != null && !reconnectToken.isBlank()) {
+			knownAgentTokens.put(normChannel + "::" + validAgent, reconnectToken.trim());
+		}
+		if (connection == null || connection.id() == null) {
+			return;
+		}
+		String key = sessionKey(connection.id(), normChannel);
+		boolean persistent = !connection.isTransient();
+		sessionsByKey.compute(key, (k, prev) -> {
+			String effectiveToken = (reconnectToken != null && !reconnectToken.isBlank()) ? reconnectToken.trim()
+					: (prev != null && validAgent.equals(prev.agentId()) ? prev.reconnectToken() : null);
+			McpLog effectiveLog = log != null ? log : (prev != null ? prev.log() : null);
+			return new BoundSession(connection, effectiveLog, normChannel, validAgent, persistent, effectiveToken);
+		});
+	}
+
+	public void rememberAgentToken(String rawChannel, String rawAgentId, String reconnectToken) {
+		if (rawChannel == null || rawChannel.isBlank() || rawAgentId == null || rawAgentId.isBlank()
+				|| reconnectToken == null || reconnectToken.isBlank()) {
+			return;
+		}
+		String normChannel = TigerTeamStore.normalizeChannelName(rawChannel);
+		String validAgent = TigerTeamStore.validateAgentId(rawAgentId, false);
+		knownAgentTokens.put(normChannel + "::" + validAgent, reconnectToken.trim());
+	}
+
+	public String knownReconnectToken(String rawChannel, String rawAgentId) {
+		if (rawChannel == null || rawChannel.isBlank() || rawAgentId == null || rawAgentId.isBlank()) {
+			return null;
+		}
+		try {
+			String normChannel = TigerTeamStore.normalizeChannelName(rawChannel);
+			String validAgent = TigerTeamStore.validateAgentId(rawAgentId, false);
+			String direct = knownAgentTokens.get(normChannel + "::" + validAgent);
+			if (direct != null) {
+				return direct;
+			}
+			for (BoundSession s : sessionsByKey.values()) {
+				if (normChannel.equals(s.channel()) && validAgent.equals(s.agentId()) && s.reconnectToken() != null) {
+					return s.reconnectToken();
+				}
+			}
+		} catch (Exception ignored) {
+		}
+		return null;
+	}
+
+	public String boundReconnectToken(McpConnection connection, String rawChannel, String rawAgentId) {
+		if (connection == null || connection.id() == null || rawChannel == null || rawChannel.isBlank()
+				|| rawAgentId == null || rawAgentId.isBlank()) {
+			return null;
+		}
+		String normChannel = TigerTeamStore.normalizeChannelName(rawChannel);
+		String validAgent = TigerTeamStore.validateAgentId(rawAgentId, false);
+		BoundSession bound = sessionsByKey.get(sessionKey(connection.id(), normChannel));
+		if (bound != null && validAgent.equals(bound.agentId())) {
+			return bound.reconnectToken();
+		}
+		return null;
+	}
+
+	public void unbindAgentSession(String channel, String agentId) {
+		if (channel == null || channel.isBlank() || agentId == null || agentId.isBlank()) {
+			return;
+		}
+		String normChannel = TigerTeamStore.normalizeChannelName(channel);
+		knownAgentTokens.remove(normChannel + "::" + agentId.trim());
+		sessionsByKey.entrySet()
+				.removeIf(e -> normChannel.equals(e.getValue().channel()) && agentId.equals(e.getValue().agentId()));
+	}
+
+	/**
+	 * Resolves and verifies an authenticated channel actor for mutating or targeted operations.
+	 * Never permits the internal {@code operator} actor, never crosses channel boundaries, and
+	 * enforces per-channel session binding on live {@link McpConnection}s.
+	 */
+	public String requireSessionActor(String explicitAgentId, McpConnection connection, String rawChannel) {
+		String normChannel = TigerTeamStore.normalizeChannelName(rawChannel);
+		String validatedExplicit = (explicitAgentId != null && !explicitAgentId.isBlank())
+				? TigerTeamStore.validateAgentId(explicitAgentId, false) : null;
+
+		if (connection != null && connection.id() != null) {
+			BoundSession bound = sessionsByKey.get(sessionKey(connection.id(), normChannel));
+			if (bound == null || bound.connection().status() == McpConnection.Status.CLOSED) {
+				throw new SecurityException("MCP session has not joined #" + normChannel
+						+ "; call joinChannel first (providing reconnectToken if resuming an existing agentId)");
+			}
+			if (validatedExplicit != null && !validatedExplicit.equals(bound.agentId())) {
+				throw new SecurityException("MCP session on #" + normChannel + " is bound to '" + bound.agentId()
+						+ "' and cannot act as '" + validatedExplicit + "'");
+			}
+			return bound.agentId();
+		}
+		return validatedExplicit;
+	}
+
+	/**
+	 * Resolves an optional viewer identity for read operations. Rejects {@code operator} and
+	 * prevents an MCP connection from claiming an unbound or mismatched {@code agentId}.
+	 */
+	public String resolveViewerId(String explicitAgentId, McpConnection connection, String rawChannel) {
+		String normChannel = (rawChannel != null && !rawChannel.isBlank())
+				? TigerTeamStore.normalizeChannelName(rawChannel) : null;
+		String validatedExplicit = (explicitAgentId != null && !explicitAgentId.isBlank())
+				? TigerTeamStore.validateAgentId(explicitAgentId, false) : null;
+
+		if (connection != null && connection.id() != null) {
+			BoundSession bound = normChannel != null ? sessionsByKey.get(sessionKey(connection.id(), normChannel))
+					: null;
+			if (bound != null && bound.connection().status() != McpConnection.Status.CLOSED) {
+				if (validatedExplicit != null && !validatedExplicit.equals(bound.agentId())) {
+					throw new SecurityException("MCP session on #" + normChannel + " is bound to '" + bound.agentId()
+							+ "' and cannot view as '" + validatedExplicit + "'");
+				}
+				return bound.agentId();
+			}
+			if (validatedExplicit != null) {
+				throw new SecurityException("MCP session has not joined #" + normChannel + " as '" + validatedExplicit
+						+ "'; call joinChannel first");
+			}
+			return null;
+		}
+		return validatedExplicit;
+	}
+
+	public Runnable subscribeSse(Consumer<ChannelEvent> subscriber) {
+		sseSubscribers.add(subscriber);
+		return () -> sseSubscribers.remove(subscriber);
+	}
+
+	public Set<String> activeChannelAgentKeys() {
+		reapClosedSessions();
+		Set<String> active = ConcurrentHashMap.newKeySet();
+		for (BoundSession s : sessionsByKey.values()) {
+			if (s.connection().status() != McpConnection.Status.CLOSED) {
+				active.add(s.channel() + "::" + s.agentId());
+			}
+		}
+		return active;
+	}
+
+	public List<ChannelAgentRef> activeLocalSessions() {
+		reapClosedSessions();
+		Map<String, ChannelAgentRef> activeByAgent = new LinkedHashMap<>();
+		for (BoundSession s : sessionsByKey.values()) {
+			if (s.connection().status() != McpConnection.Status.CLOSED) {
+				String key = s.channel() + "::" + s.agentId();
+				ChannelAgentRef prev = activeByAgent.get(key);
+				if (prev == null || (!prev.persistentSession() && s.persistent())) {
+					activeByAgent.put(key, new ChannelAgentRef(s.channel(), s.agentId(), s.persistent()));
+				}
+			}
+		}
+		return List.copyOf(activeByAgent.values());
+	}
+
+	public void reapClosedSessions() {
+		List<ChannelAgentRef> disconnected = null;
+		for (Map.Entry<String, BoundSession> entry : sessionsByKey.entrySet()) {
+			BoundSession s = entry.getValue();
+			if (s.connection().status() == McpConnection.Status.CLOSED) {
+				if (sessionsByKey.remove(entry.getKey(), s) && s.persistent()
+						&& !hasActiveSessionFor(s.channel(), s.agentId())) {
+					if (disconnected == null) {
+						disconnected = new ArrayList<>();
+					}
+					disconnected.add(new ChannelAgentRef(s.channel(), s.agentId(), true));
+				}
+			}
+		}
+		if (disconnected != null) {
+			for (ChannelAgentRef ref : disconnected) {
+				for (Consumer<ChannelAgentRef> listener : disconnectListeners) {
+					try {
+						listener.accept(ref);
+					} catch (Exception e) {
+						LOG.debug("Disconnect listener failed", e);
+					}
+				}
+			}
+		}
+	}
+
+	private boolean hasActiveSessionFor(String channel, String agentId) {
+		for (BoundSession other : sessionsByKey.values()) {
+			if (channel.equals(other.channel()) && agentId.equals(other.agentId())
+					&& other.connection().status() != McpConnection.Status.CLOSED) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	public void onReplicatedSnapshotApplied() {
+		registerResourcesFromStore();
+		deliverUnseenStoreEvents(true);
+	}
+
+	public Uni<PollResult> waitForEvents(
+		String rawChannel, long afterSeq, int limit, int timeoutSeconds, Set<EventType> typeFilter,
+		String mentionTargetAgentId, Cancellation cancellation, Progress progress) {
+		String channel = TigerTeamStore.normalizeChannelName(rawChannel);
+		PollResult immediate = store.pollEventsWithCursor(channel, afterSeq, limit, typeFilter, mentionTargetAgentId);
+		if (!immediate.events().isEmpty()) {
+			return Uni.createFrom().item(immediate);
+		}
+
+		int clampedTimeout = Math.max(1, Math.min(config.maxWaitSeconds(), timeoutSeconds));
+		if (cancellation != null && cancellation.check().isRequested()) {
+			return Uni.createFrom().item(immediate);
+		}
+
+		return Uni.createFrom().emitter(emitter -> {
+			EventWaiter waiter = new EventWaiter(channel, afterSeq, limit, typeFilter, mentionTargetAgentId,
+					cancellation, emitter);
+			CopyOnWriteArrayList<EventWaiter> channelWaiters = waitersByChannel.computeIfAbsent(channel,
+					k -> new CopyOnWriteArrayList<>());
+			channelWaiters.add(waiter);
+
+			// Re-check immediately after registration so no event between the initial check and add() is missed.
+			PollResult postReg = store.pollEventsWithCursor(channel, afterSeq, limit, typeFilter, mentionTargetAgentId);
+			if (!postReg.events().isEmpty() && waiter.tryComplete(postReg)) {
+				channelWaiters.remove(waiter);
+				return;
+			}
+
+			ScheduledFuture<?> heartbeatTask = scheduleProgressAndCancellationCheck(waiter, channelWaiters, progress,
+					clampedTimeout);
+			ScheduledFuture<?> timeoutTask = scheduler.schedule(() -> {
+				if (!waiter.isDone()) {
+					PollResult finalPoll = safeFinalPoll(waiter);
+					if (waiter.tryComplete(finalPoll)) {
+						channelWaiters.remove(waiter);
+					}
+				}
+			}, clampedTimeout, TimeUnit.SECONDS);
+
+			waiter.attachFutures(heartbeatTask, timeoutTask);
+			emitter.onTermination(() -> {
+				waiter.cancelFutures();
+				channelWaiters.remove(waiter);
+			});
+		});
+	}
+
+	private PollResult safeFinalPoll(EventWaiter waiter) {
+		try {
+			return store.pollEventsWithCursor(waiter.channel, waiter.afterSeq, waiter.limit, waiter.typeFilter,
+					waiter.mentionTargetAgentId);
+		} catch (Exception e) {
+			return new PollResult(List.of(), Math.max(0L, waiter.afterSeq));
+		}
+	}
+
+	private ScheduledFuture<?> scheduleProgressAndCancellationCheck(
+		EventWaiter waiter, CopyOnWriteArrayList<EventWaiter> channelWaiters, Progress progress, int totalSeconds) {
+		final long startedNanos = System.nanoTime();
+		return scheduler.scheduleWithFixedDelay(() -> {
+			if (waiter.isDone()) {
+				return;
+			}
+			if (waiter.cancellation != null && waiter.cancellation.check().isRequested()) {
+				if (waiter.tryComplete(safeFinalPoll(waiter))) {
+					channelWaiters.remove(waiter);
+				}
+				return;
+			}
+			if (progress != null && progress.token().isPresent()) {
+				long elapsedSec = TimeUnit.NANOSECONDS.toSeconds(System.nanoTime() - startedNanos);
+				try {
+					progress.notificationBuilder().setProgress(Math.min(elapsedSec, totalSeconds))
+							.setTotal(totalSeconds)
+							.setMessage("Waiting for events on #" + waiter.channel + " after seq " + waiter.afterSeq)
+							.build().sendAndForget();
+				} catch (Exception ignored) {
+				}
+			}
+		}, 1, 2, TimeUnit.SECONDS);
+	}
+
+	private void onStoreMutation(StoreMutation mutation) {
+		ChannelEvent ev = mutation.event();
+		String channel = ev.channel();
+		lastObservedSeqByChannel.merge(channel, ev.seq(), Math::max);
+
+		syncChannelResources(channel, mutation.updatedDocumentName(), ev.type() == EventType.DOCUMENT_DELETED);
+		if (mutation.resourceListChanged()) {
+			try {
+				resourceManager.notifyListChanged(c -> true);
+			} catch (Exception e) {
+				LOG.debug("notifyListChanged failed", e);
+			}
+		}
+
+		notifyResourceUpdates(channel, mutation.updatedDocumentName());
+		pushMcpLogNotification(ev);
+		wakeChannelWaiters(channel);
+		broadcastSse(ev);
+	}
+
+	private void initializeCursorsAndResourcesFromStore() {
+		try {
+			for (ChannelSummary ch : store.listChannels()) {
+				lastObservedSeqByChannel.put(ch.name(), ch.lastEventSeq());
+				ensureChannelCoreResources(ch.name());
+				for (DocumentSummary doc : store.listDocuments(ch.name(), TigerTeamModel.OPERATOR_ACTOR)) {
+					ensureDocumentResource(ch.name(), doc.name(), doc.mimeType());
+				}
+			}
+		} catch (Exception e) {
+			LOG.warn("Could not pre-register existing channel resources", e);
+		}
+	}
+
+	private void registerResourcesFromStore() {
+		try {
+			for (ChannelSummary ch : store.listChannels()) {
+				ensureChannelCoreResources(ch.name());
+				for (DocumentSummary doc : store.listDocuments(ch.name(), TigerTeamModel.OPERATOR_ACTOR)) {
+					ensureDocumentResource(ch.name(), doc.name(), doc.mimeType());
+				}
+			}
+		} catch (Exception e) {
+			LOG.warn("Could not sync channel resources", e);
+		}
+	}
+
+	private void syncChannelResources(String channel, String docName, boolean deleted) {
+		try {
+			ensureChannelCoreResources(channel);
+			if (docName == null) {
+				return;
+			}
+			String uri = docUri(channel, docName);
+			if (deleted) {
+				registeredResources.remove(uri);
+				try {
+					resourceManager.removeResource(uri);
+				} catch (Exception ignored) {
+				}
+			} else {
+				ensureDocumentResource(channel, docName, docName.endsWith(".md") ? "text/markdown" : "text/plain");
+			}
+		} catch (Exception e) {
+			LOG.warnf(e, "Resource sync failed for #%s / %s", channel, docName);
+		}
+	}
+
+	private void ensureChannelCoreResources(String channel) {
+		String stateUri = stateUri(channel);
+		registeredResources.computeIfAbsent(stateUri, uri -> {
+			try {
+				return resourceManager.newResource(uri).setUri(uri).setTitle("#" + channel + " Channel State")
+						.setDescription(
+								"Live membership, coordinator role, documents, and recent events for #" + channel)
+						.setMimeType("application/json").setHandler(args -> {
+							String viewer = resolveViewerId(null, args.connection(), channel);
+							ChannelState state = store.getChannelState(channel, viewer, 30);
+							return new ResourceResponse(TextResourceContents.create(uri, toPrettyJson(state)));
+						}).register();
+			} catch (Exception e) {
+				ResourceInfo existing = resourceManager.getResource(uri);
+				if (existing != null) {
+					return existing;
+				}
+				throw e;
+			}
+		});
+
+		String eventsUri = eventsUri(channel);
+		registeredResources.computeIfAbsent(eventsUri, uri -> {
+			try {
+				return resourceManager.newResource(uri).setUri(uri).setTitle("#" + channel + " Event Stream")
+						.setDescription("Recent collaboration events for #" + channel).setMimeType("application/json")
+						.setHandler(args -> {
+							List<ChannelEvent> events = store.pollEvents(channel, 0L, 100, Set.of(), null);
+							return new ResourceResponse(TextResourceContents.create(uri, toPrettyJson(events)));
+						}).register();
+			} catch (Exception e) {
+				ResourceInfo existing = resourceManager.getResource(uri);
+				if (existing != null) {
+					return existing;
+				}
+				throw e;
+			}
+		});
+	}
+
+	private void ensureDocumentResource(String channel, String docName, String mimeType) {
+		String uri = docUri(channel, docName);
+		registeredResources.computeIfAbsent(uri, u -> {
+			try {
+				return resourceManager.newResource(u).setUri(u).setTitle("#" + channel + " / " + docName)
+						.setDescription("Channel document '" + docName + "' in #" + channel).setMimeType(mimeType)
+						.setHandler(args -> {
+							String viewer = resolveViewerId(null, args.connection(), channel);
+							DocumentSnapshot snap = store.readDocument(channel, docName, viewer, null);
+							return new ResourceResponse(
+									new TextResourceContents(u, snap.content(), snap.summary().mimeType()));
+						}).register();
+			} catch (Exception e) {
+				ResourceInfo existing = resourceManager.getResource(u);
+				if (existing != null) {
+					return existing;
+				}
+				throw e;
+			}
+		});
+	}
+
+	private void notifyResourceUpdates(String channel, String updatedDocName) {
+		sendResourceUpdate(stateUri(channel));
+		sendResourceUpdate(eventsUri(channel));
+		if (updatedDocName != null) {
+			sendResourceUpdate(docUri(channel, updatedDocName));
+		}
+	}
+
+	private void sendResourceUpdate(String uri) {
+		ResourceInfo info = registeredResources.get(uri);
+		if (info == null) {
+			info = resourceManager.getResource(uri);
+		}
+		if (info != null) {
+			try {
+				info.sendUpdateAndForget();
+			} catch (Exception e) {
+				LOG.debugf(e, "Failed to push resource update for %s", uri);
+			}
+		}
+	}
+
+	private void pushMcpLogNotification(ChannelEvent ev) {
+		reapClosedSessions();
+		String mentionSuffix = (ev.mentions() != null && !ev.mentions().isEmpty() && !ev.summary().contains("@"))
+				? " (mentions: @" + String.join(", @", ev.mentions()) + ")" : "";
+		String messageText = "[tigerteam #%s seq=%d %s] %s%s".formatted(ev.channel(), ev.seq(), ev.type(), ev.summary(),
+				mentionSuffix);
+		for (BoundSession session : sessionsByKey.values()) {
+			if (!ev.channel().equals(session.channel())) {
+				continue;
+			}
+			if (ev.actorId().equals(session.agentId())) {
+				continue;
+			}
+			McpConnection conn = session.connection();
+			if (conn == null || conn.isTransient() || conn.status() != McpConnection.Status.IN_OPERATION) {
+				continue;
+			}
+			McpLog.LogLevel threshold = conn.logLevel();
+			if (threshold != null && !McpLog.LogLevel.INFO.isAtLeast(threshold)) {
+				continue;
+			}
+			if (conn instanceof Sender sender) {
+				try {
+					JsonObject notification = Messages.newNotification(McpMethod.NOTIFICATIONS_MESSAGE.jsonRpcName(),
+							Messages.newLog(McpLog.LogLevel.INFO, "tigerteam", messageText));
+					sender.send(notification);
+				} catch (Exception e) {
+					LOG.debug("Failed to push notifications/message via McpConnection Sender", e);
+				}
+			}
+		}
+	}
+
+	private void wakeChannelWaiters(String channel) {
+		CopyOnWriteArrayList<EventWaiter> waiters = waitersByChannel.get(channel);
+		if (waiters == null || waiters.isEmpty()) {
+			return;
+		}
+		for (EventWaiter w : waiters) {
+			if (w.isDone()) {
+				waiters.remove(w);
+				continue;
+			}
+			try {
+				PollResult matching = store.pollEventsWithCursor(channel, w.afterSeq, w.limit, w.typeFilter,
+						w.mentionTargetAgentId);
+				if (!matching.events().isEmpty() && w.tryComplete(matching)) {
+					waiters.remove(w);
+				}
+			} catch (Exception e) {
+				if (w.tryFail(e)) {
+					waiters.remove(w);
+				}
+			}
+		}
+	}
+
+	private void broadcastSse(ChannelEvent ev) {
+		for (Consumer<ChannelEvent> sub : sseSubscribers) {
+			try {
+				sub.accept(ev);
+			} catch (Exception ignored) {
+			}
+		}
+	}
+
+	private synchronized void deliverUnseenStoreEvents(boolean pushMcpLogs) {
+		boolean listChanged = false;
+		for (ChannelSummary ch : store.listChannels()) {
+			long prev = lastObservedSeqByChannel.getOrDefault(ch.name(), 0L);
+			long targetSeq = ch.lastEventSeq();
+			if (targetSeq <= prev) {
+				continue;
+			}
+			long cursor = prev;
+			while (cursor < targetSeq) {
+				List<ChannelEvent> batch = store.pollEvents(ch.name(), cursor, 200, Set.of(), null);
+				if (batch.isEmpty()) {
+					cursor = targetSeq;
+					break;
+				}
+				for (ChannelEvent ev : batch) {
+					if (ev.type() == EventType.CHANNEL_CREATED) {
+						syncChannelResources(ch.name(), null, false);
+						listChanged = true;
+					} else if (ev.type() == EventType.DOCUMENT_CREATED) {
+						syncChannelResources(ch.name(), ev.targetId(), false);
+						listChanged = true;
+					} else if (ev.type() == EventType.DOCUMENT_DELETED) {
+						syncChannelResources(ch.name(), ev.targetId(), true);
+						listChanged = true;
+					}
+					notifyResourceUpdates(ch.name(),
+							(ev.type() == EventType.DOCUMENT_CREATED || ev.type() == EventType.DOCUMENT_UPDATED)
+									? ev.targetId() : null);
+					if (pushMcpLogs) {
+						pushMcpLogNotification(ev);
+					}
+					broadcastSse(ev);
+					cursor = Math.max(cursor, ev.seq());
+				}
+			}
+			lastObservedSeqByChannel.merge(ch.name(), Math.max(cursor, targetSeq), Math::max);
+			wakeChannelWaiters(ch.name());
+		}
+		if (listChanged) {
+			try {
+				resourceManager.notifyListChanged(c -> true);
+			} catch (Exception e) {
+				LOG.debug("notifyListChanged failed", e);
+			}
+		}
+	}
+
+	private void pollCrossProcessChangesIfNeeded() {
+		boolean anyActiveWaiters = waitersByChannel.values().stream().anyMatch(list -> !list.isEmpty());
+		if (!anyActiveWaiters && sseSubscribers.isEmpty() && sessionsByKey.isEmpty()) {
+			return;
+		}
+		try {
+			registerResourcesFromStore();
+			deliverUnseenStoreEvents(true);
+		} catch (Exception e) {
+			LOG.debug("Cross-process WAL poll error", e);
+		}
+	}
+
+	private String toPrettyJson(Object obj) {
+		try {
+			return mapper.writerWithDefaultPrettyPrinter().writeValueAsString(obj);
+		} catch (Exception e) {
+			return "{}";
+		}
+	}
+
+	public static String stateUri(String channel) {
+		return "tigerteam://channels/" + channel + "/state";
+	}
+
+	public static String eventsUri(String channel) {
+		return "tigerteam://channels/" + channel + "/events";
+	}
+
+	public static String docUri(String channel, String docName) {
+		return "tigerteam://channels/" + channel + "/docs/" + docName;
+	}
+
+	private static String sessionKey(String connectionId, String channel) {
+		return connectionId + "::" + channel;
+	}
+
+	private record BoundSession(McpConnection connection, McpLog log, String channel, String agentId,
+			boolean persistent, String reconnectToken) {
+	}
+
+	private static final class EventWaiter {
+		final String channel;
+		final long afterSeq;
+		final int limit;
+		final Set<EventType> typeFilter;
+		final String mentionTargetAgentId;
+		final Cancellation cancellation;
+		private final UniEmitter<? super PollResult> emitter;
+		private final AtomicBoolean completed = new AtomicBoolean();
+		private volatile ScheduledFuture<?> heartbeatFuture;
+		private volatile ScheduledFuture<?> timeoutFuture;
+
+		EventWaiter(String channel, long afterSeq, int limit, Set<EventType> typeFilter, String mentionTargetAgentId,
+				Cancellation cancellation, UniEmitter<? super PollResult> emitter) {
+			this.channel = channel;
+			this.afterSeq = afterSeq;
+			this.limit = limit;
+			this.typeFilter = typeFilter;
+			this.mentionTargetAgentId = mentionTargetAgentId;
+			this.cancellation = cancellation;
+			this.emitter = emitter;
+		}
+
+		void attachFutures(ScheduledFuture<?> heartbeatFuture, ScheduledFuture<?> timeoutFuture) {
+			this.heartbeatFuture = heartbeatFuture;
+			this.timeoutFuture = timeoutFuture;
+			if (completed.get()) {
+				cancelFutures();
+			}
+		}
+
+		boolean isDone() {
+			return completed.get();
+		}
+
+		boolean tryComplete(PollResult result) {
+			if (!completed.compareAndSet(false, true)) {
+				return false;
+			}
+			cancelFutures();
+			emitter.complete(result);
+			return true;
+		}
+
+		boolean tryFail(Throwable t) {
+			if (!completed.compareAndSet(false, true)) {
+				return false;
+			}
+			cancelFutures();
+			emitter.fail(t);
+			return true;
+		}
+
+		void cancelFutures() {
+			ScheduledFuture<?> hb = heartbeatFuture;
+			if (hb != null) {
+				hb.cancel(false);
+			}
+			ScheduledFuture<?> to = timeoutFuture;
+			if (to != null) {
+				to.cancel(false);
+			}
+		}
+	}
+}

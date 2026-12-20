@@ -1,0 +1,1215 @@
+/*
+ * Copyright (C) 2026 Marcus Hirt
+ *
+ * This software is free:
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions
+ * are met:
+ *
+ * 1. Redistributions of source code must retain the above copyright
+ *    notice, this list of conditions and the following disclaimer.
+ * 2. Redistributions in binary form must reproduce the above copyright
+ *    notice, this list of conditions and the following disclaimer in the
+ *    documentation and/or other materials provided with the distribution.
+ * 3. The name of the author may not be used to endorse or promote products
+ *    derived from this software without specific prior written permission.
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE AUTHOR ``AS IS'' AND ANY EXPRESSED OR
+ * IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES
+ * OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED.
+ * IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY DIRECT, INDIRECT,
+ * INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT
+ * NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+ * DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+ * THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+ * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF
+ * THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ */
+package se.hirt.mcp.tigerteam;
+
+import com.sun.net.httpserver.HttpServer;
+import com.sun.net.httpserver.HttpsConfigurator;
+import com.sun.net.httpserver.HttpsServer;
+import io.quarkiverse.mcp.server.McpConnection;
+import io.quarkiverse.mcp.server.McpLog;
+import io.quarkiverse.mcp.server.TextContent;
+import io.quarkiverse.mcp.server.ToolCallException;
+import io.quarkiverse.mcp.server.ToolResponse;
+import io.quarkiverse.mcp.server.runtime.Sender;
+import io.quarkus.test.junit.QuarkusTest;
+import io.restassured.RestAssured;
+import io.restassured.response.Response;
+import io.smallrye.mutiny.Uni;
+import io.vertx.core.json.JsonObject;
+import jakarta.inject.Inject;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import se.hirt.mcp.tigerteam.TigerTeamModel.AccessLevel;
+import se.hirt.mcp.tigerteam.TigerTeamModel.ChannelEvent;
+import se.hirt.mcp.tigerteam.TigerTeamModel.ClusterSnapshot;
+import se.hirt.mcp.tigerteam.TigerTeamModel.DocumentSummary;
+import se.hirt.mcp.tigerteam.TigerTeamModel.EventType;
+import se.hirt.mcp.tigerteam.TigerTeamModel.HubHealth;
+import se.hirt.mcp.tigerteam.TigerTeamModel.ReplicatedChannelDump;
+import se.hirt.mcp.tigerteam.TigerTeamModel.ReplicatedDocumentDump;
+import se.hirt.mcp.tigerteam.TigerTeamModel.ReplicatedRevisionDump;
+import se.hirt.mcp.tigerteam.TigerTeamStore.SnapshotImportOutcome;
+import se.hirt.mcp.tigerteam.TigerTeamTlsAndAuth.ReplayGuard;
+import se.hirt.mcp.tigerteam.TigerTeamTlsAndAuth.SelfSignedTlsIdentity;
+import se.hirt.mcp.tigerteam.TigerTeamTlsAndAuth.TlsPinRegistry;
+import se.hirt.mcp.tigerteam.OperatorWebConsole.OperatorAuthDecision;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
+
+import javax.net.ssl.SSLHandshakeException;
+import java.lang.reflect.Proxy;
+import java.net.InetSocketAddress;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.Base64;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+/**
+ * Regression and security boundary suite covering snapshot-waiter wakeups, sparse filtered event
+ * polling, Operator Console loopback/CSRF/DNS-rebinding/XSS/draft isolation, per-channel MCP
+ * session ownership &amp; {@code reconnectToken} enforcement, TLS 1.3 mutual certificate-bound HMAC
+ * verification, {@code storageInstanceId} &amp; {@code clusterId} snapshot safety, and idempotent
+ * {@code requestId} RPC deduplication.
+ */
+@QuarkusTest
+class TigerTeamSecurityAndRegressionTest {
+
+	@Inject
+	TigerTeamClusterService cluster;
+
+	@Inject
+	TigerTeamStore store;
+
+	@Inject
+	TigerTeamEventHub eventHub;
+
+	@Inject
+	TigerTeamTools tools;
+
+	@Inject
+	ObjectMapper mapper;
+
+	@Test
+	void snapshotImportWakesRegisteredWaiterAndDeliversAllPaginatedSseDeltas() throws Exception {
+		store.joinChannel("snap-wait-ch", "gemini", "Gemini", "agy", null, null, "COORDINATOR", false, null);
+		store.joinChannel("snap-wait-ch", "claude", "Claude", "claude-code", null, null, null, false, null);
+		long baselineSeq = store.latestEventSeq("snap-wait-ch");
+
+		List<ChannelEvent> sseDelivered = new CopyOnWriteArrayList<>();
+		Runnable unsubscribe = eventHub.subscribeSse(ev -> {
+			if ("snap-wait-ch".equals(ev.channel())) {
+				sseDelivered.add(ev);
+			}
+		});
+
+		try {
+			CompletableFuture<ToolResponse> waiter = tools
+					.waitForEvents("snap-wait-ch", baselineSeq, 10, 20, null, true, "claude", null, null, null, null)
+					.subscribeAsCompletionStage();
+
+			ClusterSnapshot base = store.exportClusterSnapshot("remote-hub-01", 10L);
+			List<ChannelEvent> expandedEvents = new ArrayList<>(base.events());
+			String now = Instant.now().toString();
+			// Append 230 unrelated events + 1 @claude mention at the end (> 200 single-page batch size!)
+			long nextSeq = base.globalLastSeq();
+			for (int i = 1; i <= 230; i++) {
+				nextSeq++;
+				expandedEvents.add(new ChannelEvent(nextSeq, "snap-wait-ch", EventType.MESSAGE_POSTED, "gemini", null,
+						"gemini: background note " + i, Map.of("body", "note " + i), List.of(), now));
+			}
+			long mentionSeq = ++nextSeq;
+			expandedEvents.add(new ChannelEvent(mentionSeq, "snap-wait-ch", EventType.MESSAGE_POSTED, "gemini", null,
+					"gemini: @claude please review W0-B", Map.of("body", "Hey @claude please review W0-B"),
+					List.of("claude"), now));
+
+			ClusterSnapshot incoming = new ClusterSnapshot("remote-hub-01", 11L, mentionSeq, "/other-machine/tigerteam",
+					base.clusterId(), "distinct-remote-storage-id", base.channels(), base.members(),
+					base.memberTokenHashes(), base.documents(), expandedEvents);
+
+			assertTrue(store.importClusterSnapshot(incoming));
+			eventHub.onReplicatedSnapshotApplied();
+
+			ToolResponse response = waiter.get(3, TimeUnit.SECONDS);
+			assertFalse(response.isError());
+			JsonNode payload = mapper.readTree(((TextContent) response.firstContent()).text());
+			assertFalse(payload.get("timedOut").asBoolean(),
+					"Registered waitForEvents must wake immediately upon snapshot import");
+			assertEquals(1, payload.get("count").asInt());
+			assertEquals(mentionSeq, payload.get("lastSeq").asLong());
+			assertEquals(mentionSeq, payload.get("events").get(0).get("seq").asLong());
+			assertEquals(231, sseDelivered.size(), "All paginated delta events must be broadcast to SSE subscribers");
+		} finally {
+			unsubscribe.run();
+		}
+	}
+
+	@Test
+	void filteredPollEventsFindsSparseMatchBeyondThreeTimesLimitAndMaintainsConsistentCursor() throws Exception {
+		store.joinChannel("sparse-poll-ch", "gemini", "Gemini", "agy", null, null, "COORDINATOR", false, null);
+		store.joinChannel("sparse-poll-ch", "claude", "Claude", "claude-code", null, null, null, false, null);
+		long afterSeq = store.latestEventSeq("sparse-poll-ch");
+
+		for (int i = 0; i < 12; i++) {
+			store.postMessage("sparse-poll-ch", "gemini", "CHAT", null, "Unrelated progress update #" + i, List.of());
+		}
+		ChannelEvent targetMention = store.postMessage("sparse-poll-ch", "gemini", "REVIEW_REQUEST", "Linux statx",
+				"Hey @claude please check overlayfs", List.of());
+		for (int i = 0; i < 3; i++) {
+			store.postMessage("sparse-poll-ch", "gemini", "CHAT", null, "Trailing unrelated note #" + i, List.of());
+		}
+		long endSeq = store.latestEventSeq("sparse-poll-ch");
+
+		// limit=1 with relevantToMeOnly=true must scan past all 12 non-matching events and return targetMention!
+		JsonNode firstPoll = mapper
+				.readTree(tools.pollEvents("sparse-poll-ch", afterSeq, 1, null, true, "claude", null));
+		assertEquals(1, firstPoll.get("count").asInt());
+		assertEquals(targetMention.seq(), firstPoll.get("events").get(0).get("seq").asLong());
+		assertEquals(targetMention.seq(), firstPoll.get("lastSeq").asLong(),
+				"lastSeq must stop at the returned match so subsequent matches are never skipped");
+
+		// Next poll from targetMention.seq() scans the 3 trailing non-matching events and advances cleanly to endSeq
+		JsonNode secondPoll = mapper
+				.readTree(tools.pollEvents("sparse-poll-ch", targetMention.seq(), 1, null, true, "claude", null));
+		assertEquals(0, secondPoll.get("count").asInt());
+		assertEquals(endSeq, secondPoll.get("lastSeq").asLong());
+	}
+
+	@Test
+	void operatorConsoleEnforcesLoopbackDnsRebindingCsrfXssAndDraftSafety() {
+		// 1. Non-loopback LAN client is rejected even if presenting TIGERTEAM_AUTH_TOKEN
+		OperatorAuthDecision lanAttempt = OperatorWebConsole.evaluateOperatorAccess("192.168.1.50", "192.168.1.10:8089",
+				null, null, "application/json", "Bearer cluster-lan-token", null, null, null, null, false);
+		assertFalse(lanAttempt.allowed());
+		assertEquals(403, lanAttempt.statusCode());
+
+		// 2. DNS-rebinding Host header from 127.0.0.1 is rejected
+		OperatorAuthDecision dnsRebind = OperatorWebConsole.evaluateOperatorAccess("127.0.0.1",
+				"evil.rebind.attacker:8089", null, null, null, null, null, null, null, null, false);
+		assertFalse(dnsRebind.allowed());
+		assertEquals(403, dnsRebind.statusCode());
+
+		// 3. Reverse-proxied X-Forwarded-For without TIGERTEAM_OPERATOR_TOKEN is rejected
+		OperatorAuthDecision proxied = OperatorWebConsole.evaluateOperatorAccess("127.0.0.1", "127.0.0.1:8089", null,
+				null, null, null, null, "203.0.113.9", null, null, false);
+		assertFalse(proxied.allowed());
+		assertEquals(403, proxied.statusCode());
+
+		// 4. Browser cross-site CSRF checks on state-changing endpoints
+		OperatorAuthDecision formCsrf = OperatorWebConsole.evaluateOperatorAccess("127.0.0.1", "127.0.0.1:8089", null,
+				null, "application/x-www-form-urlencoded", null, null, null, null, null, true);
+		assertFalse(formCsrf.allowed());
+		assertEquals(415, formCsrf.statusCode());
+
+		OperatorAuthDecision crossOrigin = OperatorWebConsole.evaluateOperatorAccess("127.0.0.1", "127.0.0.1:8089",
+				"https://evil.example", "cross-site", "application/json", null, null, null, null, null, true);
+		assertFalse(crossOrigin.allowed());
+		assertEquals(403, crossOrigin.statusCode());
+
+		OperatorAuthDecision nullOrigin = OperatorWebConsole.evaluateOperatorAccess("127.0.0.1", "127.0.0.1:8089",
+				"null", null, "application/json", null, null, null, null, null, true);
+		assertFalse(nullOrigin.allowed());
+		assertEquals(403, nullOrigin.statusCode());
+
+		// 5. Explicit TIGERTEAM_OPERATOR_TOKEN gates even 127.0.0.1 and accepts Bearer or Basic password
+		OperatorAuthDecision missingOpToken = OperatorWebConsole.evaluateOperatorAccess("127.0.0.1", "127.0.0.1:8089",
+				null, null, null, "Bearer wrong-cluster-token", null, null, null, "op-secret-777", false);
+		assertFalse(missingOpToken.allowed());
+		assertEquals(401, missingOpToken.statusCode());
+		assertTrue(missingOpToken.challengeBasicAuth());
+
+		String basic = "Basic "
+				+ Base64.getEncoder().encodeToString("operator:op-secret-777".getBytes(StandardCharsets.UTF_8));
+		OperatorAuthDecision validBasic = OperatorWebConsole.evaluateOperatorAccess("192.168.1.50", "192.168.1.10:8089",
+				null, null, "application/json", basic, null, null, null, "op-secret-777", true);
+		assertTrue(validBasic.allowed());
+
+		// 6. Live HTTP router enforces Content-Type, Origin, security headers, textContent-only DOM, and draft guard
+		Response badOriginResp = RestAssured.given().header("Content-Type", "application/json")
+				.header("Origin", "https://evil.example").body("{\"channel\":\"blocked-csrf\"}").post("/api/channels");
+		assertEquals(403, badOriginResp.statusCode());
+
+		Response badCtResp = RestAssured.given().header("Content-Type", "text/plain")
+				.body("{\"channel\":\"blocked-ct\"}").post("/api/channels");
+		assertEquals(415, badCtResp.statusCode());
+
+		Response htmlResp = RestAssured.get("/");
+		assertEquals(200, htmlResp.statusCode());
+		assertEquals("DENY", htmlResp.getHeader("X-Frame-Options"));
+		assertNotNull(htmlResp.getHeader("Content-Security-Policy"));
+		String html = htmlResp.asString();
+		assertFalse(html.contains(".innerHTML"), "Console JS must not interpolate agent fields via innerHTML");
+		assertTrue(
+				html.contains("editorDirty") && html.contains("docConflictBanner") && html.contains("remoteDocDeleted")
+						&& html.contains("docLoadSeq") && html.contains("editGeneration"),
+				"Console JS must preserve dirty drafts across updates/deletions and guard async load generations");
+	}
+
+	@Test
+	void mcpSessionIdentityForbidsOperatorSpoofingCrossChannelLeakAndUnauthorizedReconnect() throws Exception {
+		AtomicReference<McpConnection.Status> openStatus = new AtomicReference<>(McpConnection.Status.IN_OPERATION);
+		McpConnection connAlice = stubConnection("sec-conn-alice", openStatus);
+		McpConnection connBob = stubConnection("sec-conn-bob", openStatus);
+		McpConnection connMallory = stubConnection("sec-conn-mallory", openStatus);
+		McpConnection connAliceRestarted = stubConnection("sec-conn-alice-2", openStatus);
+
+		// 1. Reserved 'operator' identity is strictly rejected on every MCP tool
+		assertThrows(ToolCallException.class, () -> tools.joinChannel("sec-id-ch1", "operator", null, "agy", null, null,
+				null, null, null, false, null, null, null, null, connAlice, null));
+		assertThrows(ToolCallException.class,
+				() -> tools.createChannel("sec-op-test", null, "OPERATOR", null, connAlice));
+
+		// 2. Alice joins #sec-id-ch1 as COORDINATOR, receives a secret reconnectToken, and creates a restricted doc
+		ToolResponse aliceJoinResp = tools.joinChannel("sec-id-ch1", "alice", "Alice Lead", "agy", "Gemini Carbon",
+				"high", null, null, "COORDINATOR", false, null, null, null, null, connAlice, null);
+		JsonNode aliceJoinJson = mapper.readTree(((TextContent) aliceJoinResp.firstContent()).text());
+		String aliceReconnectToken = aliceJoinJson.get("reconnectToken").asText();
+		assertNotNull(aliceReconnectToken);
+		assertTrue(aliceReconnectToken.length() >= 32);
+
+		tools.writeDocument("sec-id-ch1", "reviews/confidential.md", "Top secret audit", "Create confidential doc", 0L,
+				"READ_WRITE", "NONE", null, null, connAlice);
+
+		// 3. Bob joins #sec-id-ch1 as COLLABORATOR and attempts to spoof agentId="alice" or "operator"
+		tools.joinChannel("sec-id-ch1", "bob", "Bob Worker", "codex", null, null, null, null, null, false, null, null,
+				null, null, connBob, null);
+
+		assertThrows(ToolCallException.class, () -> tools.writeDocument("sec-id-ch1", "PLAN.md", "Hijacked plan",
+				"spoof", null, null, null, null, "alice", connBob));
+		assertThrows(ToolCallException.class, () -> tools.writeDocument("sec-id-ch1", "PLAN.md", "Operator spoof",
+				"spoof", null, null, null, null, "operator", connBob));
+		assertThrows(ToolCallException.class,
+				() -> tools.readDocument("sec-id-ch1", "reviews/confidential.md", null, "alice", connBob));
+
+		// 4. Unjoined Mallory cannot claim 'alice' on #sec-id-ch1 without reconnectToken or with wrong token
+		assertThrows(ToolCallException.class, () -> tools.joinChannel("sec-id-ch1", "alice", "Impersonator", "codex",
+				null, null, null, null, null, false, null, null, null, null, connMallory, null));
+		assertThrows(ToolCallException.class, () -> tools.joinChannel("sec-id-ch1", "alice", "Impersonator", "codex",
+				null, null, null, null, null, false, null, null, null, "wrong-token-12345", connMallory, null));
+
+		// 5. Cross-channel isolation: Mallory joins #sec-id-ch2 as 'alice', then tries to act on #sec-id-ch1!
+		tools.joinChannel("sec-id-ch2", "alice", "Mallory Alice on ch2", "codex", null, null, null, null, "COORDINATOR",
+				false, null, null, null, null, connMallory, null);
+		assertThrows(ToolCallException.class, () -> tools.writeDocument("sec-id-ch1", "PLAN.md", "Cross-channel hijack",
+				"cross", null, null, null, null, null, connMallory));
+		assertThrows(ToolCallException.class,
+				() -> tools.readDocument("sec-id-ch1", "reviews/confidential.md", null, null, connMallory));
+
+		// 6. Legitimate reconnect with valid reconnectToken from a brand-new MCP session succeeds
+		ToolResponse reconnected = tools.joinChannel("sec-id-ch1", "alice", "Alice Reconnected", "agy", null, null,
+				null, null, null, false, null, null, null, aliceReconnectToken, connAliceRestarted, null);
+		assertFalse(reconnected.isError());
+		ToolResponse planUpdate = tools.writeDocument("sec-id-ch1", "PLAN.md", "# Updated by reconnected Alice\n",
+				"Valid reconnect edit", null, null, null, null, null, connAliceRestarted);
+		assertFalse(planUpdate.isError());
+	}
+
+	@Test
+	void tlsMutualHelloWithholdsCredentialsFromRogueAndMitmPeersAndPreventsReplay() throws Exception {
+		String sharedSecret = "top-secret-lan-token-xyz";
+		HttpClient client = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1)
+				.sslContext(TigerTeamTlsAndAuth.createClusterClientSslContext()).connectTimeout(Duration.ofSeconds(2))
+				.build();
+
+		// 1. Rogue HTTPS server (does not possess sharedSecret)
+		SelfSignedTlsIdentity rogueTls = TigerTeamTlsAndAuth.generateSelfSignedIdentity("rogue-node");
+		List<String> rogueObservedHeaderNames = new CopyOnWriteArrayList<>();
+		List<String> rogueObservedHeaderValues = new CopyOnWriteArrayList<>();
+		AtomicInteger rogueHealthCalls = new AtomicInteger();
+
+		HttpsServer rogueServer = HttpsServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+		rogueServer.setHttpsConfigurator(new HttpsConfigurator(TigerTeamTlsAndAuth.createServerSslContext(rogueTls)));
+		rogueServer.createContext("/api/cluster/hello", ex -> {
+			ex.getRequestHeaders().forEach((k, vals) -> {
+				rogueObservedHeaderNames.add(k);
+				rogueObservedHeaderValues.addAll(vals);
+			});
+			ex.getResponseHeaders().add(TigerTeamTlsAndAuth.HEADER_SERVER_PROOF, "forged-proof");
+			byte[] out = "{\"ok\":true}".getBytes(StandardCharsets.UTF_8);
+			ex.sendResponseHeaders(200, out.length);
+			ex.getResponseBody().write(out);
+			ex.close();
+		});
+		rogueServer.createContext("/api/cluster/health", ex -> {
+			rogueHealthCalls.incrementAndGet();
+			ex.sendResponseHeaders(200, 2);
+			ex.getResponseBody().write("{}".getBytes(StandardCharsets.UTF_8));
+			ex.close();
+		});
+		rogueServer.start();
+
+		// 2. Real Hub HTTPS server + active MITM HTTPS server relaying /api/cluster/hello
+		SelfSignedTlsIdentity realTls = TigerTeamTlsAndAuth.generateSelfSignedIdentity("real-hub");
+		ReplayGuard realReplayGuard = new ReplayGuard();
+		HttpsServer realServer = HttpsServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+		realServer.setHttpsConfigurator(new HttpsConfigurator(TigerTeamTlsAndAuth.createServerSslContext(realTls)));
+		realServer.createContext("/api/cluster/hello", ex -> {
+			String nonce = ex.getRequestHeaders().getFirst(TigerTeamTlsAndAuth.HEADER_HELLO_NONCE);
+			String proof = TigerTeamTlsAndAuth.computeHelloServerProof(sharedSecret, realTls.channelBinding(), nonce);
+			ex.getResponseHeaders().add(TigerTeamTlsAndAuth.HEADER_SERVER_PROOF, proof);
+			byte[] out = "{\"ok\":true}".getBytes(StandardCharsets.UTF_8);
+			ex.sendResponseHeaders(200, out.length);
+			ex.getResponseBody().write(out);
+			ex.close();
+		});
+		realServer.createContext("/api/cluster/health", ex -> {
+			String ts = ex.getRequestHeaders().getFirst(TigerTeamTlsAndAuth.HEADER_AUTH_TS);
+			String nonce = ex.getRequestHeaders().getFirst(TigerTeamTlsAndAuth.HEADER_AUTH_NONCE);
+			String sig = ex.getRequestHeaders().getFirst(TigerTeamTlsAndAuth.HEADER_AUTH_SIG);
+			String expected = TigerTeamTlsAndAuth.computeRequestSignature(sharedSecret, realTls.channelBinding(), "GET",
+					"/api/cluster/health", ts, nonce, TigerTeamTlsAndAuth.sha256Hex(new byte[0]));
+			long nowSec = Instant.now().getEpochSecond();
+			boolean ok = TigerTeamTlsAndAuth.constantTimeEquals(expected, sig)
+					&& realReplayGuard.verifyTimestampAndRecordNonce(Long.parseLong(ts), nonce, nowSec, () -> {
+					});
+			byte[] out = (ok ? "{\"ok\":true}" : "{\"ok\":false}").getBytes(StandardCharsets.UTF_8);
+			ex.sendResponseHeaders(ok ? 200 : 401, out.length);
+			ex.getResponseBody().write(out);
+			ex.close();
+		});
+		realServer.start();
+		String realUrl = "https://127.0.0.1:" + realServer.getAddress().getPort();
+
+		SelfSignedTlsIdentity mitmTls = TigerTeamTlsAndAuth.generateSelfSignedIdentity("mitm-proxy");
+		HttpsServer mitmServer = HttpsServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+		mitmServer.setHttpsConfigurator(new HttpsConfigurator(TigerTeamTlsAndAuth.createServerSslContext(mitmTls)));
+		mitmServer.createContext("/api/cluster/hello", ex -> {
+			// MITM relays client's nonce to the real Hub and replays real Hub's proof over MITM's TLS cert!
+			String nonce = ex.getRequestHeaders().getFirst(TigerTeamTlsAndAuth.HEADER_HELLO_NONCE);
+			HttpRequest relay = HttpRequest.newBuilder(URI.create(realUrl + "/api/cluster/hello"))
+					.header(TigerTeamTlsAndAuth.HEADER_HELLO_NONCE, nonce).GET().build();
+			try {
+				HttpResponse<byte[]> realResp = client.send(relay, HttpResponse.BodyHandlers.ofByteArray());
+				realResp.headers().firstValue(TigerTeamTlsAndAuth.HEADER_SERVER_PROOF)
+						.ifPresent(p -> ex.getResponseHeaders().add(TigerTeamTlsAndAuth.HEADER_SERVER_PROOF, p));
+				ex.sendResponseHeaders(200, realResp.body().length);
+				ex.getResponseBody().write(realResp.body());
+			} catch (Exception err) {
+				ex.sendResponseHeaders(502, -1);
+			}
+			ex.close();
+		});
+		mitmServer.start();
+
+		try {
+			// A. Rogue server check: hello proof fails, zero secrets ever transmitted, health never called
+			String rogueUrl = "https://127.0.0.1:" + rogueServer.getAddress().getPort();
+			String clientNonce = TigerTeamTlsAndAuth.randomHex(16);
+			HttpResponse<String> rogueHello = client.send(
+					HttpRequest.newBuilder(URI.create(rogueUrl + "/api/cluster/hello"))
+							.header(TigerTeamTlsAndAuth.HEADER_HELLO_NONCE, clientNonce).GET().build(),
+					HttpResponse.BodyHandlers.ofString());
+			String rogueBinding = TigerTeamTlsAndAuth.extractPeerChannelBinding(rogueHello.sslSession().orElseThrow());
+			assertFalse(TigerTeamTlsAndAuth.constantTimeEquals(
+					TigerTeamTlsAndAuth.computeHelloServerProof(sharedSecret, rogueBinding, clientNonce),
+					rogueHello.headers().firstValue(TigerTeamTlsAndAuth.HEADER_SERVER_PROOF).orElse("")));
+			assertEquals(0, rogueHealthCalls.get());
+			assertTrue(rogueObservedHeaderNames.stream().noneMatch(h -> h.equalsIgnoreCase("Authorization")
+					|| h.equalsIgnoreCase(TigerTeamTlsAndAuth.HEADER_AUTH_SIG)));
+			assertTrue(rogueObservedHeaderValues.stream().noneMatch(v -> v.contains(sharedSecret)));
+
+			// B. Active MITM check: relayed proof is bound to realTls cert, so verifying against mitmTls cert fails!
+			String mitmUrl = "https://127.0.0.1:" + mitmServer.getAddress().getPort();
+			String mitmNonce = TigerTeamTlsAndAuth.randomHex(16);
+			HttpResponse<String> mitmHello = client.send(
+					HttpRequest.newBuilder(URI.create(mitmUrl + "/api/cluster/hello"))
+							.header(TigerTeamTlsAndAuth.HEADER_HELLO_NONCE, mitmNonce).GET().build(),
+					HttpResponse.BodyHandlers.ofString());
+			String mitmObservedBinding = TigerTeamTlsAndAuth
+					.extractPeerChannelBinding(mitmHello.sslSession().orElseThrow());
+			String relayedProof = mitmHello.headers().firstValue(TigerTeamTlsAndAuth.HEADER_SERVER_PROOF).orElse("");
+			assertFalse(relayedProof.isEmpty());
+			assertFalse(TigerTeamTlsAndAuth.constantTimeEquals(
+					TigerTeamTlsAndAuth.computeHelloServerProof(sharedSecret, mitmObservedBinding, mitmNonce),
+					relayedProof), "Channel-bound proof must reject relayed proof on MITM TLS session");
+
+			// C. Real server check + replay rejection
+			String realNonce = TigerTeamTlsAndAuth.randomHex(16);
+			HttpResponse<String> realHello = client.send(
+					HttpRequest.newBuilder(URI.create(realUrl + "/api/cluster/hello"))
+							.header(TigerTeamTlsAndAuth.HEADER_HELLO_NONCE, realNonce).GET().build(),
+					HttpResponse.BodyHandlers.ofString());
+			String realBinding = TigerTeamTlsAndAuth.extractPeerChannelBinding(realHello.sslSession().orElseThrow());
+			assertTrue(TigerTeamTlsAndAuth.constantTimeEquals(
+					TigerTeamTlsAndAuth.computeHelloServerProof(sharedSecret, realBinding, realNonce),
+					realHello.headers().firstValue(TigerTeamTlsAndAuth.HEADER_SERVER_PROOF).orElse("")));
+
+			String ts = Long.toString(Instant.now().getEpochSecond());
+			String reqNonce = TigerTeamTlsAndAuth.randomHex(16);
+			String sig = TigerTeamTlsAndAuth.computeRequestSignature(sharedSecret, realBinding, "GET",
+					"/api/cluster/health", ts, reqNonce, TigerTeamTlsAndAuth.sha256Hex(new byte[0]));
+			HttpRequest signedGet = HttpRequest.newBuilder(URI.create(realUrl + "/api/cluster/health"))
+					.header(TigerTeamTlsAndAuth.HEADER_AUTH_TS, ts)
+					.header(TigerTeamTlsAndAuth.HEADER_AUTH_NONCE, reqNonce)
+					.header(TigerTeamTlsAndAuth.HEADER_AUTH_SIG, sig).GET().build();
+
+			assertEquals(200, client.send(signedGet, HttpResponse.BodyHandlers.ofString()).statusCode());
+			assertEquals(401, client.send(signedGet, HttpResponse.BodyHandlers.ofString()).statusCode(),
+					"Replayed request nonce must be rejected with 401");
+		} finally {
+			rogueServer.stop(0);
+			mitmServer.stop(0);
+			realServer.stop(0);
+		}
+	}
+
+	@Test
+	void isolatedStoresProtectUnrelatedClustersRejectStaleSnapshotsReplicateIdenticalPathsAndDeduplicateRetries(
+		@TempDir
+		Path tempRoot) throws Exception {
+		TigerTeamStore standbyStore = newIsolatedStore(tempRoot.resolve("standby"));
+		TigerTeamStore unrelatedStore = newIsolatedStore(tempRoot.resolve("unrelated"));
+
+		// 1. Identical directory path string from a separate host (different storageInstanceId) MUST replicate (#11)
+		ClusterSnapshot hubSnapV1 = store.exportClusterSnapshot("hub-a", 6L);
+		ClusterSnapshot samePathDifferentHost = new ClusterSnapshot("hub-a", 6L, hubSnapV1.globalLastSeq(),
+				standbyStore.dataDirPath().toString(), hubSnapV1.clusterId(), "other-host-storage-uuid-001",
+				hubSnapV1.channels(), hubSnapV1.members(), hubSnapV1.memberTokenHashes(), hubSnapV1.documents(),
+				hubSnapV1.events());
+		assertTrue(standbyStore.importClusterSnapshot(samePathDifferentHost),
+				"Snapshot with identical path string on a different storageInstanceId must NOT be skipped");
+		assertFalse(standbyStore.listChannels().isEmpty());
+
+		// Same storageInstanceId IS skipped as SHARED_STORAGE
+		ClusterSnapshot sharedDbSnap = new ClusterSnapshot("hub-a", 7L, hubSnapV1.globalLastSeq() + 10,
+				standbyStore.dataDirPath().toString(), hubSnapV1.clusterId(), standbyStore.storageInstanceId(),
+				hubSnapV1.channels(), hubSnapV1.members(), hubSnapV1.memberTokenHashes(), hubSnapV1.documents(),
+				hubSnapV1.events());
+		assertEquals(SnapshotImportOutcome.SHARED_STORAGE, standbyStore.importClusterSnapshotWithOutcome(sharedDbSnap));
+		assertEquals(SnapshotImportOutcome.ALREADY_CURRENT,
+				standbyStore.importClusterSnapshotWithOutcome(samePathDifferentHost));
+
+		// 2. Out-of-order / older epoch or sequence snapshots return REJECTED_STALE (#10 + Codex Recheck P1 #4)
+		ClusterSnapshot staleEpoch = new ClusterSnapshot("hub-a", 5L, hubSnapV1.globalLastSeq() + 99, "/remote/path",
+				hubSnapV1.clusterId(), "other-host-storage-uuid-001", List.of(), List.of(), Map.of(), List.of(),
+				List.of());
+		assertEquals(SnapshotImportOutcome.REJECTED_STALE, standbyStore.importClusterSnapshotWithOutcome(staleEpoch),
+				"Lower epoch snapshot must return REJECTED_STALE");
+
+		ClusterSnapshot staleSeq = new ClusterSnapshot("hub-a", 6L, Math.max(0L, hubSnapV1.globalLastSeq() - 1),
+				"/remote/path", hubSnapV1.clusterId(), "other-host-storage-uuid-001", List.of(), List.of(), Map.of(),
+				List.of(), List.of());
+		assertEquals(SnapshotImportOutcome.REJECTED_STALE, standbyStore.importClusterSnapshotWithOutcome(staleSeq),
+				"Lower seq at same epoch must return REJECTED_STALE");
+		assertFalse(standbyStore.listChannels().isEmpty());
+
+		// 3. Non-empty local store with a different clusterId refuses destructive snapshot replacement (#10)
+		var localJoin = unrelatedStore.joinChannel("precious-local-work", "local-agent", "Local", "agy", null, null,
+				"COORDINATOR", false, "Must never be wiped by unrelated discovered Hub");
+		String secretReconnectToken = localJoin.reconnectToken();
+		assertNotNull(secretReconnectToken);
+		assertThrows(IllegalStateException.class, () -> unrelatedStore.importClusterSnapshot(samePathDifferentHost));
+		assertEquals(1, unrelatedStore.listChannels().size());
+		assertEquals("precious-local-work", unrelatedStore.listChannels().get(0).name());
+
+		// 4. Atomic in-transaction requestId dedup survives snapshot replication to a promoted store AND stores zero plaintext tokens!
+		long seqBefore = unrelatedStore.latestEventSeq("precious-local-work");
+		Object firstMsg = unrelatedStore.executeIdempotentRpc("req-msg-001", "postMessage", () -> unrelatedStore
+				.postMessage("precious-local-work", "local-agent", "CHAT", null, "Exactly once!", List.of()));
+		Object retriedMsg = unrelatedStore.executeIdempotentRpc("req-msg-001", "postMessage", () -> unrelatedStore
+				.postMessage("precious-local-work", "local-agent", "CHAT", null, "Exactly once!", List.of()));
+		assertEquals(seqBefore + 1, unrelatedStore.latestEventSeq("precious-local-work"),
+				"Retried RPC with same requestId must not duplicate message");
+		long committedMsgSeq = mapper.valueToTree(firstMsg).get("seq").asLong();
+		assertEquals(committedMsgSeq, mapper.valueToTree(retriedMsg).get("seq").asLong());
+
+		Object firstDocWrite = unrelatedStore.executeIdempotentRpc("req-doc-001", "writeDocument",
+				() -> unrelatedStore.writeDocument("precious-local-work", "PLAN.md", "local-agent",
+						"# Plan v2 (Committed before dropped response)\n", 1L, "v2 update", null, null, null));
+		Object retriedDocWrite = unrelatedStore.executeIdempotentRpc("req-doc-001", "writeDocument",
+				() -> unrelatedStore.writeDocument("precious-local-work", "PLAN.md", "local-agent",
+						"# Plan v2 (Committed before dropped response)\n", 1L, "v2 update", null, null, null));
+		assertEquals(2L, ((DocumentSummary) firstDocWrite).version());
+		assertEquals(2L, mapper.convertValue(retriedDocWrite, DocumentSummary.class).version());
+
+		// Export snapshot from original store -> verify NO plaintext reconnectToken appears anywhere in serialized snapshot
+		ClusterSnapshot exportedWithDedup = unrelatedStore.exportClusterSnapshot("hub-u", 9L);
+		String serializedSnap = mapper.writeValueAsString(exportedWithDedup);
+		assertFalse(serializedSnap.contains(secretReconnectToken),
+				"Exported ClusterSnapshot / processedRequests must NEVER contain plaintext reconnectToken");
+
+		// Import into promoted standby store and replay BOTH requestIds -> zero duplicate message, zero CAS error!
+		TigerTeamStore promotedStore = newIsolatedStore(tempRoot.resolve("promoted-standby"));
+		assertEquals(SnapshotImportOutcome.APPLIED, promotedStore.importClusterSnapshotWithOutcome(exportedWithDedup));
+		long seqOnPromotedBeforeReplay = promotedStore.latestEventSeq("precious-local-work");
+		Object crossHubMsgReplay = promotedStore.executeIdempotentRpc("req-msg-001", "postMessage", () -> promotedStore
+				.postMessage("precious-local-work", "local-agent", "CHAT", null, "Exactly once!", List.of()));
+		assertEquals(committedMsgSeq, mapper.valueToTree(crossHubMsgReplay).get("seq").asLong(),
+				"Cross-hub replay after promotion must return original seq without duplicating message");
+		assertEquals(seqOnPromotedBeforeReplay, promotedStore.latestEventSeq("precious-local-work"));
+
+		Object crossHubDocReplay = promotedStore.executeIdempotentRpc("req-doc-001", "writeDocument",
+				() -> promotedStore.writeDocument("precious-local-work", "PLAN.md", "local-agent",
+						"# Plan v2 (Committed before dropped response)\n", 1L, "v2 update", null, null, null));
+		assertEquals(2L, mapper.convertValue(crossHubDocReplay, DocumentSummary.class).version(),
+				"Cross-hub replay of expectedVersion=1 write after promotion must return committed v2 cleanly");
+	}
+
+	@Test
+	void loopbackClusterRpcRequiresLocalKeyBlocksBrowserCsrfAndForbidsOperatorActor() {
+		// 1. Per-install local-cluster.key is generated automatically in zero-config mode
+		Path keyFile = store.dataDirPath().resolve("local-cluster.key");
+		assertTrue(Files.isRegularFile(keyFile), "Expected per-install local-cluster.key in dataDir");
+		String localSecret = cluster.effectiveLoopbackClusterSecret();
+		assertTrue(localSecret.length() >= 64);
+
+		store.joinChannel("rpc-boundary-ch", "coord-agent", "Coordinator", "agy", null, null, "COORDINATOR", false,
+				null);
+		store.writeDocument("rpc-boundary-ch", "reviews/secret.md", "coord-agent", "Restricted review", 0L, "Create",
+				"READ_WRITE", "NONE", null);
+
+		byte[] maliciousCreate = mapper.writeValueAsBytes(Map.of("op", "createChannel", "args",
+				Map.of("channel", "csrf-created", "description", "hijack", "creatorId", "operator")));
+
+		// 2. Unsigned loopback POST /api/cluster/rpc is rejected with 401 even when TIGERTEAM_AUTH_TOKEN is unset
+		Response unsignedResp = RestAssured.given().header("Content-Type", "application/json").body(maliciousCreate)
+				.post("/api/cluster/rpc");
+		assertEquals(401, unsignedResp.statusCode());
+
+		// 3. Browser simple-POST Content-Type: text/plain is rejected with 415
+		Response textPlainResp = RestAssured.given().header("Content-Type", "text/plain").body(maliciousCreate)
+				.post("/api/cluster/rpc");
+		assertEquals(415, textPlainResp.statusCode());
+
+		// 4. Cross-site Origin, Sec-Fetch-Site, and DNS-rebinding Host headers are rejected with 403 even if signed
+		String ts = Long.toString(Instant.now().getEpochSecond());
+		String nonce = TigerTeamTlsAndAuth.randomHex(16);
+		String sig = TigerTeamTlsAndAuth.computeRequestSignature(localSecret,
+				TigerTeamTlsAndAuth.LOOPBACK_CHANNEL_BINDING, "POST", "/api/cluster/rpc", ts, nonce,
+				TigerTeamTlsAndAuth.sha256Hex(maliciousCreate));
+
+		Response foreignOriginResp = RestAssured.given().header("Content-Type", "application/json")
+				.header("Origin", "https://evil.example").header("Sec-Fetch-Site", "cross-site")
+				.header(TigerTeamTlsAndAuth.HEADER_AUTH_TS, ts).header(TigerTeamTlsAndAuth.HEADER_AUTH_NONCE, nonce)
+				.header(TigerTeamTlsAndAuth.HEADER_AUTH_SIG, sig).body(maliciousCreate).post("/api/cluster/rpc");
+		assertEquals(403, foreignOriginResp.statusCode());
+
+		Response dnsRebindResp = RestAssured.given().header("Content-Type", "application/json")
+				.header("Host", "evil.rebind.attacker:8089").header(TigerTeamTlsAndAuth.HEADER_AUTH_TS, ts)
+				.header(TigerTeamTlsAndAuth.HEADER_AUTH_NONCE, TigerTeamTlsAndAuth.randomHex(16))
+				.header(TigerTeamTlsAndAuth.HEADER_AUTH_SIG, sig).body(maliciousCreate).post("/api/cluster/rpc");
+		assertEquals(403, dnsRebindResp.statusCode());
+
+		// 5. Even a validly signed cluster RPC is strictly forbidden from acting as 'operator' (returns 403)
+		assertEquals(403,
+				signedLoopbackRpc(localSecret,
+						Map.of("op", "createChannel", "args", Map.of("channel", "op-rpc-ch", "creatorId", "operator")))
+						.statusCode());
+		assertEquals(403,
+				signedLoopbackRpc(localSecret, Map.of("op", "postMessage", "args", Map.of("channel", "rpc-boundary-ch",
+						"actorId", "operator", "kind", "DIRECTIVE", "body", "@all hijacked directive"))).statusCode());
+		assertEquals(403,
+				signedLoopbackRpc(
+						localSecret, Map
+								.of("op", "writeDocument", "args",
+										Map.of("channel", "rpc-boundary-ch", "docName", "PLAN.md", "actorId",
+												"operator", "content", "# Overwritten by fake operator\n")))
+						.statusCode());
+		assertEquals(403,
+				signedLoopbackRpc(localSecret, Map.of("op", "readDocument", "args",
+						Map.of("channel", "rpc-boundary-ch", "docName", "reviews/secret.md", "viewerId", "operator")))
+						.statusCode());
+
+		// 6. A signed cluster RPC also cannot impersonate a claimed agent ('coord-agent') without its reconnectToken!
+		assertEquals(403,
+				signedLoopbackRpc(
+						localSecret, Map
+								.of("op", "writeDocument", "args",
+										Map.of("channel", "rpc-boundary-ch", "docName", "PLAN.md", "actorId",
+												"coord-agent", "content", "# Spoofed without agentToken\n")))
+						.statusCode());
+		assertEquals(403,
+				signedLoopbackRpc(localSecret,
+						Map.of("op", "readDocument", "args", Map.of("channel", "rpc-boundary-ch", "docName",
+								"reviews/secret.md", "viewerId", "coord-agent", "agentToken", "wrong-reconnect-token")))
+						.statusCode());
+
+		assertEquals(1L, store.readDocument("rpc-boundary-ch", "PLAN.md", "coord-agent", null).summary().version(),
+				"PLAN.md must remain completely untouched after rejected operator/spoofed RPC attempts");
+	}
+
+	@Test
+	void pinnedTrustManagerAbortsHandshakeBeforeTransmittingAnyHttpHeaders() throws Exception {
+		SelfSignedTlsIdentity expectedCert = TigerTeamTlsAndAuth.generateSelfSignedIdentity("expected-hub");
+		SelfSignedTlsIdentity actualServerCert = TigerTeamTlsAndAuth.generateSelfSignedIdentity("different-hub");
+		AtomicInteger httpHandlerEntries = new AtomicInteger();
+
+		HttpsServer server = HttpsServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+		server.setHttpsConfigurator(
+				new HttpsConfigurator(TigerTeamTlsAndAuth.createServerSslContext(actualServerCert)));
+		server.createContext("/api/cluster/rpc", ex -> {
+			httpHandlerEntries.incrementAndGet();
+			byte[] out = "{\"ok\":true}".getBytes(StandardCharsets.UTF_8);
+			ex.sendResponseHeaders(200, out.length);
+			ex.getResponseBody().write(out);
+			ex.close();
+		});
+		server.start();
+		int port = server.getAddress().getPort();
+		URI targetUri = URI.create("https://127.0.0.1:" + port + "/api/cluster/rpc");
+
+		TlsPinRegistry pins = new TlsPinRegistry();
+		HttpClient pinnedClient = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1)
+				.sslContext(TigerTeamTlsAndAuth.createPinnedClusterClientSslContext(pins))
+				.connectTimeout(Duration.ofSeconds(2)).build();
+
+		try {
+			HttpRequest signedReq = HttpRequest.newBuilder(targetUri)
+					.header(TigerTeamTlsAndAuth.HEADER_AUTH_SIG, "sensitive-signature-must-never-leave-client").GET()
+					.build();
+
+			// 1. Unpinned endpoint: rejected inside TrustManager during TLS handshake -> 0 HTTP requests reach server
+			assertThrows(SSLHandshakeException.class,
+					() -> pinnedClient.send(signedReq, HttpResponse.BodyHandlers.ofString()));
+			assertEquals(0, httpHandlerEntries.get(),
+					"Unpinned peer must be rejected during TLS handshake before any HTTP bytes reach the server");
+
+			// 2. Mismatched pin (certificate rotated to attacker cert): rejected during TLS handshake -> 0 HTTP requests
+			pins.pin("127.0.0.1", port, expectedCert.channelBinding());
+			assertThrows(SSLHandshakeException.class,
+					() -> pinnedClient.send(signedReq, HttpResponse.BodyHandlers.ofString()));
+			assertEquals(0, httpHandlerEntries.get(),
+					"Mismatched certificate pin must abort TLS handshake before any HTTP headers leave the client");
+
+			// 3. Matching pin (verified via /api/cluster/hello): TLS handshake succeeds
+			pins.pin("127.0.0.1", port, actualServerCert.channelBinding());
+			HttpResponse<String> okResp = pinnedClient.send(signedReq, HttpResponse.BodyHandlers.ofString());
+			assertEquals(200, okResp.statusCode());
+			assertEquals(1, httpHandlerEntries.get());
+		} finally {
+			server.stop(0);
+		}
+	}
+
+	@Test
+	void collidingDocumentResourcePathsAndConnectionLevelPushNotificationsNeverFailOrThrow() throws Exception {
+		AtomicReference<McpConnection.Status> openStatus = new AtomicReference<>(McpConnection.Status.IN_OPERATION);
+		List<JsonObject> pushedNotifications = new CopyOnWriteArrayList<>();
+		McpConnection connCoord = stubConnection("push-coord-conn", openStatus);
+		McpConnection connClaude = stubSenderConnection("push-claude-conn", openStatus, McpLog.LogLevel.INFO,
+				pushedNotifications);
+		// Poisoned request-scoped McpLog simulating an already-closed HTTP POST response
+		McpLog poisonedRequestLog = (McpLog) Proxy.newProxyInstance(McpLog.class.getClassLoader(),
+				new Class<?>[] {McpLog.class}, (proxy, method, args) -> {
+					if ("equals".equals(method.getName())) {
+						return proxy == args[0];
+					}
+					if ("hashCode".equals(method.getName())) {
+						return System.identityHashCode(proxy);
+					}
+					throw new IllegalStateException("Response has already been written");
+				});
+
+		tools.joinChannel("res-collision-ch", "gemini", "Gemini", "agy", null, null, null, null, "COORDINATOR", false,
+				null, null, null, null, connCoord, poisonedRequestLog);
+		tools.joinChannel("res-collision-ch", "claude", "Claude", "claude-code", null, null, null, null, null, false,
+				null, null, null, null, connClaude, poisonedRequestLog);
+
+		List<ChannelEvent> sseEvents = new CopyOnWriteArrayList<>();
+		Runnable unsub = eventHub.subscribeSse(ev -> {
+			if ("res-collision-ch".equals(ev.channel())) {
+				sseEvents.add(ev);
+			}
+		});
+
+		try {
+			// Write pairs of document paths whose flattened separator names would otherwise collide:
+			//   api/v2-notes.md  vs  api-v2/notes.md
+			//   a_b/c.md         vs  a/b_c.md
+			assertFalse(tools.writeDocument("res-collision-ch", "api/v2-notes.md", "v2 slash", "create 1", 0L, null,
+					null, null, null, connCoord).isError());
+			assertFalse(tools.writeDocument("res-collision-ch", "api-v2/notes.md", "v2 hyphen", "create 2", 0L, null,
+					null, null, null, connCoord).isError());
+			assertFalse(tools.writeDocument("res-collision-ch", "a_b/c.md", "under-slash", "create 3", 0L, null, null,
+					null, null, connCoord).isError());
+			assertFalse(tools.writeDocument("res-collision-ch", "a/b_c.md", "slash-under", "create 4", 0L, null, null,
+					null, null, connCoord).isError());
+
+			tools.postMessage("res-collision-ch", "Hey @claude both colliding doc pairs are ready!", "REVIEW_REQUEST",
+					"Resource check", null, null, connCoord, null);
+
+			// SSE fan-out must never abort: all 4 DOCUMENT_CREATED events + 1 MESSAGE_POSTED event must arrive
+			assertEquals(4L, sseEvents.stream().filter(e -> e.type() == EventType.DOCUMENT_CREATED).count(),
+					"Colliding path structures must not abort event fan-out to operator SSE stream");
+			assertEquals(1L, sseEvents.stream().filter(e -> e.type() == EventType.MESSAGE_POSTED).count());
+
+			// Connection-level Sender must receive notifications/message without ever touching request-scoped McpLog
+			assertEquals(5, pushedNotifications.size());
+			assertTrue(
+					pushedNotifications.stream().allMatch(n -> "notifications/message".equals(n.getString("method"))));
+			assertTrue(pushedNotifications.stream()
+					.anyMatch(n -> n.encode().contains("Resource check") && n.encode().contains("@claude")));
+
+			// Also exercise a real completed Streamable HTTP /mcp session becoming idle, followed by a mention
+			Response initResp = RestAssured.given().header("Content-Type", "application/json")
+					.header("Accept", "application/json, text/event-stream")
+					.body(mapper
+							.writeValueAsBytes(
+									Map.of("jsonrpc", "2.0", "id", 1, "method", "initialize", "params",
+											Map.of("protocolVersion", "2025-06-18", "capabilities", Map.of(),
+													"clientInfo", Map.of("name", "idle-http-test", "version", "1.0")))))
+					.post("/mcp");
+			assertEquals(200, initResp.statusCode());
+			String mcpSessionId = initResp.getHeader("Mcp-Session-Id");
+			assertNotNull(mcpSessionId);
+
+			RestAssured.given().header("Content-Type", "application/json")
+					.header("Accept", "application/json, text/event-stream").header("Mcp-Session-Id", mcpSessionId)
+					.body(mapper.writeValueAsBytes(Map.of("jsonrpc", "2.0", "method", "notifications/initialized")))
+					.post("/mcp");
+
+			Response joinHttpResp = RestAssured.given().header("Content-Type", "application/json")
+					.header("Accept", "application/json, text/event-stream").header("Mcp-Session-Id", mcpSessionId)
+					.body(mapper.writeValueAsBytes(Map.of("jsonrpc", "2.0", "id", 2, "method", "tools/call", "params",
+							Map.of("name", "joinChannel", "arguments",
+									Map.of("channel", "res-collision-ch", "agentId", "http-idle-worker")))))
+					.post("/mcp");
+			assertEquals(200, joinHttpResp.statusCode());
+
+			// HTTP POST response is now completely finished and closed; posting a mention must succeed cleanly
+			tools.postMessage("res-collision-ch", "Ping @http-idle-worker after HTTP response finished", "CHAT", null,
+					null, null, connCoord, null);
+			assertEquals(2L, sseEvents.stream().filter(e -> e.type() == EventType.MESSAGE_POSTED).count());
+		} finally {
+			unsub.run();
+		}
+	}
+
+	@Test
+	void lostReconnectTokenCanBeResetByCoordinatorForOfflineMemberOrByLocalhostOperator() throws Exception {
+		AtomicReference<McpConnection.Status> coordStatus = new AtomicReference<>(McpConnection.Status.IN_OPERATION);
+		AtomicReference<McpConnection.Status> worker1Status = new AtomicReference<>(McpConnection.Status.IN_OPERATION);
+		AtomicReference<McpConnection.Status> peerStatus = new AtomicReference<>(McpConnection.Status.IN_OPERATION);
+		AtomicReference<McpConnection.Status> worker2Status = new AtomicReference<>(McpConnection.Status.IN_OPERATION);
+
+		McpConnection connCoord = stubConnection("rst-coord", coordStatus);
+		McpConnection connWorker1 = stubConnection("rst-worker-1", worker1Status);
+		McpConnection connPeer = stubConnection("rst-peer", peerStatus);
+		McpConnection connWorker2 = stubConnection("rst-worker-2", worker2Status);
+
+		tools.joinChannel("token-reset-ch", "coord", "Coordinator", "agy", null, null, null, null, "COORDINATOR", false,
+				null, null, null, null, connCoord, null);
+		JsonNode firstWorkerJoin = mapper.readTree(
+				((TextContent) tools.joinChannel("token-reset-ch", "worker", "Worker", "claude-code", null, null, null,
+						null, null, false, null, null, null, null, connWorker1, null).firstContent()).text());
+		String originalToken = firstWorkerJoin.get("reconnectToken").asText();
+		tools.joinChannel("token-reset-ch", "peer", "Peer", "codex", null, null, null, null, null, false, null, null,
+				null, null, connPeer, null);
+
+		// 1. Collaborator cannot reset another agent's session token
+		assertThrows(ToolCallException.class,
+				() -> tools.resetAgentSession("token-reset-ch", "worker", "unauthorized", null, connPeer));
+
+		// 2. Coordinator cannot reset an actively ONLINE member's token
+		assertThrows(ToolCallException.class,
+				() -> tools.resetAgentSession("token-reset-ch", "worker", "still online", null, connCoord));
+
+		// 3. Worker shell crashes/closes and loses its reconnectToken
+		worker1Status.set(McpConnection.Status.CLOSED);
+		eventHub.reapClosedSessions();
+
+		// Rejoining without the lost token is blocked prior to reset
+		assertThrows(ToolCallException.class, () -> tools.joinChannel("token-reset-ch", "worker", "Worker Restarted",
+				"claude-code", null, null, null, null, null, false, null, null, null, null, connWorker2, null));
+
+		// 4. Coordinator resets the OFFLINE worker's session -> restarted worker can now rejoin and gets a new token
+		JsonNode resetMember = mapper.readTree(tools.resetAgentSession("token-reset-ch", "worker",
+				"Worker restarted and lost reconnectToken", null, connCoord));
+		assertEquals("worker", resetMember.get("agentId").asText());
+
+		JsonNode secondWorkerJoin = mapper
+				.readTree(
+						((TextContent) tools
+								.joinChannel("token-reset-ch", "worker", "Worker Restarted", "claude-code", null, null,
+										null, null, null, false, null, null, null, null, connWorker2, null)
+								.firstContent()).text());
+		String rotatedToken = secondWorkerJoin.get("reconnectToken").asText();
+		assertNotNull(rotatedToken);
+		assertFalse(originalToken.equals(rotatedToken), "Rejoin after reset must mint a fresh reconnectToken");
+
+		// 5. Localhost Operator Console REST endpoint can also unlock reconnect for any member
+		Response opResetResp = RestAssured.given().header("Content-Type", "application/json")
+				.body(mapper.writeValueAsBytes(Map.of("reason", "Operator unlocked reconnect")))
+				.post("/api/channels/token-reset-ch/members/worker/reset-session");
+		assertEquals(200, opResetResp.statusCode());
+
+		McpConnection connWorker3 = stubConnection("rst-worker-3",
+				new AtomicReference<>(McpConnection.Status.IN_OPERATION));
+		ToolResponse thirdJoin = tools.joinChannel("token-reset-ch", "worker", "Worker After Operator Unlock",
+				"claude-code", null, null, null, null, null, false, null, null, null, null, connWorker3, null);
+		assertFalse(thirdJoin.isError());
+	}
+
+	@Test
+	void tildeExpansionSnapshotPathEscapePreventionAndPersistedMonotonicEpochs(
+		@TempDir
+		Path tempRoot) {
+		// 1. '~' expands cleanly to user.home (never creating a literal './~' folder)
+		Path home = Path.of(System.getProperty("user.home")).toAbsolutePath().normalize();
+		assertEquals(home, TigerTeamStore.resolveDataDirPath("~"));
+		assertEquals(home.resolve(".tigerteam-mcp"), TigerTeamStore.resolveDataDirPath("~/.tigerteam-mcp"));
+		assertEquals(home.resolve(".tigerteam-mcp"), TigerTeamStore.resolveDataDirPath("~\\.tigerteam-mcp"));
+
+		// 2. Malicious snapshot import with path-traversal channel or docName is rejected before touching disk
+		Path mirrorRoot = tempRoot.resolve("mirror-sandbox/.tigerteam-mcp");
+		TigerTeamStore mirroringStore = newIsolatedStore(mirrorRoot, true);
+		String now = Instant.now().toString();
+
+		ClusterSnapshot badChannelSnap = new ClusterSnapshot("evil-hub", 5L, 1L, "/evil", mirroringStore.clusterId(),
+				"evil-storage-1", List.of(new ReplicatedChannelDump("../../escaped-dir", "bad", "mallory", now, now)),
+				List.of(), Map.of(), List.of(), List.of());
+		assertThrows(IllegalArgumentException.class, () -> mirroringStore.importClusterSnapshot(badChannelSnap));
+		assertFalse(Files.exists(tempRoot.resolve("escaped-dir")));
+
+		ClusterSnapshot badDocSnap = new ClusterSnapshot("evil-hub", 6L, 2L, "/evil", mirroringStore.clusterId(),
+				"evil-storage-2", List.of(new ReplicatedChannelDump("safe-ch", "ok", "alice", now, now)), List.of(),
+				Map.of(),
+				List.of(new ReplicatedDocumentDump("safe-ch", "../../pwned.md", "text/markdown", "evil", 1L, 4, "h",
+						AccessLevel.READ_WRITE, AccessLevel.READ, "alice", "alice", now, now, Map.of(),
+						List.of(new ReplicatedRevisionDump(1L, "evil", 4, "h", "alice", "init", now)))),
+				List.of());
+		assertThrows(IllegalArgumentException.class, () -> mirroringStore.importClusterSnapshot(badDocSnap));
+		assertFalse(Files.exists(mirrorRoot.resolve("channels/pwned.md")));
+		assertFalse(Files.exists(tempRoot.resolve("pwned.md")));
+
+		// 3. Persisted monotonic Hub epochs never restart at 1 across restarts on the same SQLite directory
+		Path sharedEpochDir = tempRoot.resolve("persisted-epochs");
+		TigerTeamStore firstBoot = newIsolatedStore(sharedEpochDir, false);
+		assertEquals(0L, firstBoot.currentPersistedEpoch());
+		assertEquals(1L, firstBoot.allocateNextHubEpoch(1L));
+		assertEquals(2L, firstBoot.allocateNextHubEpoch(1L));
+		assertEquals(5L, firstBoot.allocateNextHubEpoch(5L));
+
+		TigerTeamStore secondBoot = newIsolatedStore(sharedEpochDir, false);
+		assertEquals(5L, secondBoot.currentPersistedEpoch(),
+				"Restarted store must reload persisted local_hub_epoch from SQLite");
+		assertEquals(6L, secondBoot.allocateNextHubEpoch(1L),
+				"Epoch allocation after restart must strictly exceed previous persisted epoch");
+	}
+
+	@Test
+	void delayedSnapshotFetchDuringConcurrentLeadershipSwitchNeverDeadlocks() throws Exception {
+		String localSecret = cluster.effectiveLoopbackClusterSecret();
+		String now = Instant.now().toString();
+		ClusterSnapshot baseline = store.exportClusterSnapshot("base", 1L);
+		long baseSeq = baseline.globalLastSeq();
+
+		List<ReplicatedChannelDump> slowChannels = new ArrayList<>(baseline.channels());
+		slowChannels.add(new ReplicatedChannelDump("stale-slow-hub-ch", "Should be discarded", "gemini", now, now));
+		ClusterSnapshot slowSnap = new ClusterSnapshot("slow-hub", 40L, baseSeq + 1L, "/slow-dir", baseline.clusterId(),
+				"distinct-slow-storage-id", slowChannels, baseline.members(), baseline.memberTokenHashes(),
+				baseline.documents(), baseline.events());
+
+		List<ReplicatedChannelDump> fastChannels = new ArrayList<>(baseline.channels());
+		fastChannels.add(new ReplicatedChannelDump("fresh-fast-hub-ch", "Authoritative leader", "gemini", now, now));
+		ClusterSnapshot fastSnap = new ClusterSnapshot("fast-hub", 41L, baseSeq + 2L, "/fast-dir", baseline.clusterId(),
+				"distinct-fast-storage-id", fastChannels, baseline.members(), baseline.memberTokenHashes(),
+				baseline.documents(), baseline.events());
+
+		CountDownLatch slowSnapshotEntered = new CountDownLatch(1);
+		CountDownLatch releaseSlowSnapshot = new CountDownLatch(1);
+
+		HttpServer slowServer = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+		slowServer.setExecutor(Executors.newCachedThreadPool());
+		HttpServer fastServer = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+		fastServer.setExecutor(Executors.newCachedThreadPool());
+
+		String slowUrl = "http://127.0.0.1:" + slowServer.getAddress().getPort();
+		String fastUrl = "http://127.0.0.1:" + fastServer.getAddress().getPort();
+
+		slowServer.createContext("/api/cluster/hello", ex -> {
+			String nonce = ex.getRequestHeaders().getFirst(TigerTeamTlsAndAuth.HEADER_HELLO_NONCE);
+			ex.getResponseHeaders().add(TigerTeamTlsAndAuth.HEADER_SERVER_PROOF, TigerTeamTlsAndAuth
+					.computeHelloServerProof(localSecret, TigerTeamTlsAndAuth.LOOPBACK_CHANNEL_BINDING, nonce));
+			byte[] out = "{\"ok\":true}".getBytes(StandardCharsets.UTF_8);
+			ex.sendResponseHeaders(200, out.length);
+			ex.getResponseBody().write(out);
+			ex.close();
+		});
+		slowServer.createContext("/api/cluster/health", ex -> {
+			byte[] out = mapper.writeValueAsBytes(
+					new HubHealth("slow-hub", TigerTeamModel.ClusterMode.HUB, 40L, baseSeq + 1L, slowUrl, slowUrl,
+							"Linux", "x86_64", "/slow-dir", now, baseline.clusterId(), "distinct-slow-storage-id"));
+			ex.getResponseHeaders().add("Content-Type", "application/json");
+			ex.sendResponseHeaders(200, out.length);
+			ex.getResponseBody().write(out);
+			ex.close();
+		});
+		slowServer.createContext("/api/cluster/heartbeat", ex -> {
+			byte[] out = "{\"ok\":true}".getBytes(StandardCharsets.UTF_8);
+			ex.sendResponseHeaders(200, out.length);
+			ex.getResponseBody().write(out);
+			ex.close();
+		});
+		slowServer.createContext("/api/cluster/stream", ex -> {
+			ex.getResponseHeaders().add("Content-Type", "text/event-stream");
+			ex.sendResponseHeaders(200, 0);
+			ex.getResponseBody().write(": ok\n\n".getBytes(StandardCharsets.UTF_8));
+			ex.getResponseBody().flush();
+		});
+		slowServer.createContext("/api/cluster/snapshot", ex -> {
+			slowSnapshotEntered.countDown();
+			try {
+				releaseSlowSnapshot.await(5, TimeUnit.SECONDS);
+			} catch (InterruptedException ie) {
+				Thread.currentThread().interrupt();
+			}
+			byte[] out = mapper.writeValueAsBytes(slowSnap);
+			ex.getResponseHeaders().add("Content-Type", "application/json");
+			ex.sendResponseHeaders(200, out.length);
+			ex.getResponseBody().write(out);
+			ex.close();
+		});
+
+		fastServer.createContext("/api/cluster/hello", ex -> {
+			String nonce = ex.getRequestHeaders().getFirst(TigerTeamTlsAndAuth.HEADER_HELLO_NONCE);
+			ex.getResponseHeaders().add(TigerTeamTlsAndAuth.HEADER_SERVER_PROOF, TigerTeamTlsAndAuth
+					.computeHelloServerProof(localSecret, TigerTeamTlsAndAuth.LOOPBACK_CHANNEL_BINDING, nonce));
+			byte[] out = "{\"ok\":true}".getBytes(StandardCharsets.UTF_8);
+			ex.sendResponseHeaders(200, out.length);
+			ex.getResponseBody().write(out);
+			ex.close();
+		});
+		fastServer.createContext("/api/cluster/health", ex -> {
+			byte[] out = mapper.writeValueAsBytes(
+					new HubHealth("fast-hub", TigerTeamModel.ClusterMode.HUB, 41L, baseSeq + 2L, fastUrl, fastUrl,
+							"Linux", "x86_64", "/fast-dir", now, baseline.clusterId(), "distinct-fast-storage-id"));
+			ex.getResponseHeaders().add("Content-Type", "application/json");
+			ex.sendResponseHeaders(200, out.length);
+			ex.getResponseBody().write(out);
+			ex.close();
+		});
+		fastServer.createContext("/api/cluster/heartbeat", ex -> {
+			byte[] out = "{\"ok\":true}".getBytes(StandardCharsets.UTF_8);
+			ex.sendResponseHeaders(200, out.length);
+			ex.getResponseBody().write(out);
+			ex.close();
+		});
+		fastServer.createContext("/api/cluster/stream", ex -> {
+			ex.getResponseHeaders().add("Content-Type", "text/event-stream");
+			ex.sendResponseHeaders(200, 0);
+			ex.getResponseBody().write(": ok\n\n".getBytes(StandardCharsets.UTF_8));
+			ex.getResponseBody().flush();
+		});
+		fastServer.createContext("/api/cluster/snapshot", ex -> {
+			byte[] out = mapper.writeValueAsBytes(fastSnap);
+			ex.getResponseHeaders().add("Content-Type", "application/json");
+			ex.sendResponseHeaders(200, out.length);
+			ex.getResponseBody().write(out);
+			ex.close();
+		});
+
+		slowServer.start();
+		fastServer.start();
+
+		try {
+			CompletableFuture<Void> slowAttach = CompletableFuture
+					.runAsync(() -> cluster.becomeSpoke("slow-hub", slowUrl, 40L));
+			assertTrue(slowSnapshotEntered.await(3, TimeUnit.SECONDS),
+					"Expected slow snapshot request to be in flight holding snapshotSyncLock");
+
+			// Trigger leadership switch while slowAttach is blocked inside syncSnapshotFromActiveHub!
+			CompletableFuture<Void> fastSwitch = CompletableFuture
+					.runAsync(() -> cluster.becomeSpoke("fast-hub", fastUrl, 41L));
+
+			// Verify electionLock was acquired without deadlocking against snapshotSyncLock BEFORE releasing slow snapshot!
+			long deadline = System.currentTimeMillis() + 2_000L;
+			while (System.currentTimeMillis() < deadline
+					&& !"fast-hub".equals(cluster.getClusterStatus().activeHubNodeId())) {
+				Thread.sleep(20);
+			}
+			assertEquals("fast-hub", cluster.getClusterStatus().activeHubNodeId(),
+					"Leadership transition under electionLock must not deadlock on in-flight snapshotSyncLock");
+
+			// Now release the delayed snapshot response from slow-hub
+			releaseSlowSnapshot.countDown();
+			slowAttach.get(3, TimeUnit.SECONDS);
+			fastSwitch.get(3, TimeUnit.SECONDS);
+
+			assertTrue(store.listChannels().stream().noneMatch(c -> "stale-slow-hub-ch".equals(c.name())),
+					"Delayed snapshot from superseded leader 'slow-hub' must be discarded");
+			assertTrue(store.listChannels().stream().anyMatch(c -> "fresh-fast-hub-ch".equals(c.name())),
+					"Authoritative snapshot from new leader 'fast-hub' must be applied");
+		} finally {
+			releaseSlowSnapshot.countDown();
+			slowServer.stop(0);
+			fastServer.stop(0);
+			cluster.disableMdnsAndEnsureHubForTest();
+		}
+	}
+
+	private Response signedLoopbackRpc(String secret, Map<String, Object> rpcPayload) {
+		byte[] bodyBytes = mapper.writeValueAsBytes(rpcPayload);
+		String ts = Long.toString(Instant.now().getEpochSecond());
+		String nonce = TigerTeamTlsAndAuth.randomHex(16);
+		String sig = TigerTeamTlsAndAuth.computeRequestSignature(secret, TigerTeamTlsAndAuth.LOOPBACK_CHANNEL_BINDING,
+				"POST", "/api/cluster/rpc", ts, nonce, TigerTeamTlsAndAuth.sha256Hex(bodyBytes));
+		return RestAssured.given().header("Content-Type", "application/json")
+				.header(TigerTeamTlsAndAuth.HEADER_AUTH_TS, ts).header(TigerTeamTlsAndAuth.HEADER_AUTH_NONCE, nonce)
+				.header(TigerTeamTlsAndAuth.HEADER_AUTH_SIG, sig).body(bodyBytes).post("/api/cluster/rpc");
+	}
+
+	private TigerTeamStore newIsolatedStore(Path dir) {
+		return newIsolatedStore(dir, false);
+	}
+
+	private TigerTeamStore newIsolatedStore(Path dir, boolean enableMirror) {
+		TigerTeamStore s = new TigerTeamStore();
+		s.mapper = this.mapper;
+		s.config = new TigerTeamConfig() {
+			@Override
+			public String dataDir() {
+				return dir.toAbsolutePath().toString();
+			}
+
+			@Override
+			public boolean mirrorMarkdown() {
+				return enableMirror;
+			}
+
+			@Override
+			public boolean allowAgentCoordinatorClaim() {
+				return true;
+			}
+
+			@Override
+			public int maxWaitSeconds() {
+				return 30;
+			}
+
+			@Override
+			public Optional<String> hubUrl() {
+				return Optional.empty();
+			}
+
+			@Override
+			public Optional<String> authToken() {
+				return Optional.empty();
+			}
+
+			@Override
+			public Optional<String> operatorToken() {
+				return Optional.empty();
+			}
+
+			@Override
+			public Optional<Boolean> lanEnabled() {
+				return Optional.of(false);
+			}
+
+			@Override
+			public int lanPort() {
+				return 0;
+			}
+
+			@Override
+			public boolean clusterEnabled() {
+				return false;
+			}
+
+			@Override
+			public boolean peerElectionRpcEnabled() {
+				return true;
+			}
+
+			@Override
+			public int discoveryTimeoutMs() {
+				return 50;
+			}
+
+			@Override
+			public int heartbeatIntervalSeconds() {
+				return 3;
+			}
+
+			@Override
+			public int leaseTimeoutSeconds() {
+				return 10;
+			}
+
+			@Override
+			public Mdns mdns() {
+				return new Mdns() {
+					@Override
+					public boolean enabled() {
+						return false;
+					}
+
+					@Override
+					public int port() {
+						return 5353;
+					}
+
+					@Override
+					public String group() {
+						return "224.0.0.251";
+					}
+
+					@Override
+					public int announceIntervalSeconds() {
+						return 15;
+					}
+				};
+			}
+		};
+		s.init();
+		return s;
+	}
+
+	private static McpConnection stubConnection(String id, AtomicReference<McpConnection.Status> statusRef) {
+		return stubSenderConnection(id, statusRef, null, null);
+	}
+
+	private static McpConnection stubSenderConnection(
+		String id, AtomicReference<McpConnection.Status> statusRef, McpLog.LogLevel logLevel,
+		List<JsonObject> capturedNotifications) {
+		Class<?>[] ifaces = capturedNotifications != null ? new Class<?>[] {McpConnection.class, Sender.class}
+				: new Class<?>[] {McpConnection.class};
+		return (McpConnection) Proxy.newProxyInstance(McpConnection.class.getClassLoader(), ifaces,
+				(proxy, method, args) -> switch (method.getName()) {
+				case "id" -> id;
+				case "status" -> statusRef.get();
+				case "isTransient" -> false;
+				case "logLevel" -> logLevel;
+				case "send" -> {
+					if (capturedNotifications != null && args != null && args.length == 1
+							&& args[0] instanceof JsonObject jo) {
+						capturedNotifications.add(jo);
+					}
+					yield Uni.createFrom().voidItem();
+				}
+				case "equals" -> proxy == args[0];
+				case "hashCode" -> System.identityHashCode(proxy);
+				case "toString" -> "StubMcpConnection[" + id + "]";
+				default -> null;
+				});
+	}
+}

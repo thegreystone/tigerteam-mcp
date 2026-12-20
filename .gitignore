@@ -1,0 +1,61 @@
+# Maven
+target/
+pom.xml.tag
+pom.xml.releaseBackup
+pom.xml.versionsBackup
+pom.xml.next
+release.properties
+dependency-reduced-pom.xml
+buildNumber.properties
+.mvn/timing.properties
+.mvn/wrapper/maven-wrapper.jar
+
+# Quarkus & GraalVM / JVM diagnostics
+.quarkus/
+hs_err_pid*
+replay_pid*
+*.jfr
+*.hprof
+
+# Runtime SQLite WAL, logs & local coordination state
+*.log
+*.log.*
+logs/
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+.tigerteam-mcp/
+.tigerteam-data/
+hub.json
+.tmp-hub-*.json
+
+# MCP Bundle & Node packaging outputs
+*.mcpb
+node_modules/
+
+# Agent harness local session state & local env files
+.claude/
+.codex/
+.gemini/
+.env
+.env.local
+*.local
+
+# IDE
+.idea/
+*.iml
+*.ipr
+*.iws
+.project
+.classpath
+.settings/
+.factorypath
+.vscode/
+*.code-workspace
+nbproject/
+
+# OS
+.DS_Store
+Thumbs.db
+desktop.ini

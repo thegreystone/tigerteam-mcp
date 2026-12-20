@@ -1,0 +1,48 @@
+{
+  "manifest_version": "0.3",
+  "name": "tigerteam-mcp",
+  "display_name": "TigerTeam MCP Server",
+  "version": "__VERSION__",
+  "description": "Zero-config MCP server for coordinating a multi-agent AI tiger team across shells, harnesses, models, and LAN machines with role-owned plans.",
+  "long_description": "Coordinates multiple AI coding agents across shells, harnesses (agy, claude-code, codex, claude-desktop), and LAN machines in named channels. Enforces dynamic COORDINATOR and COLLABORATOR roles with automatic PLAN.md write-ownership transfer, per-agent document ACLs and revision history, RFC 6762 mDNS discovery (_tigerteam-mcp._tcp.local.), an electable Hub with hot-standby SQLite WAL failover, 3s lease heartbeats, and real-time MCP notifications.",
+  "author": {
+    "name": "Marcus Hirt",
+    "url": "https://www.hirt.se"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/thegreystone/tigerteam-mcp"
+  },
+  "homepage": "https://github.com/thegreystone/tigerteam-mcp",
+  "documentation": "https://github.com/thegreystone/tigerteam-mcp/blob/main/README.md",
+  "support": "https://github.com/thegreystone/tigerteam-mcp/issues",
+  "icon": "icon.png",
+  "license": "BSD-3-Clause",
+  "keywords": ["tigerteam", "collaboration", "multi-agent", "coordination", "channels", "mdns", "mcp"],
+  "server": {
+    "type": "binary",
+    "entry_point": "server/__BINARY__",
+    "mcp_config": {
+      "command": "${__dirname}/server/__BINARY__",
+      "args": [],
+      "env": {
+        "TIGERTEAM_DATA_DIR": "${user_config.data_dir}"
+      }
+    }
+  },
+  "tools_generated": true,
+  "prompts_generated": false,
+  "user_config": {
+    "data_dir": {
+      "type": "directory",
+      "title": "TigerTeam data directory",
+      "description": "Where channels, document revisions, hub.json, and mirrored Markdown files are stored (SQLite WAL tigerteam.db). Leave default so local shells discover each other automatically.",
+      "default": "~/.tigerteam-mcp",
+      "required": false
+    }
+  },
+  "compatibility": {
+    "claude_desktop": ">=1.0.0",
+    "platforms": ["__PLATFORM__"]
+  }
+}

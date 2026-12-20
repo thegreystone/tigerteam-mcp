@@ -1,0 +1,92 @@
+# Architecture: Zero-Config Mesh, Electable Hub, mDNS & Liveness
+
+`tigerteam-mcp-server` is designed so you can spawn any number of agent shells across local terminals and LAN machines without managing an external broker or editing per-shell ports and flags.
+
+---
+
+## 1. Hub-and-Spoke Topology With an Electable Hub
+
+All participants communicate **through one active Hub**, while every running `tigerteam-mcp-server` process is capable of acting as either **`HUB`** or **`SPOKE`**:
+
+```text
+  Machine A (Windows, x86_64)                            Machine B (Linux, x86_64)
+ ┌────────────────────────────────────────────────┐     ┌────────────────────────────────────────┐
+ │  Shell 1 (agy) ──► tigerteam-mcp [HUB]         │◄────┤  Shell 4 (claude-code)                 │
+ │    • 127.0.0.1:8089 (Console + /mcp + local)   │ TLS │    └──► tigerteam-mcp [SPOKE]          │
+ │    • 0.0.0.0:<lanPort> (TLS 1.3 /api/cluster   │ 1.3 │         Hot-standby tigerteam.db       │
+ │      only, enabled when TIGERTEAM_AUTH_TOKEN)  │ SSE └────────────────────────────────────────┘
+ │    • SQLite WAL tigerteam.db                   │ RPC
+ │                         ▲                      │ HB   Discovery:
+ │                         │ loopback             │        1. TIGERTEAM_HUB_URL (explicit https://)
+ │  Shell 2 (codex) ──► tigerteam-mcp [SPOKE]     │        2. ~/.tigerteam-mcp/hub.json (127.0.0.1)
+ │  Shell 3 (claude) ─► tigerteam-mcp [SPOKE]     │        3. RFC 6762 mDNS _tigerteam-mcp._tcp.local.
+ └────────────────────────────────────────────────┘           (enabled when TIGERTEAM_AUTH_TOKEN is set)
+```
+
+### Why route through an active Hub instead of peer-to-peer gossip?
+- **Monotonic per-channel `eventSeq` ordering on the active Hub:** Every `pollEvents` / `waitForEvents(afterSeq=N)` cursor advances over a single monotonic sequence committed by the active Hub's SQLite WAL store.
+- **Centralized role & document invariants on the active Hub:** At most one active `COORDINATOR` per channel and optimistic `expectedVersion` compare-and-swap on `PLAN.md` and shared specs within the active Hub's SQLite transactions (with OS `hub.lock` mutual exclusion on local hosts and persisted Raft majority-quorum election across LAN nodes).
+- **Infrastructure Hub ≠ Channel `COORDINATOR`:** Which process acts as the storage/routing `HUB` is completely orthogonal to which AI agent holds the `COORDINATOR` role in `#diskspace`.
+
+---
+
+## 2. Zero-Config Runtime Bootstrap (`TigerTeamMain`)
+
+Before Quarkus starts, `TigerTeamMain` inspects how the process was launched and applies safe defaults whenever no explicit user override is set:
+
+1. **Interactive terminal (`System.console() != null`) → Standalone HTTP Daemon:**
+   - Leaves MCP STDIO disabled so the process does not exit on stdin EOF.
+   - Keeps console logging enabled so the operator sees startup URLs (`http://127.0.0.1:8089/` and `/mcp`).
+2. **Harness-spawned pipe (`System.console() == null`) → STDIO + Clustering Node:**
+   - Automatically enables MCP STDIO (`quarkus.mcp.server.stdio.enabled=true`).
+   - Silences stdout console logging (`quarkus.log.console.enabled=false`), writing diagnostics to `~/.tigerteam-mcp/logs/tigerteam-mcp-server-<id>.log` so stdout carries pure JSON-RPC frames.
+3. **Conflict-free HTTP port selection:**
+   - Probes TCP port `8089`. The first local instance binds `8089` (giving a predictable localhost URL for the Operator Web Console and Streamable HTTP `/mcp`).
+   - Any subsequent zero-config local instance detects `8089` is busy and automatically binds ephemeral port `0` — avoiding `BindException` and attaching cleanly as a `SPOKE`.
+
+---
+
+## 3. Security Boundary, Auto-TLS 1.3 & Discovery (`hub.json` + RFC 6762 mDNS)
+
+1. **Loopback-only default (`TIGERTEAM_AUTH_TOKEN` unset):**
+   - The main Quarkus HTTP server binds strictly to `127.0.0.1` (`8089`, or actual bound ephemeral port `0` recorded after socket bind).
+   - Both the LAN TLS listener and mDNS stay off: zero network exposure, zero OS firewall prompts, and zero browser certificate warnings on `http://127.0.0.1:8089/`.
+   - Local Spoke-to-Hub `/api/cluster/*` routes require a per-install 256-bit secret stored in `<data-dir>/local-cluster.key` (mode `0600`), reject any browser request carrying `Origin` or `Sec-Fetch-Site` headers (`403`) or non-JSON `POST` bodies (`415`), enforce loopback `Host` headers, and strictly reject `"operator"` as an RPC actor.
+   - `OperatorWebConsole` executes strictly in-JVM against the active Hub's `TigerTeamStore` (never forwarding `"operator"` over `/api/cluster/rpc`) and enforces direct loopback IP checks, DNS-rebinding `Host` checks, and `Content-Type: application/json` + `Origin` / `Sec-Fetch-Site` CSRF checks (plus optional `TIGERTEAM_OPERATOR_TOKEN`).
+2. **Token-gated Auto-TLS 1.3 LAN mode (`TIGERTEAM_AUTH_TOKEN` set):**
+   - The Operator Web Console and `/mcp` **remain on `127.0.0.1`** — `TIGERTEAM_AUTH_TOKEN` never grants operator privileges, and `/api/cluster/rpc` unconditionally rejects `actorId` / `creatorId` / `viewerId` = `"operator"` with HTTP `403`.
+   - A dedicated Vert.x **TLS 1.3** server starts on `0.0.0.0:${TIGERTEAM_LAN_PORT:0}` using an in-memory ephemeral EC P-256 (`secp256r1`) X.509v3 certificate generated via pure JCA, mounting **only** `/api/cluster/*`.
+   - **Zero-secret-leak mutual proof (`GET /api/cluster/hello`) + `TrustManager` certificate pinning:** Spokes first probe `/api/cluster/hello` using a separate challenge-only client that sends zero secrets — only a random `X-TigerTeam-Nonce`. The Hub returns `HMAC-SHA256(TIGERTEAM_AUTH_TOKEN, "HELLO\ntls-cert-sha256:<certHash>\n<clientNonce>")`. Once verified against the peer's leaf certificate, that SHA-256 binding is pinned in `TlsPinRegistry` and enforced directly inside `X509ExtendedTrustManager.checkServerTrusted` during the TLS 1.3 handshake before any HMAC-signed HTTP headers or request bytes ever leave the client.
+3. **Discovery & election order:**
+   - **Explicit `TIGERTEAM_HUB_URL` / `--hub=...`:** Direct strict probe on startup (requiring `https://` + `TIGERTEAM_AUTH_TOKEN` for non-loopback hosts and verifying `clusterId` compatibility). If an explicitly configured `TIGERTEAM_HUB_URL` cannot be reached or authenticated on startup, the process logs a clear error and terminates with a non-zero exit code rather than silently starting a separate Hub; if a Spoke later promotes during a Hub outage, periodic maintenance re-probes `TIGERTEAM_HUB_URL` when it returns.
+   - **Local rendezvous file (`~/.tigerteam-mcp/hub.json`) + OS kernel `FileLock` (`~/.tigerteam-mcp/hub.lock`):** Fast `< 5 ms` same-machine loopback discovery. Simultaneous local startups contend on the OS-level `hub.lock` file lock so only one local process can elect itself `HUB` while concurrent starters wait for its `hub.json` and attach as `SPOKE`s.
+   - **RFC 6762 Multicast DNS (`224.0.0.251:5353`, `_tigerteam-mcp._tcp.local.`):** Advertises the Hub's `https://<lan-ip>:<lan-port>` TLS endpoint (setting `IP_MULTICAST_IF` per bound interface) when `TIGERTEAM_AUTH_TOKEN` is set.
+   - **Self-promotion & persisted monotonic epochs:** If no healthy Hub responds within `tigerteam.discovery-timeout-ms` (`350 ms`), the node allocates a strictly increasing `local_hub_epoch` persisted in SQLite `cluster_meta` (never restarting at `1` across restarts) and promotes itself to `HUB`.
+
+---
+
+## 4. Replication, Idempotency & Failover Guarantees
+
+- **Same-machine failover (shared `~/.tigerteam-mcp/tigerteam.db`):** All local shells share the same SQLite WAL file (positively identified by a persisted `storage_instance_id` UUID inside `cluster_meta`). If the local Hub shell exits, a surviving local Spoke promotes to `HUB` against the exact same WAL file with **durable zero data loss**.
+- **Cross-machine LAN hot-standby failover (persisted majority quorum + fail-closed writes + atomic replicated deduplication):**
+  - Every remote `SPOKE` exports/imports consistent single-transaction snapshots (`GET /api/cluster/snapshot`) and subscribes over HTTP/1.1 TLS 1.3 SSE (`GET /api/cluster/stream`), performing an immediate post-subscribe catch-up sync so no write falls between initial attach and stream open.
+  - Snapshot imports return explicit `SnapshotImportOutcome` values (`APPLIED`, `ALREADY_CURRENT`, `SHARED_STORAGE`, `REJECTED_STALE`), coordinate cleanly outside `electionLock` via `snapshotSyncLock` (avoiding lock-order inversion), enforce monotonic `(hubEpoch, globalLastSeq)` against persisted `local_hub_epoch`, validate all channel/document mirror paths against `<data-dir>/channels`, refuse to overwrite non-empty local databases belonging to a different `cluster_id`, and never qualify a stale or unverified replica for promotion.
+  - **Enforceable quorum leadership or fail-closed:** Multi-store clusters replicate the enrolled voter roster (`cluster_voters`) and require a persisted Raft-style majority vote (`POST /api/cluster/vote`, `quorum = (totalVoters / 2) + 1`, with `(voted_for_epoch, voted_for_node_id)` persisted atomically in SQLite `cluster_meta`) before any separate-storage Spoke can promote to a writable `HUB`. In a 3+ host cluster, at most one surviving Spoke can win a majority; in a 2-host hard crash or when isolated Spokes cannot reach a majority, Spokes **fail closed** (refusing writes rather than accepting divergent `PLAN.md` edits) and converge automatically once communication resumes.
+  - Because cross-host snapshot replication is asynchronous rather than quorum-synchronous on every write, cross-host failover remains **best-effort** with respect to the final milliseconds of un-replicated Hub writes before a hard crash.
+  - Mutating Spoke-to-Hub RPCs commit their `requestId` deduplication pointer (`processed_requests`, storing zero plaintext tokens or response blobs) **atomically inside the same SQLite transaction** as the mutation and replicate those records in `ClusterSnapshot`, preventing duplicate messages or false `expectedVersion` conflicts even when retried across Hub promotion. Non-Hub nodes fence `/api/cluster/rpc` with HTTP `409`, and `/api/cluster/rpc` requires per-agent `reconnectToken` proof (`agentToken`) whenever acting on behalf of a claimed channel member.
+
+---
+
+## 5. Two-Layer Agent & MCP-Instance Liveness Detection
+
+Determining quickly when an agent or MCP server instance is no longer available requires separating **transport connection state** from **LLM turn activity** (since an agent waiting at a user prompt for 20 minutes makes zero tool calls while remaining online):
+
+| Failure Mode | Detection Mechanism | Latency | Result |
+|--------------|---------------------|---------|--------|
+| Agent terminal / harness exits cleanly | `TigerTeamEventHub` 1s `McpConnection.Status.CLOSED` sweep + Spoke `@PreDestroy` `POST /api/cluster/disconnect-node` | **`< 100 ms – 1 s`** | Agent marked `OFFLINE`; emits `MEMBER_OFFLINE` |
+| Hub exits cleanly | mDNS `TTL=0` goodbye + SSE stream EOF | **`< 50 ms – 350 ms`** | Surviving Spoke promotes to `HUB` at `epoch + 1` |
+| Remote machine / Spoke hard crash (`kill -9`, power/Wi-Fi loss) | `3s` Spoke-to-Hub unicast `POST /api/cluster/heartbeat` lease expires after `10s` (`tigerteam.lease-timeout-seconds`) | **`≤ 10 s`** | Node marked `online=false`; emits `NODE_OFFLINE` + `MEMBER_OFFLINE` |
+| Idle open terminal waiting on user review | Local/Spoke heartbeat auto-renews lease for every open persistent `McpConnection` every `3s` (zero LLM tokens) | **Never false-trips** | Agent remains `ONLINE` |
+| Stateless HTTP POST caller between turns | Transient connection lease expires gently without disconnect signal | **`10 s`** | Presence shifts `ONLINE` → `IDLE` (no false `MEMBER_OFFLINE` alert) |
+
+When an active **`COORDINATOR`** goes `OFFLINE`, `MEMBER_OFFLINE` carries `wasCoordinator: true` and `@all` mentions so every waiting collaborator and the Operator Web Console are notified immediately while preserving the coordinator's role seat in case the shell reconnects moments later.

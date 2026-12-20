@@ -1,0 +1,3711 @@
+/*
+ * Copyright (C) 2026 Marcus Hirt
+ *
+ * This software is free:
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions
+ * are met:
+ *
+ * 1. Redistributions of source code must retain the above copyright
+ *    notice, this list of conditions and the following disclaimer.
+ * 2. Redistributions in binary form must reproduce the above copyright
+ *    notice, this list of conditions and the following disclaimer in the
+ *    documentation and/or other materials provided with the distribution.
+ * 3. The name of the author may not be used to endorse or promote products
+ *    derived from this software without specific prior written permission.
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE AUTHOR ``AS IS'' AND ANY EXPRESSED OR
+ * IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES
+ * OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED.
+ * IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY DIRECT, INDIRECT,
+ * INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT
+ * NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+ * DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+ * THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+ * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF
+ * THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ */
+package se.hirt.mcp.tigerteam;
+
+import tools.jackson.core.type.TypeReference;
+import tools.jackson.databind.ObjectMapper;
+import jakarta.annotation.PostConstruct;
+import jakarta.enterprise.context.ApplicationScoped;
+import jakarta.inject.Inject;
+import org.jboss.logging.Logger;
+import se.hirt.mcp.tigerteam.TigerTeamModel.AccessLevel;
+import se.hirt.mcp.tigerteam.TigerTeamModel.AgentInfo;
+import se.hirt.mcp.tigerteam.TigerTeamModel.AgentPresence;
+import se.hirt.mcp.tigerteam.TigerTeamModel.ChannelAgentRef;
+import se.hirt.mcp.tigerteam.TigerTeamModel.ChannelEvent;
+import se.hirt.mcp.tigerteam.TigerTeamModel.ChannelMember;
+import se.hirt.mcp.tigerteam.TigerTeamModel.ChannelRole;
+import se.hirt.mcp.tigerteam.TigerTeamModel.ChannelState;
+import se.hirt.mcp.tigerteam.TigerTeamModel.ChannelSummary;
+import se.hirt.mcp.tigerteam.TigerTeamModel.ClusterMode;
+import se.hirt.mcp.tigerteam.TigerTeamModel.ClusterSnapshot;
+import se.hirt.mcp.tigerteam.TigerTeamModel.ClusterVoter;
+import se.hirt.mcp.tigerteam.TigerTeamModel.DocumentAcl;
+import se.hirt.mcp.tigerteam.TigerTeamModel.DocumentRevision;
+import se.hirt.mcp.tigerteam.TigerTeamModel.DocumentSnapshot;
+import se.hirt.mcp.tigerteam.TigerTeamModel.DocumentSummary;
+import se.hirt.mcp.tigerteam.TigerTeamModel.EventType;
+import se.hirt.mcp.tigerteam.TigerTeamModel.JoinResult;
+import se.hirt.mcp.tigerteam.TigerTeamModel.MessageKind;
+import se.hirt.mcp.tigerteam.TigerTeamModel.NodeHeartbeatRequest;
+import se.hirt.mcp.tigerteam.TigerTeamModel.NodeLeaseInfo;
+import se.hirt.mcp.tigerteam.TigerTeamModel.PollResult;
+import se.hirt.mcp.tigerteam.TigerTeamModel.ProcessedRequestRecord;
+import se.hirt.mcp.tigerteam.TigerTeamModel.ReplicatedChannelDump;
+import se.hirt.mcp.tigerteam.TigerTeamModel.ReplicatedDocumentDump;
+import se.hirt.mcp.tigerteam.TigerTeamModel.ReplicatedRevisionDump;
+
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.AtomicMoveNotSupportedException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.sql.Connection;
+import java.sql.DriverManager;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.Statement;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HexFormat;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.function.Consumer;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+/**
+ * Durable SQLite WAL store backing channels, coordinator/collaborator roles, document ACLs and
+ * revisions, mirrored Markdown files, and the monotonic per-channel event stream.
+ */
+@ApplicationScoped
+public class TigerTeamStore {
+
+	private static final Logger LOG = Logger.getLogger(TigerTeamStore.class);
+
+	private static final Pattern CHANNEL_NAME_PATTERN = Pattern.compile("^[a-z0-9][a-z0-9._-]{0,63}$");
+	private static final Pattern AGENT_ID_PATTERN = Pattern.compile("^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$");
+	private static final Pattern MENTION_PATTERN = Pattern
+			.compile("(?<![a-zA-Z0-9._-])@([a-zA-Z0-9][a-zA-Z0-9._-]{0,63})");
+	private static final Set<String> RESERVED_AGENT_IDS = Set.of("operator", "all", "coordinator", "collaborators");
+
+	private static final TypeReference<Map<String, Object>> MAP_TYPE = new TypeReference<>() {
+	};
+	private static final TypeReference<List<String>> LIST_STRING_TYPE = new TypeReference<>() {
+	};
+
+	@Inject
+	TigerTeamConfig config;
+
+	@Inject
+	ObjectMapper mapper;
+
+	private final Object writeLock = new Object();
+	private final List<Consumer<StoreMutation>> listeners = new CopyOnWriteArrayList<>();
+
+	private Path dataDirPath;
+	private String jdbcUrl;
+	private volatile String storageInstanceId;
+
+	public record StoreMutation(ChannelEvent event, boolean resourceListChanged, String updatedDocumentName) {
+	}
+
+	@PostConstruct
+	void init() {
+		try {
+			dataDirPath = resolveDataDirPath(config.dataDir());
+			Files.createDirectories(dataDirPath);
+			Path dbPath = dataDirPath.resolve("tigerteam.db");
+			jdbcUrl = "jdbc:sqlite:" + dbPath;
+			initSchemaWithRetry();
+		} catch (IOException | SQLException e) {
+			throw new IllegalStateException("Failed to initialize TigerTeamStore in " + config.dataDir(), e);
+		}
+	}
+
+	private void initSchemaWithRetry() throws SQLException {
+		SQLException last = null;
+		for (int attempt = 0; attempt < 10; attempt++) {
+			try {
+				initSchema();
+				return;
+			} catch (SQLException e) {
+				last = e;
+				if (attempt < 9) {
+					try {
+						Thread.sleep(50L * (attempt + 1));
+					} catch (InterruptedException ie) {
+						Thread.currentThread().interrupt();
+						throw e;
+					}
+				}
+			}
+		}
+		throw last;
+	}
+
+	static Path resolveDataDirPath(String rawPath) {
+		if (rawPath == null || rawPath.isBlank()) {
+			return Path.of(System.getProperty("user.home", "."), ".tigerteam-mcp").toAbsolutePath().normalize();
+		}
+		String trimmed = rawPath.trim();
+		String home = System.getProperty("user.home");
+		if (home != null && !home.isBlank()) {
+			if ("~".equals(trimmed)) {
+				return Path.of(home).toAbsolutePath().normalize();
+			}
+			if (trimmed.startsWith("~/") || trimmed.startsWith("~\\")) {
+				return Path.of(home).resolve(trimmed.substring(2)).toAbsolutePath().normalize();
+			}
+		}
+		return Path.of(trimmed).toAbsolutePath().normalize();
+	}
+
+	public void addMutationListener(Consumer<StoreMutation> listener) {
+		listeners.add(Objects.requireNonNull(listener, "listener"));
+	}
+
+	public Path dataDirPath() {
+		return dataDirPath;
+	}
+
+	public String storageInstanceId() {
+		return storageInstanceId;
+	}
+
+	public String clusterId() {
+		try (Connection conn = openConnection();
+				PreparedStatement ps = conn.prepareStatement("SELECT cluster_id FROM cluster_meta WHERE id = 1");
+				ResultSet rs = ps.executeQuery()) {
+			return rs.next() ? rs.getString(1) : "";
+		} catch (SQLException e) {
+			return "";
+		}
+	}
+
+	public long currentPersistedEpoch() {
+		try (Connection conn = openConnection();
+				PreparedStatement ps = conn.prepareStatement(
+						"SELECT MAX(last_imported_epoch, local_hub_epoch, voted_for_epoch) FROM cluster_meta WHERE id = 1");
+				ResultSet rs = ps.executeQuery()) {
+			return rs.next() ? Math.max(0L, rs.getLong(1)) : 0L;
+		} catch (SQLException e) {
+			return 0L;
+		}
+	}
+
+	public long lastAuthoritativeEpoch() {
+		try (Connection conn = openConnection();
+				PreparedStatement ps = conn.prepareStatement(
+						"SELECT MAX(last_imported_epoch, local_hub_epoch) FROM cluster_meta WHERE id = 1");
+				ResultSet rs = ps.executeQuery()) {
+			return rs.next() ? Math.max(0L, rs.getLong(1)) : 0L;
+		} catch (SQLException e) {
+			return 0L;
+		}
+	}
+
+	/**
+	 * Atomically allocates and persists the next monotonically increasing Hub epoch in
+	 * {@code cluster_meta}, ensuring epochs never restart at {@code 1} across restarts.
+	 */
+	public long allocateNextHubEpoch(long floorEpoch) {
+		synchronized (writeLock) {
+			try (Connection conn = openConnection()) {
+				conn.setAutoCommit(false);
+				try {
+					long persistedMax = 0L;
+					try (PreparedStatement ps = conn.prepareStatement(
+							"SELECT last_imported_epoch, local_hub_epoch, voted_for_epoch FROM cluster_meta WHERE id = 1");
+							ResultSet rs = ps.executeQuery()) {
+						if (rs.next()) {
+							persistedMax = Math.max(Math.max(rs.getLong(1), rs.getLong(2)), rs.getLong(3));
+						}
+					}
+					long next = Math.max(Math.max(1L, floorEpoch), persistedMax + 1L);
+					try (PreparedStatement upd = conn.prepareStatement(
+							"""
+									UPDATE cluster_meta
+									SET local_hub_epoch = ?,
+									    last_imported_epoch = CASE WHEN last_imported_epoch < ? THEN ? ELSE last_imported_epoch END
+									WHERE id = 1
+									""")) {
+						upd.setLong(1, next);
+						upd.setLong(2, next);
+						upd.setLong(3, next);
+						upd.executeUpdate();
+					}
+					conn.commit();
+					return next;
+				} catch (Exception e) {
+					conn.rollback();
+					throw e;
+				}
+			} catch (SQLException e) {
+				LOG.debug("Could not persist allocated hub epoch", e);
+				return Math.max(1L, floorEpoch);
+			}
+		}
+	}
+
+	public enum SnapshotImportOutcome {
+		APPLIED, ALREADY_CURRENT, SHARED_STORAGE, REJECTED_STALE
+	}
+
+	private static final ThreadLocal<String> ACTIVE_REQUEST_ID = new ThreadLocal<>();
+
+	public void recordLocalHubLeadership(long hubEpoch) {
+		synchronized (writeLock) {
+			try (Connection conn = openConnection(); PreparedStatement ps = conn.prepareStatement("""
+					UPDATE cluster_meta
+					SET local_hub_epoch = CASE WHEN local_hub_epoch < ? THEN ? ELSE local_hub_epoch END,
+					    last_imported_epoch = CASE WHEN last_imported_epoch < ? THEN ? ELSE last_imported_epoch END
+					WHERE id = 1
+					""")) {
+				ps.setLong(1, hubEpoch);
+				ps.setLong(2, hubEpoch);
+				ps.setLong(3, hubEpoch);
+				ps.setLong(4, hubEpoch);
+				ps.executeUpdate();
+			} catch (SQLException e) {
+				LOG.debug("Could not update local hub epoch metadata", e);
+			}
+		}
+	}
+
+	/**
+	 * Durable Raft-style single-vote-per-term persistence in {@code cluster_meta}. Guarantees this
+	 * SQLite store votes for at most one candidate in any {@code candidateEpoch}, even across
+	 * process restarts.
+	 */
+	public boolean tryCastPersistedVote(long candidateEpoch, String candidateNodeId) {
+		if (candidateEpoch <= 0 || candidateNodeId == null || candidateNodeId.isBlank()) {
+			return false;
+		}
+		String normCandidate = candidateNodeId.trim();
+		synchronized (writeLock) {
+			try (Connection conn = openConnection()) {
+				conn.setAutoCommit(false);
+				try {
+					long localEpoch = 0L;
+					long lastImpEpoch = 0L;
+					long votedEpoch = 0L;
+					String votedFor = "";
+					try (PreparedStatement ps = conn.prepareStatement("""
+							SELECT local_hub_epoch, last_imported_epoch, voted_for_epoch, voted_for_node_id
+							FROM cluster_meta WHERE id = 1
+							"""); ResultSet rs = ps.executeQuery()) {
+						if (rs.next()) {
+							localEpoch = rs.getLong(1);
+							lastImpEpoch = rs.getLong(2);
+							votedEpoch = rs.getLong(3);
+							String v = rs.getString(4);
+							votedFor = v != null ? v : "";
+						}
+					}
+					long currentTerm = Math.max(Math.max(localEpoch, lastImpEpoch), votedEpoch);
+					if (candidateEpoch < currentTerm) {
+						conn.rollback();
+						return false;
+					}
+					if (votedEpoch == candidateEpoch && !votedFor.isEmpty() && !votedFor.equals(normCandidate)) {
+						conn.rollback();
+						return false;
+					}
+					try (PreparedStatement upd = conn.prepareStatement("""
+							UPDATE cluster_meta
+							SET voted_for_epoch = ?,
+							    voted_for_node_id = ?
+							WHERE id = 1
+							""")) {
+						upd.setLong(1, candidateEpoch);
+						upd.setString(2, normCandidate);
+						upd.executeUpdate();
+					}
+					conn.commit();
+					return true;
+				} catch (Exception e) {
+					conn.rollback();
+					throw e;
+				}
+			} catch (SQLException e) {
+				LOG.debug("Failed to persist cluster vote", e);
+				return false;
+			}
+		}
+	}
+
+	public void upsertClusterVoter(String voterStorageId, String voterNodeId, String clusterUrl) {
+		if (voterStorageId == null || voterStorageId.isBlank() || voterNodeId == null || voterNodeId.isBlank()
+				|| clusterUrl == null || clusterUrl.isBlank()) {
+			return;
+		}
+		String nowIso = Instant.now().toString();
+		synchronized (writeLock) {
+			try (Connection conn = openConnection()) {
+				upsertClusterVoterInTx(conn, voterStorageId.trim(), voterNodeId.trim(), clusterUrl.trim(), nowIso);
+			} catch (SQLException e) {
+				LOG.debug("Failed to upsert cluster voter", e);
+			}
+		}
+	}
+
+	private static void upsertClusterVoterInTx(
+		Connection conn, String voterStorageId, String voterNodeId, String clusterUrl, String updatedAt)
+			throws SQLException {
+		if (voterStorageId == null || voterStorageId.isBlank() || voterNodeId == null || voterNodeId.isBlank()
+				|| clusterUrl == null || clusterUrl.isBlank()) {
+			return;
+		}
+		try (PreparedStatement ps = conn.prepareStatement("""
+				INSERT INTO cluster_voters (storage_instance_id, node_id, cluster_url, updated_at)
+				VALUES (?, ?, ?, ?)
+				ON CONFLICT(storage_instance_id) DO UPDATE SET
+					node_id = excluded.node_id,
+					cluster_url = excluded.cluster_url,
+					updated_at = excluded.updated_at
+				""")) {
+			ps.setString(1, voterStorageId);
+			ps.setString(2, voterNodeId);
+			ps.setString(3, clusterUrl);
+			ps.setString(4, updatedAt);
+			ps.executeUpdate();
+		}
+	}
+
+	public List<ClusterVoter> listClusterVoters() {
+		List<ClusterVoter> out = new ArrayList<>();
+		try (Connection conn = openConnection(); PreparedStatement ps = conn.prepareStatement("""
+				SELECT storage_instance_id, node_id, cluster_url, updated_at
+				FROM cluster_voters
+				ORDER BY storage_instance_id ASC
+				"""); ResultSet rs = ps.executeQuery()) {
+			while (rs.next()) {
+				out.add(new ClusterVoter(rs.getString(1), rs.getString(2), rs.getString(3), rs.getString(4)));
+			}
+		} catch (SQLException e) {
+			LOG.debug("Failed to list cluster voters", e);
+		}
+		return out;
+	}
+
+	/**
+	 * Verifies that an incoming cluster RPC claiming to act on behalf of (or read private documents
+	 * as) {@code rawAgentId} in {@code rawChannel} presents the member's {@code reconnectToken}
+	 * whenever that member has a registered {@code session_token_hash}. Prevents one cluster node
+	 * from impersonating agents hosted on another node.
+	 */
+	public void verifyRpcAgentAuthority(
+		String rawChannel, String rawAgentId, String providedAgentToken, boolean allowUnjoined) {
+		if (rawAgentId == null || rawAgentId.isBlank()) {
+			if (allowUnjoined) {
+				return;
+			}
+			throw new SecurityException("Cluster RPC requires an agent identity");
+		}
+		String agentId = validateAgentId(rawAgentId, false);
+		if (rawChannel == null || rawChannel.isBlank()) {
+			return;
+		}
+		String channel = normalizeChannelName(rawChannel);
+		try (Connection conn = openConnection()) {
+			ChannelMember existing = findMember(conn, channel, agentId);
+			if (existing == null) {
+				if (allowUnjoined) {
+					return;
+				}
+				throw new SecurityException("Agent '" + agentId + "' is not a member of channel '" + channel + "'");
+			}
+			String expectedHash = findMemberSessionTokenHash(conn, channel, agentId);
+			if (expectedHash != null && !expectedHash.isEmpty()) {
+				if (providedAgentToken == null || providedAgentToken.isBlank()) {
+					throw new SecurityException("Cluster RPC rejected: missing session reconnectToken proof for agent '"
+							+ agentId + "' in #" + channel);
+				}
+				String actualHash = sha256Hex(providedAgentToken.trim().getBytes(StandardCharsets.UTF_8));
+				if (!TigerTeamTlsAndAuth.constantTimeEquals(expectedHash, actualHash)) {
+					throw new SecurityException("Cluster RPC rejected: invalid session reconnectToken proof for agent '"
+							+ agentId + "' in #" + channel);
+				}
+			}
+		} catch (SQLException e) {
+			throw new IllegalStateException("Failed to verify RPC agent authority", e);
+		}
+	}
+
+	public Object executeIdempotentRpc(String requestId, String op, java.util.concurrent.Callable<Object> mutation)
+			throws Exception {
+		if (requestId == null || requestId.isBlank()) {
+			return mutation.call();
+		}
+		String normId = requestId.trim();
+		String prev = ACTIVE_REQUEST_ID.get();
+		ACTIVE_REQUEST_ID.set(normId);
+		try {
+			return mutation.call();
+		} finally {
+			if (prev == null) {
+				ACTIVE_REQUEST_ID.remove();
+			} else {
+				ACTIVE_REQUEST_ID.set(prev);
+			}
+		}
+	}
+
+	private static String activeRequestId() {
+		String id = ACTIVE_REQUEST_ID.get();
+		return (id != null && !id.isBlank()) ? id : null;
+	}
+
+	private static ProcessedRequestRecord findProcessedRequestInTx(Connection conn, String requestId, String expectedOp)
+			throws SQLException {
+		if (requestId == null || requestId.isBlank()) {
+			return null;
+		}
+		try (PreparedStatement ps = conn.prepareStatement("""
+				SELECT request_id, op, channel, target_id, result_version, created_ms
+				FROM processed_requests
+				WHERE request_id = ?
+				""")) {
+			ps.setString(1, requestId);
+			try (ResultSet rs = ps.executeQuery()) {
+				if (rs.next()) {
+					String existingOp = rs.getString("op");
+					if (!Objects.equals(existingOp, expectedOp)) {
+						throw new IllegalArgumentException("Request ID '" + requestId
+								+ "' already used for different operation '" + existingOp + "'");
+					}
+					return new ProcessedRequestRecord(rs.getString("request_id"), existingOp, rs.getString("channel"),
+							rs.getString("target_id"), rs.getLong("result_version"), rs.getLong("created_ms"));
+				}
+			}
+		}
+		return null;
+	}
+
+	private static void recordProcessedRequestInTx(
+		Connection conn, String op, String channel, String targetId, long resultVersion, long nowMs)
+			throws SQLException {
+		String requestId = activeRequestId();
+		if (requestId == null) {
+			return;
+		}
+		long cutoffMs = nowMs - 900_000L;
+		try (PreparedStatement del = conn.prepareStatement("DELETE FROM processed_requests WHERE created_ms < ?")) {
+			del.setLong(1, cutoffMs);
+			del.executeUpdate();
+		}
+		try (PreparedStatement ins = conn.prepareStatement("""
+				INSERT OR REPLACE INTO processed_requests (
+					request_id, op, channel, target_id, result_version, response_json, created_ms
+				) VALUES (?, ?, ?, ?, ?, '', ?)
+				""")) {
+			ins.setString(1, requestId);
+			ins.setString(2, op);
+			ins.setString(3, channel != null ? channel : "");
+			ins.setString(4, targetId != null ? targetId : "");
+			ins.setLong(5, resultVersion);
+			ins.setLong(6, nowMs);
+			ins.executeUpdate();
+		}
+	}
+
+	private ChannelEvent findEventBySeqInTx(Connection conn, long seq) throws SQLException {
+		try (PreparedStatement ps = conn.prepareStatement("""
+				SELECT seq, channel, event_type, actor_id, target_id, summary, details_json, mentions_json, created_at
+				FROM channel_events
+				WHERE seq = ?
+				""")) {
+			ps.setLong(1, seq);
+			try (ResultSet rs = ps.executeQuery()) {
+				if (rs.next()) {
+					return readEvent(rs);
+				}
+			}
+		}
+		return null;
+	}
+
+	private DocumentSummary reconstructDocumentSummaryAtVersionInTx(
+		Connection conn, String channel, String docName, long targetVersion, String actorId) throws SQLException {
+		RawDocRow current = findRawDoc(conn, channel, docName);
+		if (current == null) {
+			throw new IllegalStateException("Document '" + docName + "' not found during idempotent replay");
+		}
+		Map<String, AccessLevel> overrides = loadAgentOverrides(conn, channel, docName);
+		ChannelMember actorMember = TigerTeamModel.OPERATOR_ACTOR.equals(actorId) ? null
+				: findMember(conn, channel, actorId);
+		AccessLevel callerAccess = computeEffectiveAccess(current, overrides, actorId, actorMember);
+		if (current.version == targetVersion || targetVersion <= 0) {
+			return toDocumentSummary(current, overrides, callerAccess);
+		}
+		try (PreparedStatement ps = conn.prepareStatement("""
+				SELECT version, size_bytes, sha256, updated_by, updated_at
+				FROM document_revisions
+				WHERE channel = ? AND doc_name = ? AND version = ?
+				""")) {
+			ps.setString(1, channel);
+			ps.setString(2, docName);
+			ps.setLong(3, targetVersion);
+			try (ResultSet rs = ps.executeQuery()) {
+				if (rs.next()) {
+					return new DocumentSummary(channel, docName, current.mimeType, rs.getLong("version"),
+							rs.getInt("size_bytes"), rs.getString("sha256"), current.createdBy,
+							rs.getString("updated_by"), rs.getString("updated_at"), callerAccess,
+							new DocumentAcl(current.coordinatorAccess, current.collaboratorAccess, overrides));
+				}
+			}
+		}
+		return toDocumentSummary(current, overrides, callerAccess);
+	}
+
+	private Connection openConnection() throws SQLException {
+		Connection conn = DriverManager.getConnection(jdbcUrl);
+		try (Statement st = conn.createStatement()) {
+			// Set busy_timeout FIRST before journal_mode=WAL so simultaneous multi-JVM startup waits cleanly on WAL creation!
+			st.execute("PRAGMA busy_timeout = 8000");
+			st.execute("PRAGMA journal_mode = WAL");
+			st.execute("PRAGMA synchronous = NORMAL");
+			st.execute("PRAGMA foreign_keys = ON");
+		}
+		return conn;
+	}
+
+	private void initSchema() throws SQLException {
+		synchronized (writeLock) {
+			try (Connection conn = openConnection(); Statement st = conn.createStatement()) {
+				st.execute("""
+						CREATE TABLE IF NOT EXISTS channels (
+							name TEXT PRIMARY KEY,
+							description TEXT NOT NULL,
+							coordinator_id TEXT,
+							created_at TEXT NOT NULL,
+							updated_at TEXT NOT NULL
+						)
+						""");
+				st.execute("""
+						CREATE TABLE IF NOT EXISTS channel_members (
+							channel TEXT NOT NULL,
+							agent_id TEXT NOT NULL,
+							display_name TEXT NOT NULL,
+							role TEXT NOT NULL,
+							presence TEXT NOT NULL DEFAULT 'ONLINE',
+							owner_node_id TEXT NOT NULL DEFAULT '',
+							persistent_session INTEGER NOT NULL DEFAULT 0,
+							lease_expires_ms INTEGER NOT NULL DEFAULT 0,
+							harness TEXT NOT NULL,
+							model TEXT NOT NULL DEFAULT '',
+							effort TEXT NOT NULL DEFAULT '',
+							os TEXT NOT NULL DEFAULT '',
+							arch TEXT NOT NULL DEFAULT '',
+							worktree TEXT NOT NULL,
+							branch TEXT NOT NULL,
+							status TEXT NOT NULL,
+							active_milestone TEXT NOT NULL,
+							files_touched TEXT NOT NULL,
+							joined_at TEXT NOT NULL,
+							last_seen_at TEXT NOT NULL,
+							PRIMARY KEY (channel, agent_id),
+							FOREIGN KEY (channel) REFERENCES channels(name) ON DELETE CASCADE
+						)
+						""");
+				ensureColumn(conn, "channel_members", "presence", "TEXT NOT NULL DEFAULT 'ONLINE'");
+				ensureColumn(conn, "channel_members", "owner_node_id", "TEXT NOT NULL DEFAULT ''");
+				ensureColumn(conn, "channel_members", "persistent_session", "INTEGER NOT NULL DEFAULT 0");
+				ensureColumn(conn, "channel_members", "lease_expires_ms", "INTEGER NOT NULL DEFAULT 0");
+				ensureColumn(conn, "channel_members", "model", "TEXT NOT NULL DEFAULT ''");
+				ensureColumn(conn, "channel_members", "effort", "TEXT NOT NULL DEFAULT ''");
+				ensureColumn(conn, "channel_members", "os", "TEXT NOT NULL DEFAULT ''");
+				ensureColumn(conn, "channel_members", "arch", "TEXT NOT NULL DEFAULT ''");
+				ensureColumn(conn, "channel_members", "session_token_hash", "TEXT NOT NULL DEFAULT ''");
+
+				st.execute("""
+						CREATE TABLE IF NOT EXISTS cluster_meta (
+							id INTEGER PRIMARY KEY CHECK (id = 1),
+							cluster_id TEXT NOT NULL,
+							storage_instance_id TEXT NOT NULL,
+							last_imported_epoch INTEGER NOT NULL DEFAULT 0,
+							last_imported_seq INTEGER NOT NULL DEFAULT 0,
+							local_hub_epoch INTEGER NOT NULL DEFAULT 0,
+							voted_for_epoch INTEGER NOT NULL DEFAULT 0,
+							voted_for_node_id TEXT NOT NULL DEFAULT ''
+						)
+						""");
+				ensureColumn(conn, "cluster_meta", "local_hub_epoch", "INTEGER NOT NULL DEFAULT 0");
+				ensureColumn(conn, "cluster_meta", "voted_for_epoch", "INTEGER NOT NULL DEFAULT 0");
+				ensureColumn(conn, "cluster_meta", "voted_for_node_id", "TEXT NOT NULL DEFAULT ''");
+				try (PreparedStatement metaIns = conn.prepareStatement(
+						"""
+								INSERT OR IGNORE INTO cluster_meta (id, cluster_id, storage_instance_id, last_imported_epoch, last_imported_seq)
+								VALUES (1, ?, ?, 0, 0)
+								""")) {
+					metaIns.setString(1, UUID.randomUUID().toString());
+					metaIns.setString(2, UUID.randomUUID().toString());
+					metaIns.executeUpdate();
+				}
+				try (ResultSet metaRs = st.executeQuery("SELECT storage_instance_id FROM cluster_meta WHERE id = 1")) {
+					if (metaRs.next()) {
+						this.storageInstanceId = metaRs.getString(1);
+					}
+				}
+
+				st.execute("""
+						CREATE TABLE IF NOT EXISTS processed_requests (
+							request_id TEXT PRIMARY KEY,
+							op TEXT NOT NULL,
+							channel TEXT NOT NULL DEFAULT '',
+							target_id TEXT NOT NULL DEFAULT '',
+							result_version INTEGER NOT NULL DEFAULT 0,
+							response_json TEXT NOT NULL DEFAULT '',
+							created_ms INTEGER NOT NULL
+						)
+						""");
+				ensureColumn(conn, "processed_requests", "channel", "TEXT NOT NULL DEFAULT ''");
+				ensureColumn(conn, "processed_requests", "target_id", "TEXT NOT NULL DEFAULT ''");
+				ensureColumn(conn, "processed_requests", "result_version", "INTEGER NOT NULL DEFAULT 0");
+
+				st.execute("""
+						CREATE TABLE IF NOT EXISTS cluster_voters (
+							storage_instance_id TEXT PRIMARY KEY,
+							node_id TEXT NOT NULL,
+							cluster_url TEXT NOT NULL,
+							updated_at TEXT NOT NULL
+						)
+						""");
+
+				st.execute("""
+						CREATE TABLE IF NOT EXISTS cluster_nodes (
+							node_id TEXT PRIMARY KEY,
+							mode TEXT NOT NULL,
+							base_url TEXT NOT NULL,
+							os TEXT NOT NULL DEFAULT '',
+							arch TEXT NOT NULL DEFAULT '',
+							active_agent_count INTEGER NOT NULL,
+							last_heartbeat_at TEXT NOT NULL,
+							lease_expires_ms INTEGER NOT NULL,
+							online INTEGER NOT NULL
+						)
+						""");
+				ensureColumn(conn, "cluster_nodes", "os", "TEXT NOT NULL DEFAULT ''");
+				ensureColumn(conn, "cluster_nodes", "arch", "TEXT NOT NULL DEFAULT ''");
+				st.execute("""
+						CREATE TABLE IF NOT EXISTS channel_documents (
+							channel TEXT NOT NULL,
+							name TEXT NOT NULL,
+							mime_type TEXT NOT NULL,
+							content TEXT NOT NULL,
+							version INTEGER NOT NULL,
+							size_bytes INTEGER NOT NULL,
+							sha256 TEXT NOT NULL,
+							coordinator_access TEXT NOT NULL,
+							collaborator_access TEXT NOT NULL,
+							created_by TEXT NOT NULL,
+							updated_by TEXT NOT NULL,
+							created_at TEXT NOT NULL,
+							updated_at TEXT NOT NULL,
+							PRIMARY KEY (channel, name),
+							FOREIGN KEY (channel) REFERENCES channels(name) ON DELETE CASCADE
+						)
+						""");
+				st.execute(
+						"""
+								CREATE TABLE IF NOT EXISTS document_agent_permissions (
+									channel TEXT NOT NULL,
+									doc_name TEXT NOT NULL,
+									agent_id TEXT NOT NULL,
+									access_level TEXT NOT NULL,
+									PRIMARY KEY (channel, doc_name, agent_id),
+									FOREIGN KEY (channel, doc_name) REFERENCES channel_documents(channel, name) ON DELETE CASCADE
+								)
+								""");
+				st.execute(
+						"""
+								CREATE TABLE IF NOT EXISTS document_revisions (
+									channel TEXT NOT NULL,
+									doc_name TEXT NOT NULL,
+									version INTEGER NOT NULL,
+									content TEXT NOT NULL,
+									size_bytes INTEGER NOT NULL,
+									sha256 TEXT NOT NULL,
+									updated_by TEXT NOT NULL,
+									summary TEXT NOT NULL,
+									updated_at TEXT NOT NULL,
+									PRIMARY KEY (channel, doc_name, version),
+									FOREIGN KEY (channel, doc_name) REFERENCES channel_documents(channel, name) ON DELETE CASCADE
+								)
+								""");
+				st.execute("""
+						CREATE TABLE IF NOT EXISTS channel_events (
+							seq INTEGER PRIMARY KEY AUTOINCREMENT,
+							channel TEXT NOT NULL,
+							event_type TEXT NOT NULL,
+							actor_id TEXT NOT NULL,
+							target_id TEXT,
+							summary TEXT NOT NULL,
+							details_json TEXT NOT NULL,
+							mentions_json TEXT NOT NULL,
+							created_at TEXT NOT NULL,
+							FOREIGN KEY (channel) REFERENCES channels(name) ON DELETE CASCADE
+						)
+						""");
+				st.execute("""
+						CREATE INDEX IF NOT EXISTS idx_channel_events_channel_seq
+						ON channel_events(channel, seq)
+						""");
+			}
+		}
+	}
+
+	private static void ensureColumn(Connection conn, String table, String column, String columnDef)
+			throws SQLException {
+		Set<String> cols = new LinkedHashSet<>();
+		try (Statement st = conn.createStatement();
+				ResultSet rs = st.executeQuery("PRAGMA table_info(" + table + ")")) {
+			while (rs.next()) {
+				cols.add(rs.getString("name").toLowerCase(Locale.ROOT));
+			}
+		}
+		if (!cols.contains(column.toLowerCase(Locale.ROOT))) {
+			try (Statement st = conn.createStatement()) {
+				st.execute("ALTER TABLE " + table + " ADD COLUMN " + column + " " + columnDef);
+			}
+		}
+	}
+
+	public long defaultLeaseDurationMs() {
+		return Math.max(1000L, config.leaseTimeoutSeconds() * 1000L);
+	}
+
+	// ── Validation helpers ─────────────────────────────────────────────────
+
+	public static String normalizeChannelName(String raw) {
+		if (raw == null || raw.isBlank()) {
+			throw new IllegalArgumentException("Channel name is required");
+		}
+		String norm = raw.trim().toLowerCase(Locale.ROOT);
+		if (!CHANNEL_NAME_PATTERN.matcher(norm).matches()) {
+			throw new IllegalArgumentException("Invalid channel name '" + raw
+					+ "' (use lowercase letters, digits, '.', '_', '-', up to 64 chars)");
+		}
+		return norm;
+	}
+
+	public static String validateAgentId(String raw, boolean allowOperator) {
+		if (raw == null || raw.isBlank()) {
+			throw new IllegalArgumentException("Agent ID is required");
+		}
+		String trimmed = raw.trim();
+		if (allowOperator && TigerTeamModel.OPERATOR_ACTOR.equalsIgnoreCase(trimmed)) {
+			return TigerTeamModel.OPERATOR_ACTOR;
+		}
+		if (!AGENT_ID_PATTERN.matcher(trimmed).matches()) {
+			throw new IllegalArgumentException(
+					"Invalid agentId '" + raw + "' (use letters, digits, '.', '_', '-', up to 64 chars)");
+		}
+		if (RESERVED_AGENT_IDS.contains(trimmed.toLowerCase(Locale.ROOT))) {
+			throw new IllegalArgumentException("Agent ID '" + trimmed + "' is reserved for role/broadcast addressing");
+		}
+		return trimmed;
+	}
+
+	public static String normalizeDocName(String raw) {
+		if (raw == null || raw.isBlank()) {
+			throw new IllegalArgumentException("Document name is required");
+		}
+		String s = raw.trim().replace('\\', '/');
+		if (s.startsWith("/") || s.endsWith("/") || s.indexOf('\0') >= 0 || s.contains("//")) {
+			throw new IllegalArgumentException("Invalid document name '" + raw + "'");
+		}
+		String[] segments = s.split("/");
+		if (segments.length > 5) {
+			throw new IllegalArgumentException("Document path depth cannot exceed 5 segments: " + raw);
+		}
+		for (String seg : segments) {
+			if (seg.isEmpty() || ".".equals(seg) || "..".equals(seg)) {
+				throw new IllegalArgumentException("Invalid path segment in document name '" + raw + "'");
+			}
+			for (int i = 0; i < seg.length(); i++) {
+				char c = seg.charAt(i);
+				if (c < 0x20 || "<>:\"|?*".indexOf(c) >= 0) {
+					throw new IllegalArgumentException("Illegal character in document name '" + raw + "'");
+				}
+			}
+		}
+		if (TigerTeamModel.PLAN_DOC.equalsIgnoreCase(s)) {
+			return TigerTeamModel.PLAN_DOC;
+		}
+		return s;
+	}
+
+	private static String defaultMimeTypeFor(String docName) {
+		String lower = docName.toLowerCase(Locale.ROOT);
+		if (lower.endsWith(".md") || lower.endsWith(".markdown")) {
+			return "text/markdown";
+		}
+		if (lower.endsWith(".json")) {
+			return "application/json";
+		}
+		return "text/plain";
+	}
+
+	// ── Channel & Membership Operations ────────────────────────────────────
+
+	public List<ChannelSummary> listChannels() {
+		try (Connection conn = openConnection(); PreparedStatement ps = conn.prepareStatement("""
+				SELECT c.name, c.description, c.coordinator_id, c.created_at, c.updated_at,
+				       (SELECT COUNT(*) FROM channel_members m WHERE m.channel = c.name) AS member_count,
+				       (SELECT COUNT(*) FROM channel_documents d WHERE d.channel = c.name) AS doc_count,
+				       COALESCE((SELECT MAX(e.seq) FROM channel_events e WHERE e.channel = c.name), 0) AS last_seq
+				FROM channels c
+				ORDER BY c.updated_at DESC, c.name ASC
+				"""); ResultSet rs = ps.executeQuery()) {
+			List<ChannelSummary> out = new ArrayList<>();
+			while (rs.next()) {
+				out.add(readChannelSummary(rs));
+			}
+			return out;
+		} catch (SQLException e) {
+			throw new IllegalStateException("Failed to list channels", e);
+		}
+	}
+
+	public ChannelSummary createChannel(
+		String rawChannel, String description, String rawCreatorId, String initialPlanContent) {
+		String channel = normalizeChannelName(rawChannel);
+		String creator = (rawCreatorId == null || rawCreatorId.isBlank()) ? TigerTeamModel.OPERATOR_ACTOR
+				: validateAgentId(rawCreatorId, true);
+		List<StoreMutation> emitted = new ArrayList<>();
+		ChannelSummary result;
+
+		synchronized (writeLock) {
+			try (Connection conn = openConnection()) {
+				conn.setAutoCommit(false);
+				try {
+					ProcessedRequestRecord dup = findProcessedRequestInTx(conn, activeRequestId(), "createChannel");
+					if (dup != null) {
+						ChannelSummary prev = findChannelSummary(conn, channel);
+						conn.rollback();
+						if (prev != null) {
+							return prev;
+						}
+					}
+					ChannelSummary existing = findChannelSummary(conn, channel);
+					if (existing != null) {
+						recordProcessedRequestInTx(conn, "createChannel", channel, channel, 0L,
+								System.currentTimeMillis());
+						conn.commit();
+						return existing;
+					}
+					createChannelInternal(conn, channel, description, creator, initialPlanContent, emitted);
+					result = findChannelSummary(conn, channel);
+					recordProcessedRequestInTx(conn, "createChannel", channel, channel, 1L, System.currentTimeMillis());
+					conn.commit();
+				} catch (Exception e) {
+					conn.rollback();
+					throw e;
+				}
+			} catch (SQLException e) {
+				throw new IllegalStateException("Failed to create channel " + channel, e);
+			}
+		}
+
+		fireMutations(emitted);
+		return result;
+	}
+
+	public JoinResult joinChannel(
+		String rawChannel, String rawAgentId, String displayName, String harness, String worktree, String branch,
+		String rawRequestedRole, boolean createStatusDoc, String initialChannelDescription) {
+		return joinChannel(rawChannel, rawAgentId, displayName, harness, null, null, null, null, worktree, branch,
+				rawRequestedRole, createStatusDoc, initialChannelDescription, "", false);
+	}
+
+	public JoinResult joinChannel(
+		String rawChannel, String rawAgentId, String displayName, String harness, String worktree, String branch,
+		String rawRequestedRole, boolean createStatusDoc, String initialChannelDescription, String ownerNodeId,
+		boolean persistentSession) {
+		return joinChannel(rawChannel, rawAgentId, displayName, harness, null, null, null, null, worktree, branch,
+				rawRequestedRole, createStatusDoc, initialChannelDescription, ownerNodeId, persistentSession);
+	}
+
+	public JoinResult joinChannel(
+		String rawChannel, String rawAgentId, String displayName, String harness, String rawOs, String rawArch,
+		String worktree, String branch, String rawRequestedRole, boolean createStatusDoc,
+		String initialChannelDescription, String ownerNodeId, boolean persistentSession) {
+		return joinChannel(rawChannel, rawAgentId, displayName, harness, null, null, rawOs, rawArch, worktree, branch,
+				rawRequestedRole, createStatusDoc, initialChannelDescription, ownerNodeId, persistentSession);
+	}
+
+	public JoinResult joinChannel(
+		String rawChannel, String rawAgentId, String displayName, String rawHarness, String rawModel, String rawEffort,
+		String rawOs, String rawArch, String worktree, String branch, String rawRequestedRole, boolean createStatusDoc,
+		String initialChannelDescription, String ownerNodeId, boolean persistentSession) {
+		return joinChannel(rawChannel, rawAgentId, displayName, rawHarness, rawModel, rawEffort, rawOs, rawArch,
+				worktree, branch, rawRequestedRole, createStatusDoc, initialChannelDescription, ownerNodeId,
+				persistentSession, null);
+	}
+
+	public JoinResult joinChannel(
+		String rawChannel, String rawAgentId, String displayName, String rawHarness, String rawModel, String rawEffort,
+		String rawOs, String rawArch, String worktree, String branch, String rawRequestedRole, boolean createStatusDoc,
+		String initialChannelDescription, String ownerNodeId, boolean persistentSession, String reconnectToken) {
+		return joinChannel(rawChannel, rawAgentId, displayName, rawHarness, rawModel, rawEffort, rawOs, rawArch,
+				worktree, branch, rawRequestedRole, createStatusDoc, initialChannelDescription, ownerNodeId,
+				persistentSession, reconnectToken, null);
+	}
+
+	public JoinResult joinChannel(
+		String rawChannel, String rawAgentId, String displayName, String rawHarness, String rawModel, String rawEffort,
+		String rawOs, String rawArch, String worktree, String branch, String rawRequestedRole, boolean createStatusDoc,
+		String initialChannelDescription, String ownerNodeId, boolean persistentSession, String reconnectToken,
+		String proposedTokenHash) {
+		String channel = normalizeChannelName(rawChannel);
+		String agentId = validateAgentId(rawAgentId, false);
+		ChannelRole requestedRole = ChannelRole.parse(rawRequestedRole, null);
+		String normOwnerNode = ownerNodeId != null ? ownerNodeId.trim() : "";
+		String resolvedHarness = PlatformInfo.resolveHarness(rawHarness);
+		String resolvedModel = PlatformInfo.resolveModel(rawModel);
+		String resolvedEffort = PlatformInfo.resolveEffort(rawEffort);
+		String resolvedOs = PlatformInfo.resolveOs(rawOs);
+		String resolvedArch = PlatformInfo.resolveArch(rawArch);
+		String normProposedHash = (proposedTokenHash != null && !proposedTokenHash.isBlank())
+				? proposedTokenHash.trim().toLowerCase(Locale.ROOT) : null;
+		List<StoreMutation> emitted = new ArrayList<>();
+		boolean createdChannel = false;
+		ChannelMember member;
+		ChannelState state;
+		String effectiveReconnectToken;
+
+		synchronized (writeLock) {
+			try (Connection conn = openConnection()) {
+				conn.setAutoCommit(false);
+				try {
+					ProcessedRequestRecord dup = findProcessedRequestInTx(conn, activeRequestId(), "joinChannel");
+					if (dup != null) {
+						ChannelMember prevMember = findMember(conn, channel, agentId);
+						if (prevMember != null) {
+							String prevHash = findMemberSessionTokenHash(conn, channel, agentId);
+							if (prevHash != null && !prevHash.isEmpty()) {
+								String checkHash = normProposedHash != null ? normProposedHash
+										: (reconnectToken != null && !reconnectToken.isBlank()
+												? sha256Hex(reconnectToken.trim().getBytes(StandardCharsets.UTF_8))
+												: "");
+								if (!TigerTeamTlsAndAuth.constantTimeEquals(prevHash, checkHash)) {
+									throw new SecurityException(
+											"Invalid reconnectToken on joinChannel replay for '" + agentId + "'");
+								}
+							}
+							ChannelState prevState = buildChannelState(conn, channel, agentId, 20);
+							conn.rollback();
+							return new JoinResult(dup.resultVersion() == 1L, prevMember, prevState,
+									normProposedHash != null ? null : reconnectToken);
+						}
+					}
+
+					ChannelSummary summary = findChannelSummary(conn, channel);
+					if (summary == null) {
+						createdChannel = true;
+						createChannelInternal(conn, channel, initialChannelDescription, agentId, null, emitted);
+						summary = findChannelSummary(conn, channel);
+					}
+
+					long nowMs = System.currentTimeMillis();
+					long leaseExpiresMs = nowMs + defaultLeaseDurationMs();
+					String now = Instant.ofEpochMilli(nowMs).toString();
+					ChannelMember existing = findMember(conn, channel, agentId);
+					String existingTokenHash = existing != null ? findMemberSessionTokenHash(conn, channel, agentId)
+							: "";
+					String effectiveTokenHash;
+					if (existing != null && existingTokenHash != null && !existingTokenHash.isEmpty()) {
+						if (normProposedHash != null
+								&& TigerTeamTlsAndAuth.constantTimeEquals(existingTokenHash, normProposedHash)) {
+							effectiveReconnectToken = null;
+							effectiveTokenHash = existingTokenHash;
+						} else {
+							if (reconnectToken == null || reconnectToken.isBlank()) {
+								throw new SecurityException("Agent ID '" + agentId + "' is already claimed in #"
+										+ channel + "; provide reconnectToken to resume session");
+							}
+							String candidate = reconnectToken.trim();
+							String candidateHash = sha256Hex(candidate.getBytes(StandardCharsets.UTF_8));
+							if (!TigerTeamTlsAndAuth.constantTimeEquals(existingTokenHash, candidateHash)) {
+								throw new SecurityException(
+										"Invalid reconnectToken for agent '" + agentId + "' in #" + channel);
+							}
+							effectiveReconnectToken = normProposedHash != null ? null : candidate;
+							effectiveTokenHash = existingTokenHash;
+						}
+					} else if (normProposedHash != null) {
+						effectiveReconnectToken = null;
+						effectiveTokenHash = normProposedHash;
+					} else {
+						effectiveReconnectToken = TigerTeamTlsAndAuth.randomHex(24);
+						effectiveTokenHash = sha256Hex(effectiveReconnectToken.getBytes(StandardCharsets.UTF_8));
+					}
+
+					String currentCoordinator = summary.coordinatorId();
+
+					ChannelRole assignedRole;
+					String nextHarness;
+					String nextModel;
+					String nextEffort;
+					String nextOs;
+					String nextArch;
+					if (existing != null) {
+						if (currentCoordinator == null && requestedRole == ChannelRole.COORDINATOR) {
+							assignedRole = ChannelRole.COORDINATOR;
+							updateChannelCoordinator(conn, channel, agentId, now);
+						} else {
+							assignedRole = existing.role();
+						}
+						String nextOwnerNode = !normOwnerNode.isEmpty() ? normOwnerNode : existing.ownerNodeId();
+						String nextStatus = "PREASSIGNED".equals(existing.status()) ? "JOINED" : existing.status();
+						nextHarness = (rawHarness != null && !rawHarness.isBlank())
+								? PlatformInfo.normalizeHarness(rawHarness)
+								: (!"pending".equals(existing.harness()) && !"unknown".equals(existing.harness())
+										? existing.harness() : resolvedHarness);
+						nextModel = (rawModel != null && !rawModel.isBlank()) ? PlatformInfo.normalizeModel(rawModel)
+								: (!existing.model().isEmpty() ? existing.model() : resolvedModel);
+						nextEffort = (rawEffort != null && !rawEffort.isBlank())
+								? PlatformInfo.normalizeEffort(rawEffort)
+								: (!existing.effort().isEmpty() ? existing.effort() : resolvedEffort);
+						nextOs = (rawOs != null && !rawOs.isBlank()) ? PlatformInfo.normalizeOs(rawOs)
+								: (!existing.os().isEmpty() ? existing.os() : resolvedOs);
+						nextArch = (rawArch != null && !rawArch.isBlank()) ? PlatformInfo.normalizeArch(rawArch)
+								: (!existing.arch().isEmpty() ? existing.arch() : resolvedArch);
+						try (PreparedStatement ps = conn.prepareStatement("""
+								UPDATE channel_members
+								SET display_name = ?, role = ?, presence = 'ONLINE', owner_node_id = ?,
+								    persistent_session = ?, lease_expires_ms = ?, harness = ?, model = ?, effort = ?,
+								    os = ?, arch = ?, worktree = ?, branch = ?, status = ?, last_seen_at = ?,
+								    session_token_hash = ?
+								WHERE channel = ? AND agent_id = ?
+								""")) {
+							ps.setString(1, nonBlankOr(displayName, existing.displayName()));
+							ps.setString(2, assignedRole.name());
+							ps.setString(3, nextOwnerNode);
+							ps.setInt(4, persistentSession ? 1 : 0);
+							ps.setLong(5, leaseExpiresMs);
+							ps.setString(6, nextHarness);
+							ps.setString(7, nextModel);
+							ps.setString(8, nextEffort);
+							ps.setString(9, nextOs);
+							ps.setString(10, nextArch);
+							ps.setString(11, nonBlankOr(worktree, existing.worktree()));
+							ps.setString(12, nonBlankOr(branch, existing.branch()));
+							ps.setString(13, nextStatus);
+							ps.setString(14, now);
+							ps.setString(15, effectiveTokenHash);
+							ps.setString(16, channel);
+							ps.setString(17, agentId);
+							ps.executeUpdate();
+						}
+					} else {
+						boolean becomeCoordinator = currentCoordinator == null && (createdChannel
+								? requestedRole != ChannelRole.COLLABORATOR : requestedRole == ChannelRole.COORDINATOR);
+						assignedRole = becomeCoordinator ? ChannelRole.COORDINATOR : ChannelRole.COLLABORATOR;
+						if (becomeCoordinator) {
+							updateChannelCoordinator(conn, channel, agentId, now);
+						}
+						nextHarness = resolvedHarness;
+						nextModel = resolvedModel;
+						nextEffort = resolvedEffort;
+						nextOs = resolvedOs;
+						nextArch = resolvedArch;
+						try (PreparedStatement ps = conn.prepareStatement("""
+								INSERT INTO channel_members (
+									channel, agent_id, display_name, role, presence, owner_node_id,
+									persistent_session, lease_expires_ms, harness, model, effort, os, arch,
+									worktree, branch, status, active_milestone, files_touched, joined_at, last_seen_at,
+									session_token_hash
+								) VALUES (?, ?, ?, ?, 'ONLINE', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+								""")) {
+							ps.setString(1, channel);
+							ps.setString(2, agentId);
+							ps.setString(3, nonBlankOr(displayName, agentId));
+							ps.setString(4, assignedRole.name());
+							ps.setString(5, normOwnerNode);
+							ps.setInt(6, persistentSession ? 1 : 0);
+							ps.setLong(7, leaseExpiresMs);
+							ps.setString(8, nextHarness);
+							ps.setString(9, nextModel);
+							ps.setString(10, nextEffort);
+							ps.setString(11, nextOs);
+							ps.setString(12, nextArch);
+							ps.setString(13, nonBlankOr(worktree, ""));
+							ps.setString(14, nonBlankOr(branch, ""));
+							ps.setString(15, "JOINED");
+							ps.setString(16, "");
+							ps.setString(17, "");
+							ps.setString(18, now);
+							ps.setString(19, now);
+							ps.setString(20, effectiveTokenHash);
+							ps.executeUpdate();
+						}
+					}
+
+					touchChannel(conn, channel, now);
+
+					Map<String, Object> details = new LinkedHashMap<>();
+					details.put("role", assignedRole.name());
+					details.put("harness", nextHarness);
+					if (!nextModel.isEmpty()) {
+						details.put("model", nextModel);
+					}
+					if (!nextEffort.isEmpty()) {
+						details.put("effort", nextEffort);
+					}
+					details.put("os", nextOs);
+					details.put("arch", nextArch);
+					details.put("reconnected", existing != null);
+					if (worktree != null && !worktree.isBlank()) {
+						details.put("worktree", worktree.trim());
+					}
+					if (branch != null && !branch.isBlank()) {
+						details.put("branch", branch.trim());
+					}
+					String runtimeLabel = PlatformInfo.formatRuntimeLabel(nextModel, nextEffort, nextHarness);
+					String platformLabel = PlatformInfo.formatLabel(nextOs, nextArch);
+					ChannelEvent joinEvent = insertEvent(conn, channel, EventType.MEMBER_JOINED, agentId, agentId,
+							agentId + " joined #" + channel + " as " + assignedRole
+									+ (runtimeLabel.isEmpty() ? "" : " (" + runtimeLabel + ")")
+									+ (platformLabel.isEmpty() ? "" : " [" + platformLabel + "]"),
+							details, List.of(), now);
+					emitted.add(new StoreMutation(joinEvent, false, null));
+
+					if (createStatusDoc) {
+						String statusDocName = "status/" + agentId + ".md";
+						if (!documentExists(conn, channel, statusDocName)) {
+							String seed = "# Status — " + nonBlankOr(displayName, agentId) + "\n\n" + "- **Agent:** `"
+									+ agentId + "`\n" + "- **Role:** `" + assignedRole + "`\n" + "- **Harness:** `"
+									+ nextHarness + "`\n" + "- **Model:** `" + nonBlankOr(nextModel, "(unset)") + "`\n"
+									+ "- **Effort:** `" + nonBlankOr(nextEffort, "(unset)") + "`\n"
+									+ "- **Platform:** `" + nonBlankOr(platformLabel, "unknown") + "`\n"
+									+ "- **Branch:** `" + nonBlankOr(branch, "(unset)") + "`\n" + "- **Worktree:** `"
+									+ nonBlankOr(worktree, "(unset)") + "`\n" + "- **State:** `JOINED`\n";
+							upsertDocumentInternal(conn, channel, statusDocName, "text/markdown", seed, 0L,
+									AccessLevel.READ, AccessLevel.READ, Map.of(agentId, AccessLevel.READ_WRITE),
+									agentId, "Initial personal status document for " + agentId, now, emitted);
+						}
+					}
+
+					member = findMember(conn, channel, agentId);
+					state = buildChannelState(conn, channel, agentId, 20);
+					recordProcessedRequestInTx(conn, "joinChannel", channel, agentId, createdChannel ? 1L : 0L, nowMs);
+					conn.commit();
+				} catch (Exception e) {
+					conn.rollback();
+					throw e;
+				}
+			} catch (SQLException e) {
+				throw new IllegalStateException("Failed to join channel " + channel, e);
+			}
+		}
+
+		fireMutations(emitted);
+		return new JoinResult(createdChannel, member, state, effectiveReconnectToken);
+	}
+
+	private static String findMemberSessionTokenHash(Connection conn, String channel, String agentId)
+			throws SQLException {
+		try (PreparedStatement ps = conn.prepareStatement(
+				"SELECT session_token_hash FROM channel_members WHERE channel = ? AND agent_id = ?")) {
+			ps.setString(1, channel);
+			ps.setString(2, agentId);
+			try (ResultSet rs = ps.executeQuery()) {
+				if (rs.next()) {
+					String v = rs.getString(1);
+					return v != null ? v : "";
+				}
+			}
+		}
+		return "";
+	}
+
+	public ChannelSummary leaveChannel(String rawChannel, String rawAgentId, String reason) {
+		String channel = normalizeChannelName(rawChannel);
+		String agentId = validateAgentId(rawAgentId, false);
+		List<StoreMutation> emitted = new ArrayList<>();
+		ChannelSummary updated;
+
+		synchronized (writeLock) {
+			try (Connection conn = openConnection()) {
+				conn.setAutoCommit(false);
+				try {
+					ProcessedRequestRecord dup = findProcessedRequestInTx(conn, activeRequestId(), "leaveChannel");
+					if (dup != null) {
+						ChannelSummary prev = requireChannelSummary(conn, channel);
+						conn.rollback();
+						return prev;
+					}
+					ChannelSummary summary = requireChannelSummary(conn, channel);
+					ChannelMember existing = findMember(conn, channel, agentId);
+					if (existing == null) {
+						throw new IllegalArgumentException(
+								"Agent '" + agentId + "' is not a member of channel '" + channel + "'");
+					}
+					String now = Instant.now().toString();
+					try (PreparedStatement ps = conn
+							.prepareStatement("DELETE FROM channel_members WHERE channel = ? AND agent_id = ?")) {
+						ps.setString(1, channel);
+						ps.setString(2, agentId);
+						ps.executeUpdate();
+					}
+					boolean wasCoordinator = agentId.equals(summary.coordinatorId());
+					if (wasCoordinator) {
+						updateChannelCoordinator(conn, channel, null, now);
+					}
+					touchChannel(conn, channel, now);
+
+					Map<String, Object> details = new LinkedHashMap<>();
+					details.put("previousRole", existing.role().name());
+					details.put("leftCoordinatorVacant", wasCoordinator);
+					if (reason != null && !reason.isBlank()) {
+						details.put("reason", reason.trim());
+					}
+					ChannelEvent ev = insertEvent(conn, channel, EventType.MEMBER_LEFT, agentId, agentId,
+							agentId + " left #" + channel + (wasCoordinator ? " (coordinator seat now vacant)" : ""),
+							details, List.of(), now);
+					emitted.add(new StoreMutation(ev, false, null));
+					updated = requireChannelSummary(conn, channel);
+					recordProcessedRequestInTx(conn, "leaveChannel", channel, agentId, ev.seq(),
+							System.currentTimeMillis());
+					conn.commit();
+				} catch (Exception e) {
+					conn.rollback();
+					throw e;
+				}
+			} catch (SQLException e) {
+				throw new IllegalStateException("Failed to leave channel " + channel, e);
+			}
+		}
+
+		fireMutations(emitted);
+		return updated;
+	}
+
+	/**
+	 * Clears the stored {@code session_token_hash} for {@code targetAgentId} so a restarted harness
+	 * that lost its {@code reconnectToken} can rejoin under that {@code agentId} and receive a
+	 * fresh token. Permitted for the localhost {@code operator} (any member) or the channel's
+	 * active {@code COORDINATOR} (only when the target member is currently {@code OFFLINE}).
+	 */
+	public ChannelMember resetMemberSessionToken(
+		String rawChannel, String rawTargetAgentId, String rawActorId, String reason) {
+		String channel = normalizeChannelName(rawChannel);
+		String targetAgentId = validateAgentId(rawTargetAgentId, false);
+		String actorId = validateAgentId(rawActorId, true);
+		List<StoreMutation> emitted = new ArrayList<>();
+		ChannelMember updated;
+
+		synchronized (writeLock) {
+			try (Connection conn = openConnection()) {
+				conn.setAutoCommit(false);
+				try {
+					ProcessedRequestRecord dup = findProcessedRequestInTx(conn, activeRequestId(),
+							"resetMemberSessionToken");
+					if (dup != null) {
+						ChannelMember prev = findMember(conn, channel, targetAgentId);
+						conn.rollback();
+						return prev;
+					}
+					requireChannelSummary(conn, channel);
+					ChannelMember target = findMember(conn, channel, targetAgentId);
+					if (target == null) {
+						throw new IllegalArgumentException(
+								"Agent '" + targetAgentId + "' is not a member of channel '" + channel + "'");
+					}
+					if (!TigerTeamModel.OPERATOR_ACTOR.equals(actorId)) {
+						ChannelMember actor = findMember(conn, channel, actorId);
+						if (actor == null || actor.role() != ChannelRole.COORDINATOR) {
+							throw new SecurityException(
+									"Only the active channel COORDINATOR or localhost Operator Console can reset an agent session");
+						}
+						if (target.presence() == AgentPresence.ONLINE) {
+							throw new IllegalStateException("Cannot reset session token while '" + targetAgentId
+									+ "' is actively ONLINE (wait for disconnect/lease expiry or use localhost Operator Console)");
+						}
+					}
+
+					String now = Instant.now().toString();
+					try (PreparedStatement ps = conn.prepareStatement("""
+							UPDATE channel_members
+							SET session_token_hash = '', presence = 'OFFLINE', persistent_session = 0,
+							    lease_expires_ms = 0, last_seen_at = ?
+							WHERE channel = ? AND agent_id = ?
+							""")) {
+						ps.setString(1, now);
+						ps.setString(2, channel);
+						ps.setString(3, targetAgentId);
+						ps.executeUpdate();
+					}
+					touchChannel(conn, channel, now);
+
+					Map<String, Object> details = new LinkedHashMap<>();
+					details.put("sessionTokenReset", true);
+					details.put("resetBy", actorId);
+					if (reason != null && !reason.isBlank()) {
+						details.put("reason", reason.trim());
+					}
+					ChannelEvent ev = insertEvent(conn, channel, EventType.MEMBER_STATUS_UPDATED, actorId,
+							targetAgentId,
+							actorId + " reset session reconnect token for " + targetAgentId + " in #" + channel,
+							details, List.of(targetAgentId), now);
+					emitted.add(new StoreMutation(ev, false, null));
+					updated = findMember(conn, channel, targetAgentId);
+					recordProcessedRequestInTx(conn, "resetMemberSessionToken", channel, targetAgentId, ev.seq(),
+							System.currentTimeMillis());
+					conn.commit();
+				} catch (Exception e) {
+					conn.rollback();
+					throw e;
+				}
+			} catch (SQLException e) {
+				throw new IllegalStateException("Failed to reset session token for " + targetAgentId, e);
+			}
+		}
+
+		fireMutations(emitted);
+		return updated;
+	}
+
+	/**
+	 * Atomically promotes {@code newCoordinatorId} to {@link ChannelRole#COORDINATOR} and demotes
+	 * any previous coordinator to {@link ChannelRole#COLLABORATOR}. Because {@code PLAN.md} (and
+	 * other role-scoped documents) bind write rights to {@code COORDINATOR}, write ownership
+	 * transfers automatically in the same transaction.
+	 */
+	public ChannelState setCoordinator(
+		String rawChannel, String rawNewCoordinatorId, String rawActorId, String reason) {
+		String channel = normalizeChannelName(rawChannel);
+		String newCoordinatorId = validateAgentId(rawNewCoordinatorId, false);
+		String actorId = (rawActorId == null || rawActorId.isBlank()) ? TigerTeamModel.OPERATOR_ACTOR
+				: validateAgentId(rawActorId, true);
+		List<StoreMutation> emitted = new ArrayList<>();
+		ChannelState state;
+
+		synchronized (writeLock) {
+			try (Connection conn = openConnection()) {
+				conn.setAutoCommit(false);
+				try {
+					ProcessedRequestRecord dup = findProcessedRequestInTx(conn, activeRequestId(), "setCoordinator");
+					if (dup != null) {
+						String viewAs = TigerTeamModel.OPERATOR_ACTOR.equals(actorId) ? newCoordinatorId : actorId;
+						ChannelState prev = buildChannelState(conn, channel, viewAs, 20);
+						conn.rollback();
+						return prev;
+					}
+					ChannelSummary summary = requireChannelSummary(conn, channel);
+					String previousCoordinator = summary.coordinatorId();
+
+					if (!TigerTeamModel.OPERATOR_ACTOR.equals(actorId)) {
+						ChannelMember actor = findMember(conn, channel, actorId);
+						if (actor == null) {
+							throw new SecurityException(
+									"Agent '" + actorId + "' must join channel '" + channel + "' first");
+						}
+						boolean isCurrentCoordinator = actor.role() == ChannelRole.COORDINATOR;
+						boolean coordinatorVacant = previousCoordinator == null;
+						if (!isCurrentCoordinator && !coordinatorVacant && !config.allowAgentCoordinatorClaim()) {
+							throw new SecurityException(
+									"Coordinator reassignment by collaborators is disabled; ask the current coordinator ('"
+											+ previousCoordinator + "') or use the localhost Operator UI");
+						}
+					}
+
+					String now = Instant.now().toString();
+					ChannelMember target = findMember(conn, channel, newCoordinatorId);
+					if (target == null) {
+						if (!TigerTeamModel.OPERATOR_ACTOR.equals(actorId)) {
+							throw new IllegalArgumentException("Target coordinator '" + newCoordinatorId
+									+ "' has not joined channel '" + channel + "' yet");
+						}
+						// Operator pre-assigning coordinator before the agent joins: register seat now (OFFLINE until agent connects).
+						try (PreparedStatement ps = conn.prepareStatement(
+								"""
+										INSERT INTO channel_members (
+											channel, agent_id, display_name, role, presence, owner_node_id,
+											persistent_session, lease_expires_ms, harness, model, effort, os, arch,
+											worktree, branch, status, active_milestone, files_touched, joined_at, last_seen_at
+										) VALUES (?, ?, ?, ?, 'OFFLINE', '', 0, 0, ?, '', '', '', '', '', '', 'PREASSIGNED', '', '', ?, ?)
+										""")) {
+							ps.setString(1, channel);
+							ps.setString(2, newCoordinatorId);
+							ps.setString(3, newCoordinatorId);
+							ps.setString(4, ChannelRole.COORDINATOR.name());
+							ps.setString(5, "pending");
+							ps.setString(6, now);
+							ps.setString(7, now);
+							ps.executeUpdate();
+						}
+					}
+
+					try (PreparedStatement demote = conn
+							.prepareStatement("UPDATE channel_members SET role = ? WHERE channel = ? AND role = ?")) {
+						demote.setString(1, ChannelRole.COLLABORATOR.name());
+						demote.setString(2, channel);
+						demote.setString(3, ChannelRole.COORDINATOR.name());
+						demote.executeUpdate();
+					}
+					try (PreparedStatement promote = conn.prepareStatement(
+							"UPDATE channel_members SET role = ?, last_seen_at = ? WHERE channel = ? AND agent_id = ?")) {
+						promote.setString(1, ChannelRole.COORDINATOR.name());
+						promote.setString(2, now);
+						promote.setString(3, channel);
+						promote.setString(4, newCoordinatorId);
+						promote.executeUpdate();
+					}
+					updateChannelCoordinator(conn, channel, newCoordinatorId, now);
+					touchChannel(conn, channel, now);
+
+					Map<String, Object> details = new LinkedHashMap<>();
+					details.put("previousCoordinator", previousCoordinator);
+					details.put("newCoordinator", newCoordinatorId);
+					details.put("changedBy", actorId);
+					if (reason != null && !reason.isBlank()) {
+						details.put("reason", reason.trim());
+					}
+					List<String> mentions = new ArrayList<>();
+					mentions.add(newCoordinatorId);
+					if (previousCoordinator != null && !previousCoordinator.equals(newCoordinatorId)) {
+						mentions.add(previousCoordinator);
+					}
+					String msg = "Coordinator for #" + channel + " is now " + newCoordinatorId
+							+ (previousCoordinator != null && !previousCoordinator.equals(newCoordinatorId)
+									? " (was " + previousCoordinator + ")" : "")
+							+ " — PLAN.md write ownership transferred";
+					ChannelEvent ev = insertEvent(conn, channel, EventType.COORDINATOR_CHANGED, actorId,
+							newCoordinatorId, msg, details, mentions, now);
+					emitted.add(new StoreMutation(ev, false, TigerTeamModel.PLAN_DOC));
+
+					String viewAs = TigerTeamModel.OPERATOR_ACTOR.equals(actorId) ? newCoordinatorId : actorId;
+					state = buildChannelState(conn, channel, viewAs, 20);
+					recordProcessedRequestInTx(conn, "setCoordinator", channel, newCoordinatorId, ev.seq(),
+							System.currentTimeMillis());
+					conn.commit();
+				} catch (Exception e) {
+					conn.rollback();
+					throw e;
+				}
+			} catch (SQLException e) {
+				throw new IllegalStateException("Failed to set coordinator on channel " + channel, e);
+			}
+		}
+
+		fireMutations(emitted);
+		return state;
+	}
+
+	public ChannelMember updateMemberStatus(
+		String rawChannel, String rawAgentId, String status, String activeMilestone, String worktree, String branch,
+		String filesTouched) {
+		return updateMemberStatus(rawChannel, rawAgentId, status, activeMilestone, worktree, branch, filesTouched, null,
+				null, null);
+	}
+
+	public ChannelMember updateMemberStatus(
+		String rawChannel, String rawAgentId, String status, String activeMilestone, String worktree, String branch,
+		String filesTouched, String rawModel, String rawEffort, String rawHarness) {
+		String channel = normalizeChannelName(rawChannel);
+		String agentId = validateAgentId(rawAgentId, false);
+		List<StoreMutation> emitted = new ArrayList<>();
+		ChannelMember updated;
+
+		synchronized (writeLock) {
+			try (Connection conn = openConnection()) {
+				conn.setAutoCommit(false);
+				try {
+					ProcessedRequestRecord dup = findProcessedRequestInTx(conn, activeRequestId(),
+							"updateMemberStatus");
+					if (dup != null) {
+						ChannelMember prev = findMember(conn, channel, agentId);
+						conn.rollback();
+						return prev;
+					}
+					requireChannelSummary(conn, channel);
+					ChannelMember existing = findMember(conn, channel, agentId);
+					if (existing == null) {
+						throw new SecurityException(
+								"Agent '" + agentId + "' must join channel '" + channel + "' before updating status");
+					}
+					long nowMs = System.currentTimeMillis();
+					long leaseExpiresMs = nowMs + defaultLeaseDurationMs();
+					String now = Instant.ofEpochMilli(nowMs).toString();
+					String nextStatus = status != null ? status.trim() : existing.status();
+					String nextMilestone = activeMilestone != null ? activeMilestone.trim()
+							: existing.activeMilestone();
+					String nextWorktree = worktree != null ? worktree.trim() : existing.worktree();
+					String nextBranch = branch != null ? branch.trim() : existing.branch();
+					String nextFiles = filesTouched != null ? filesTouched.trim() : existing.filesTouched();
+					String nextHarness = (rawHarness != null && !rawHarness.isBlank())
+							? PlatformInfo.normalizeHarness(rawHarness) : existing.harness();
+					String nextModel = (rawModel != null && !rawModel.isBlank()) ? PlatformInfo.normalizeModel(rawModel)
+							: existing.model();
+					String nextEffort = (rawEffort != null && !rawEffort.isBlank())
+							? PlatformInfo.normalizeEffort(rawEffort) : existing.effort();
+
+					try (PreparedStatement ps = conn.prepareStatement("""
+							UPDATE channel_members
+							SET presence = 'ONLINE', lease_expires_ms = MAX(lease_expires_ms, ?),
+							    harness = ?, model = ?, effort = ?, status = ?, active_milestone = ?,
+							    worktree = ?, branch = ?, files_touched = ?, last_seen_at = ?
+							WHERE channel = ? AND agent_id = ?
+							""")) {
+						ps.setLong(1, leaseExpiresMs);
+						ps.setString(2, nextHarness);
+						ps.setString(3, nextModel);
+						ps.setString(4, nextEffort);
+						ps.setString(5, nextStatus);
+						ps.setString(6, nextMilestone);
+						ps.setString(7, nextWorktree);
+						ps.setString(8, nextBranch);
+						ps.setString(9, nextFiles);
+						ps.setString(10, now);
+						ps.setString(11, channel);
+						ps.setString(12, agentId);
+						ps.executeUpdate();
+					}
+					touchChannel(conn, channel, now);
+
+					Map<String, Object> details = new LinkedHashMap<>();
+					details.put("status", nextStatus);
+					details.put("activeMilestone", nextMilestone);
+					if (!nextModel.isEmpty()) {
+						details.put("model", nextModel);
+					}
+					if (!nextEffort.isEmpty()) {
+						details.put("effort", nextEffort);
+					}
+					details.put("harness", nextHarness);
+					if (!nextBranch.isEmpty()) {
+						details.put("branch", nextBranch);
+					}
+					if (!nextFiles.isEmpty()) {
+						details.put("filesTouched", nextFiles);
+					}
+					String summaryText = agentId + " status: " + nextStatus
+							+ (nextMilestone.isEmpty() ? "" : " (" + nextMilestone + ")");
+					ChannelEvent ev = insertEvent(conn, channel, EventType.MEMBER_STATUS_UPDATED, agentId, agentId,
+							summaryText, details, List.of(), now);
+					emitted.add(new StoreMutation(ev, false, null));
+
+					updated = findMember(conn, channel, agentId);
+					recordProcessedRequestInTx(conn, "updateMemberStatus", channel, agentId, ev.seq(), nowMs);
+					conn.commit();
+				} catch (Exception e) {
+					conn.rollback();
+					throw e;
+				}
+			} catch (SQLException e) {
+				throw new IllegalStateException("Failed to update status on channel " + channel, e);
+			}
+		}
+
+		fireMutations(emitted);
+		return updated;
+	}
+
+	public ChannelState getChannelState(String rawChannel, String rawViewerId, int recentEventLimit) {
+		String channel = normalizeChannelName(rawChannel);
+		String viewerId = (rawViewerId == null || rawViewerId.isBlank()) ? null : validateAgentId(rawViewerId, true);
+		try (Connection conn = openConnection()) {
+			requireChannelSummary(conn, channel);
+			return buildChannelState(conn, channel, viewerId, Math.max(1, Math.min(200, recentEventLimit)));
+		} catch (SQLException e) {
+			throw new IllegalStateException("Failed to load state for channel " + channel, e);
+		}
+	}
+
+	// ── Document & Role/Agent Permission Operations ────────────────────────
+
+	public List<DocumentSummary> listDocuments(String rawChannel, String rawViewerId) {
+		String channel = normalizeChannelName(rawChannel);
+		String viewerId = (rawViewerId == null || rawViewerId.isBlank()) ? null : validateAgentId(rawViewerId, true);
+		try (Connection conn = openConnection()) {
+			requireChannelSummary(conn, channel);
+			return listDocumentsInternal(conn, channel, viewerId);
+		} catch (SQLException e) {
+			throw new IllegalStateException("Failed to list documents on channel " + channel, e);
+		}
+	}
+
+	public DocumentSnapshot readDocument(
+		String rawChannel, String rawDocName, String rawViewerId, Long specificVersion) {
+		String channel = normalizeChannelName(rawChannel);
+		String docName = normalizeDocName(rawDocName);
+		String viewerId = (rawViewerId == null || rawViewerId.isBlank()) ? null : validateAgentId(rawViewerId, true);
+
+		try (Connection conn = openConnection()) {
+			requireChannelSummary(conn, channel);
+			RawDocRow doc = findRawDoc(conn, channel, docName);
+			if (doc == null) {
+				throw new IllegalArgumentException(
+						"Document '" + docName + "' does not exist in channel '" + channel + "'");
+			}
+			ChannelMember viewer = (viewerId != null && !TigerTeamModel.OPERATOR_ACTOR.equals(viewerId))
+					? findMember(conn, channel, viewerId) : null;
+			Map<String, AccessLevel> overrides = loadAgentOverrides(conn, channel, docName);
+			AccessLevel access = computeEffectiveAccess(doc, overrides, viewerId, viewer);
+			if (!access.canRead()) {
+				throw new SecurityException("Read denied on '" + docName + "' in channel '" + channel + "' for "
+						+ (viewerId != null ? "'" + viewerId + "'" : "unjoined caller"));
+			}
+
+			String content = doc.content;
+			long version = doc.version;
+			int sizeBytes = doc.sizeBytes;
+			String sha256 = doc.sha256;
+			String updatedBy = doc.updatedBy;
+			String updatedAt = doc.updatedAt;
+
+			if (specificVersion != null && specificVersion > 0 && specificVersion != doc.version) {
+				try (PreparedStatement ps = conn.prepareStatement("""
+						SELECT content, size_bytes, sha256, updated_by, updated_at
+						FROM document_revisions
+						WHERE channel = ? AND doc_name = ? AND version = ?
+						""")) {
+					ps.setString(1, channel);
+					ps.setString(2, docName);
+					ps.setLong(3, specificVersion);
+					try (ResultSet rs = ps.executeQuery()) {
+						if (!rs.next()) {
+							throw new IllegalArgumentException("Version " + specificVersion + " of '" + docName
+									+ "' not found in '" + channel + "'");
+						}
+						content = rs.getString("content");
+						version = specificVersion;
+						sizeBytes = rs.getInt("size_bytes");
+						sha256 = rs.getString("sha256");
+						updatedBy = rs.getString("updated_by");
+						updatedAt = rs.getString("updated_at");
+					}
+				}
+			}
+
+			DocumentSummary summary = new DocumentSummary(channel, docName, doc.mimeType, version, sizeBytes, sha256,
+					doc.createdBy, updatedBy, updatedAt, access,
+					new DocumentAcl(doc.coordinatorAccess, doc.collaboratorAccess, overrides));
+			return new DocumentSnapshot(summary, content);
+		} catch (SQLException e) {
+			throw new IllegalStateException("Failed to read document " + docName + " in " + channel, e);
+		}
+	}
+
+	public DocumentSummary writeDocument(
+		String rawChannel, String rawDocName, String rawActorId, String content, Long expectedVersion,
+		String changeSummary, String rawCoordinatorAccess, String rawCollaboratorAccess,
+		Map<String, AccessLevel> initialAgentGrants) {
+		String channel = normalizeChannelName(rawChannel);
+		String docName = normalizeDocName(rawDocName);
+		String actorId = validateAgentId(rawActorId, true);
+		String body = content != null ? content : "";
+		List<StoreMutation> emitted = new ArrayList<>();
+		DocumentSummary summary;
+
+		synchronized (writeLock) {
+			try (Connection conn = openConnection()) {
+				conn.setAutoCommit(false);
+				try {
+					ProcessedRequestRecord dup = findProcessedRequestInTx(conn, activeRequestId(), "writeDocument");
+					if (dup != null) {
+						DocumentSummary prev = reconstructDocumentSummaryAtVersionInTx(conn, channel, docName,
+								dup.resultVersion(), actorId);
+						conn.rollback();
+						return prev;
+					}
+					requireChannelSummary(conn, channel);
+					ChannelMember actorMember = TigerTeamModel.OPERATOR_ACTOR.equals(actorId) ? null
+							: findMember(conn, channel, actorId);
+					if (!TigerTeamModel.OPERATOR_ACTOR.equals(actorId) && actorMember == null) {
+						throw new SecurityException(
+								"Agent '" + actorId + "' must join channel '" + channel + "' before writing documents");
+					}
+
+					RawDocRow existing = findRawDoc(conn, channel, docName);
+					if (existing != null) {
+						Map<String, AccessLevel> overrides = loadAgentOverrides(conn, channel, docName);
+						AccessLevel access = computeEffectiveAccess(existing, overrides, actorId, actorMember);
+						if (!access.canWrite()) {
+							String hint = TigerTeamModel.PLAN_DOC.equals(docName)
+									? " (PLAN.md is owned by the COORDINATOR role)" : "";
+							throw new SecurityException("Write denied on '" + docName + "' in channel '" + channel
+									+ "' for '" + actorId + "' (effective access: " + access + ")" + hint);
+						}
+					} else if (TigerTeamModel.PLAN_DOC.equals(docName) && !TigerTeamModel.OPERATOR_ACTOR.equals(actorId)
+							&& (actorMember == null || actorMember.role() != ChannelRole.COORDINATOR)) {
+						throw new SecurityException("Only the COORDINATOR may initialize PLAN.md");
+					}
+
+					AccessLevel coordAcc = existing != null ? existing.coordinatorAccess
+							: (rawCoordinatorAccess != null && !rawCoordinatorAccess.isBlank()
+									? AccessLevel.parse(rawCoordinatorAccess) : AccessLevel.READ_WRITE);
+					AccessLevel collabAcc = existing != null ? existing.collaboratorAccess
+							: (rawCollaboratorAccess != null && !rawCollaboratorAccess.isBlank()
+									? AccessLevel.parse(rawCollaboratorAccess) : AccessLevel.READ);
+					if (TigerTeamModel.PLAN_DOC.equals(docName) && coordAcc != AccessLevel.READ_WRITE) {
+						throw new IllegalArgumentException("PLAN.md must always retain COORDINATOR READ_WRITE access");
+					}
+
+					String now = Instant.now().toString();
+					summary = upsertDocumentInternal(conn, channel, docName,
+							existing != null ? existing.mimeType : defaultMimeTypeFor(docName), body, expectedVersion,
+							coordAcc, collabAcc, existing == null ? initialAgentGrants : null, actorId,
+							nonBlankOr(changeSummary, existing == null ? "Created " + docName : "Updated " + docName),
+							now, emitted);
+					touchChannel(conn, channel, now);
+					if (actorMember != null) {
+						touchMemberSeen(conn, channel, actorId, now);
+					}
+					recordProcessedRequestInTx(conn, "writeDocument", channel, docName, summary.version(),
+							System.currentTimeMillis());
+					conn.commit();
+				} catch (Exception e) {
+					conn.rollback();
+					throw e;
+				}
+			} catch (SQLException e) {
+				throw new IllegalStateException("Failed to write document " + docName + " in " + channel, e);
+			}
+		}
+
+		fireMutations(emitted);
+		return summary;
+	}
+
+	public DocumentSummary setDocumentPermissions(
+		String rawChannel, String rawDocName, String rawActorId, String rawCoordinatorAccess,
+		String rawCollaboratorAccess, Map<String, AccessLevel> agentPermissionUpdates, boolean replaceAgentOverrides) {
+		String channel = normalizeChannelName(rawChannel);
+		String docName = normalizeDocName(rawDocName);
+		String actorId = validateAgentId(rawActorId, true);
+		List<StoreMutation> emitted = new ArrayList<>();
+		DocumentSummary updated;
+
+		synchronized (writeLock) {
+			try (Connection conn = openConnection()) {
+				conn.setAutoCommit(false);
+				try {
+					ProcessedRequestRecord dup = findProcessedRequestInTx(conn, activeRequestId(),
+							"setDocumentPermissions");
+					if (dup != null) {
+						DocumentSummary prev = reconstructDocumentSummaryAtVersionInTx(conn, channel, docName,
+								dup.resultVersion(), actorId);
+						conn.rollback();
+						return prev;
+					}
+					requireChannelSummary(conn, channel);
+					RawDocRow doc = findRawDoc(conn, channel, docName);
+					if (doc == null) {
+						throw new IllegalArgumentException(
+								"Document '" + docName + "' does not exist in channel '" + channel + "'");
+					}
+					ChannelMember actorMember = TigerTeamModel.OPERATOR_ACTOR.equals(actorId) ? null
+							: findMember(conn, channel, actorId);
+					Map<String, AccessLevel> existingOverrides = loadAgentOverrides(conn, channel, docName);
+
+					if (!TigerTeamModel.OPERATOR_ACTOR.equals(actorId)) {
+						if (actorMember == null) {
+							throw new SecurityException(
+									"Agent '" + actorId + "' must join channel '" + channel + "' first");
+						}
+						boolean isCoordinator = actorMember.role() == ChannelRole.COORDINATOR;
+						boolean isCreatorWithWrite = !TigerTeamModel.PLAN_DOC.equals(docName)
+								&& actorId.equals(doc.createdBy)
+								&& computeEffectiveAccess(doc, existingOverrides, actorId, actorMember).canWrite();
+						if (!isCoordinator && !isCreatorWithWrite) {
+							throw new SecurityException(
+									"Only the channel COORDINATOR (or the document's creator) may change permissions on '"
+											+ docName + "'");
+						}
+					}
+
+					AccessLevel nextCoord = (rawCoordinatorAccess != null && !rawCoordinatorAccess.isBlank())
+							? AccessLevel.parse(rawCoordinatorAccess) : doc.coordinatorAccess;
+					AccessLevel nextCollab = (rawCollaboratorAccess != null && !rawCollaboratorAccess.isBlank())
+							? AccessLevel.parse(rawCollaboratorAccess) : doc.collaboratorAccess;
+
+					if (TigerTeamModel.PLAN_DOC.equals(docName) && nextCoord != AccessLevel.READ_WRITE) {
+						throw new IllegalArgumentException(
+								"PLAN.md is always owned by the COORDINATOR role; coordinatorAccess must remain READ_WRITE");
+					}
+
+					String now = Instant.now().toString();
+					try (PreparedStatement ps = conn.prepareStatement("""
+							UPDATE channel_documents
+							SET coordinator_access = ?, collaborator_access = ?, updated_at = ?
+							WHERE channel = ? AND name = ?
+							""")) {
+						ps.setString(1, nextCoord.name());
+						ps.setString(2, nextCollab.name());
+						ps.setString(3, now);
+						ps.setString(4, channel);
+						ps.setString(5, docName);
+						ps.executeUpdate();
+					}
+
+					if (replaceAgentOverrides) {
+						try (PreparedStatement del = conn.prepareStatement(
+								"DELETE FROM document_agent_permissions WHERE channel = ? AND doc_name = ?")) {
+							del.setString(1, channel);
+							del.setString(2, docName);
+							del.executeUpdate();
+						}
+					}
+
+					List<String> affectedAgents = new ArrayList<>();
+					if (agentPermissionUpdates != null) {
+						for (Map.Entry<String, AccessLevel> entry : agentPermissionUpdates.entrySet()) {
+							String targetAgent = validateAgentId(entry.getKey(), false);
+							AccessLevel level = entry.getValue();
+							affectedAgents.add(targetAgent);
+							if (level == null) {
+								try (PreparedStatement del = conn.prepareStatement("""
+										DELETE FROM document_agent_permissions
+										WHERE channel = ? AND doc_name = ? AND agent_id = ?
+										""")) {
+									del.setString(1, channel);
+									del.setString(2, docName);
+									del.setString(3, targetAgent);
+									del.executeUpdate();
+								}
+							} else {
+								try (PreparedStatement up = conn.prepareStatement(
+										"""
+												INSERT INTO document_agent_permissions (channel, doc_name, agent_id, access_level)
+												VALUES (?, ?, ?, ?)
+												ON CONFLICT(channel, doc_name, agent_id)
+												DO UPDATE SET access_level = excluded.access_level
+												""")) {
+									up.setString(1, channel);
+									up.setString(2, docName);
+									up.setString(3, targetAgent);
+									up.setString(4, level.name());
+									up.executeUpdate();
+								}
+							}
+						}
+					}
+
+					touchChannel(conn, channel, now);
+					Map<String, AccessLevel> finalOverrides = loadAgentOverrides(conn, channel, docName);
+					RawDocRow refreshed = findRawDoc(conn, channel, docName);
+
+					Map<String, Object> details = new LinkedHashMap<>();
+					details.put("document", docName);
+					details.put("coordinatorAccess", nextCoord.name());
+					details.put("collaboratorAccess", nextCollab.name());
+					details.put("agentOverrides", stringifyOverrides(finalOverrides));
+					ChannelEvent ev = insertEvent(
+							conn, channel, EventType.PERMISSIONS_UPDATED, actorId, docName, "Permissions updated on "
+									+ docName + " (COORDINATOR=" + nextCoord + ", COLLABORATOR=" + nextCollab + ")",
+							details, affectedAgents, now);
+					emitted.add(new StoreMutation(ev, false, docName));
+
+					AccessLevel callerAccess = computeEffectiveAccess(refreshed, finalOverrides, actorId, actorMember);
+					updated = toDocumentSummary(refreshed, finalOverrides, callerAccess);
+					recordProcessedRequestInTx(conn, "setDocumentPermissions", channel, docName, updated.version(),
+							System.currentTimeMillis());
+					conn.commit();
+				} catch (Exception e) {
+					conn.rollback();
+					throw e;
+				}
+			} catch (SQLException e) {
+				throw new IllegalStateException("Failed to update permissions on " + docName, e);
+			}
+		}
+
+		fireMutations(emitted);
+		return updated;
+	}
+
+	public List<DocumentRevision> listDocumentRevisions(
+		String rawChannel, String rawDocName, String rawViewerId, int limit) {
+		String channel = normalizeChannelName(rawChannel);
+		String docName = normalizeDocName(rawDocName);
+		String viewerId = (rawViewerId == null || rawViewerId.isBlank()) ? null : validateAgentId(rawViewerId, true);
+
+		try (Connection conn = openConnection()) {
+			requireChannelSummary(conn, channel);
+			RawDocRow doc = findRawDoc(conn, channel, docName);
+			if (doc == null) {
+				throw new IllegalArgumentException(
+						"Document '" + docName + "' does not exist in channel '" + channel + "'");
+			}
+			ChannelMember viewer = (viewerId != null && !TigerTeamModel.OPERATOR_ACTOR.equals(viewerId))
+					? findMember(conn, channel, viewerId) : null;
+			Map<String, AccessLevel> overrides = loadAgentOverrides(conn, channel, docName);
+			if (!computeEffectiveAccess(doc, overrides, viewerId, viewer).canRead()) {
+				throw new SecurityException("Read denied on '" + docName + "' in channel '" + channel + "'");
+			}
+
+			List<DocumentRevision> out = new ArrayList<>();
+			try (PreparedStatement ps = conn.prepareStatement("""
+					SELECT version, sha256, size_bytes, updated_by, summary, updated_at
+					FROM document_revisions
+					WHERE channel = ? AND doc_name = ?
+					ORDER BY version DESC
+					LIMIT ?
+					""")) {
+				ps.setString(1, channel);
+				ps.setString(2, docName);
+				ps.setInt(3, Math.max(1, Math.min(200, limit)));
+				try (ResultSet rs = ps.executeQuery()) {
+					while (rs.next()) {
+						out.add(new DocumentRevision(rs.getLong("version"), rs.getString("sha256"),
+								rs.getInt("size_bytes"), rs.getString("updated_by"), rs.getString("summary"),
+								rs.getString("updated_at")));
+					}
+				}
+			}
+			return out;
+		} catch (SQLException e) {
+			throw new IllegalStateException("Failed to list revisions of " + docName, e);
+		}
+	}
+
+	public void deleteDocument(String rawChannel, String rawDocName, String rawActorId) {
+		String channel = normalizeChannelName(rawChannel);
+		String docName = normalizeDocName(rawDocName);
+		if (TigerTeamModel.PLAN_DOC.equals(docName)) {
+			throw new IllegalArgumentException("PLAN.md is mandatory on every channel and cannot be deleted");
+		}
+		String actorId = validateAgentId(rawActorId, true);
+		List<StoreMutation> emitted = new ArrayList<>();
+
+		synchronized (writeLock) {
+			try (Connection conn = openConnection()) {
+				conn.setAutoCommit(false);
+				try {
+					ProcessedRequestRecord dup = findProcessedRequestInTx(conn, activeRequestId(), "deleteDocument");
+					if (dup != null) {
+						conn.rollback();
+						return;
+					}
+					requireChannelSummary(conn, channel);
+					RawDocRow doc = findRawDoc(conn, channel, docName);
+					if (doc == null) {
+						throw new IllegalArgumentException(
+								"Document '" + docName + "' does not exist in channel '" + channel + "'");
+					}
+					if (!TigerTeamModel.OPERATOR_ACTOR.equals(actorId)) {
+						ChannelMember actor = findMember(conn, channel, actorId);
+						if (actor == null || actor.role() != ChannelRole.COORDINATOR) {
+							throw new SecurityException("Only the channel COORDINATOR may delete channel documents");
+						}
+					}
+					String now = Instant.now().toString();
+					try (PreparedStatement ps = conn
+							.prepareStatement("DELETE FROM channel_documents WHERE channel = ? AND name = ?")) {
+						ps.setString(1, channel);
+						ps.setString(2, docName);
+						ps.executeUpdate();
+					}
+					deleteMirroredDocument(channel, docName);
+					touchChannel(conn, channel, now);
+
+					ChannelEvent ev = insertEvent(conn, channel, EventType.DOCUMENT_DELETED, actorId, docName,
+							actorId + " deleted document " + docName,
+							Map.of("document", docName, "lastVersion", doc.version), List.of(), now);
+					emitted.add(new StoreMutation(ev, true, docName));
+					recordProcessedRequestInTx(conn, "deleteDocument", channel, docName, ev.seq(),
+							System.currentTimeMillis());
+					conn.commit();
+				} catch (Exception e) {
+					conn.rollback();
+					throw e;
+				}
+			} catch (SQLException e) {
+				throw new IllegalStateException("Failed to delete document " + docName, e);
+			}
+		}
+
+		fireMutations(emitted);
+	}
+
+	// ── Messaging & Event Log Operations ───────────────────────────────────
+
+	public ChannelEvent postMessage(
+		String rawChannel, String rawActorId, String rawKind, String subject, String body,
+		List<String> explicitMentions) {
+		String channel = normalizeChannelName(rawChannel);
+		String actorId = validateAgentId(rawActorId, true);
+		MessageKind kind = MessageKind.parse(rawKind);
+		if (body == null || body.isBlank()) {
+			throw new IllegalArgumentException("Message body cannot be empty");
+		}
+		List<StoreMutation> emitted = new ArrayList<>();
+		ChannelEvent event;
+
+		synchronized (writeLock) {
+			try (Connection conn = openConnection()) {
+				conn.setAutoCommit(false);
+				try {
+					ProcessedRequestRecord dup = findProcessedRequestInTx(conn, activeRequestId(), "postMessage");
+					if (dup != null) {
+						ChannelEvent prev = findEventBySeqInTx(conn, dup.resultVersion());
+						conn.rollback();
+						if (prev != null) {
+							return prev;
+						}
+					}
+					requireChannelSummary(conn, channel);
+					if (!TigerTeamModel.OPERATOR_ACTOR.equals(actorId)) {
+						ChannelMember member = findMember(conn, channel, actorId);
+						if (member == null) {
+							throw new SecurityException("Agent '" + actorId + "' must join channel '" + channel
+									+ "' before posting messages");
+						}
+					}
+					String now = Instant.now().toString();
+					Set<String> mentions = extractMentions(body, explicitMentions);
+
+					Map<String, Object> details = new LinkedHashMap<>();
+					details.put("kind", kind.name());
+					if (subject != null && !subject.isBlank()) {
+						details.put("subject", subject.trim());
+					}
+					details.put("body", body);
+
+					String preview = (subject != null && !subject.isBlank()) ? "[" + kind + "] " + subject.trim()
+							: "[" + kind + "] " + firstLinePreview(body, 110);
+					event = insertEvent(conn, channel, EventType.MESSAGE_POSTED, actorId, null,
+							actorId + ": " + preview, details, new ArrayList<>(mentions), now);
+					touchChannel(conn, channel, now);
+					if (!TigerTeamModel.OPERATOR_ACTOR.equals(actorId)) {
+						touchMemberSeen(conn, channel, actorId, now);
+					}
+					emitted.add(new StoreMutation(event, false, null));
+					recordProcessedRequestInTx(conn, "postMessage", channel, Long.toString(event.seq()), event.seq(),
+							System.currentTimeMillis());
+					conn.commit();
+				} catch (Exception e) {
+					conn.rollback();
+					throw e;
+				}
+			} catch (SQLException e) {
+				throw new IllegalStateException("Failed to post message on channel " + channel, e);
+			}
+		}
+
+		fireMutations(emitted);
+		return event;
+	}
+
+	public List<ChannelEvent> pollEvents(
+		String rawChannel, long afterSeq, int limit, Set<EventType> typeFilter, String mentionTargetAgentId) {
+		return pollEventsWithCursor(rawChannel, afterSeq, limit, typeFilter, mentionTargetAgentId).events();
+	}
+
+	public PollResult pollEventsWithCursor(
+		String rawChannel, long afterSeq, int limit, Set<EventType> typeFilter, String mentionTargetAgentId) {
+		String channel = normalizeChannelName(rawChannel);
+		String mentionAgent = (mentionTargetAgentId == null || mentionTargetAgentId.isBlank()) ? null
+				: validateAgentId(mentionTargetAgentId, false);
+		long floorSeq = Math.max(0L, afterSeq);
+
+		try (Connection conn = openConnection()) {
+			conn.setAutoCommit(false);
+			try {
+				ChannelSummary summary = requireChannelSummary(conn, channel);
+				boolean targetIsCoordinator = mentionAgent != null && mentionAgent.equals(summary.coordinatorId());
+				int fetchLimit = Math.max(1, Math.min(500, limit));
+
+				List<ChannelEvent> out = new ArrayList<>();
+				long scannedThroughSeq = floorSeq;
+				boolean hitLimit = false;
+				try (PreparedStatement ps = conn.prepareStatement(
+						"""
+								SELECT seq, channel, event_type, actor_id, target_id, summary, details_json, mentions_json, created_at
+								FROM channel_events
+								WHERE channel = ? AND seq > ?
+								ORDER BY seq ASC
+								""")) {
+					ps.setString(1, channel);
+					ps.setLong(2, floorSeq);
+					try (ResultSet rs = ps.executeQuery()) {
+						while (rs.next()) {
+							ChannelEvent ev = readEvent(rs);
+							scannedThroughSeq = ev.seq();
+							if (typeFilter != null && !typeFilter.isEmpty() && !typeFilter.contains(ev.type())) {
+								continue;
+							}
+							if (mentionAgent != null && !matchesAgentAttention(ev, mentionAgent, targetIsCoordinator)) {
+								continue;
+							}
+							out.add(ev);
+							if (out.size() >= fetchLimit) {
+								hitLimit = true;
+								break;
+							}
+						}
+					}
+				}
+				if (!hitLimit) {
+					scannedThroughSeq = Math.max(scannedThroughSeq, summary.lastEventSeq());
+				}
+				conn.rollback();
+				return new PollResult(out, scannedThroughSeq);
+			} catch (Exception e) {
+				conn.rollback();
+				throw e;
+			}
+		} catch (SQLException e) {
+			throw new IllegalStateException("Failed to poll events on channel " + channel, e);
+		}
+	}
+
+	public long latestEventSeq(String rawChannel) {
+		String channel = normalizeChannelName(rawChannel);
+		try (Connection conn = openConnection();
+				PreparedStatement ps = conn
+						.prepareStatement("SELECT COALESCE(MAX(seq), 0) FROM channel_events WHERE channel = ?")) {
+			ps.setString(1, channel);
+			try (ResultSet rs = ps.executeQuery()) {
+				return rs.next() ? rs.getLong(1) : 0L;
+			}
+		} catch (SQLException e) {
+			return 0L;
+		}
+	}
+
+	public static boolean matchesAgentAttention(ChannelEvent ev, String agentId, boolean isCoordinator) {
+		if (ev.type() == EventType.COORDINATOR_CHANGED) {
+			return true;
+		}
+		if (agentId.equals(ev.targetId())) {
+			return true;
+		}
+		if (TigerTeamModel.PLAN_DOC.equals(ev.targetId())
+				&& (ev.type() == EventType.DOCUMENT_UPDATED || ev.type() == EventType.PERMISSIONS_UPDATED)) {
+			return true;
+		}
+		for (String m : ev.mentions()) {
+			if (m.equalsIgnoreCase(agentId) || "all".equalsIgnoreCase(m)
+					|| (isCoordinator && "coordinator".equalsIgnoreCase(m))
+					|| (!isCoordinator && "collaborators".equalsIgnoreCase(m))) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	// ── Internal transactional helpers ─────────────────────────────────────
+
+	private void createChannelInternal(
+		Connection conn, String channel, String description, String creator, String initialPlanContent,
+		List<StoreMutation> emitted) throws SQLException {
+		String now = Instant.now().toString();
+		String desc = nonBlankOr(description, "Multi-agent collaboration channel #" + channel);
+		try (PreparedStatement ps = conn.prepareStatement("""
+				INSERT INTO channels (name, description, coordinator_id, created_at, updated_at)
+				VALUES (?, ?, NULL, ?, ?)
+				""")) {
+			ps.setString(1, channel);
+			ps.setString(2, desc);
+			ps.setString(3, now);
+			ps.setString(4, now);
+			ps.executeUpdate();
+		}
+
+		ChannelEvent createdEv = insertEvent(conn, channel, EventType.CHANNEL_CREATED, creator, channel,
+				"Created channel #" + channel, Map.of("description", desc), List.of(), now);
+		emitted.add(new StoreMutation(createdEv, true, null));
+
+		String seedPlan = nonBlankOr(initialPlanContent, "# " + channel + " — Master Coordination Plan\n\n"
+				+ "- **Channel:** `" + channel + "`\n"
+				+ "- **Owner Role:** `COORDINATOR` (write authority moves automatically when the coordinator changes)\n\n"
+				+ "## Goals & Milestones\n\n" + "_Owned and maintained by the active channel coordinator._\n");
+		upsertDocumentInternal(conn, channel, TigerTeamModel.PLAN_DOC, "text/markdown", seedPlan, 0L,
+				AccessLevel.READ_WRITE, AccessLevel.READ, Map.of(), creator,
+				"Seeded mandatory PLAN.md (role-owned by COORDINATOR)", now, emitted);
+	}
+
+	private DocumentSummary upsertDocumentInternal(
+		Connection conn, String channel, String docName, String mimeType, String content, Long expectedVersion,
+		AccessLevel coordAcc, AccessLevel collabAcc, Map<String, AccessLevel> initialAgentGrants, String actorId,
+		String changeSummary, String now, List<StoreMutation> emitted) throws SQLException {
+		RawDocRow existing = findRawDoc(conn, channel, docName);
+		if (expectedVersion != null && expectedVersion >= 0) {
+			long actual = existing == null ? 0L : existing.version;
+			if (actual != expectedVersion) {
+				throw new IllegalStateException("Version conflict on '" + docName + "' in channel '" + channel
+						+ "': expected version " + expectedVersion + " but current version is " + actual
+						+ " (re-read the document before retrying)");
+			}
+		}
+
+		byte[] utf8 = content.getBytes(StandardCharsets.UTF_8);
+		String sha = sha256Hex(utf8);
+		long nextVersion = existing == null ? 1L : (existing.version + 1L);
+		boolean isNew = existing == null;
+
+		if (isNew) {
+			try (PreparedStatement ps = conn.prepareStatement("""
+					INSERT INTO channel_documents (
+						channel, name, mime_type, content, version, size_bytes, sha256,
+						coordinator_access, collaborator_access, created_by, updated_by, created_at, updated_at
+					) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+					""")) {
+				ps.setString(1, channel);
+				ps.setString(2, docName);
+				ps.setString(3, mimeType);
+				ps.setString(4, content);
+				ps.setLong(5, nextVersion);
+				ps.setInt(6, utf8.length);
+				ps.setString(7, sha);
+				ps.setString(8, coordAcc.name());
+				ps.setString(9, collabAcc.name());
+				ps.setString(10, actorId);
+				ps.setString(11, actorId);
+				ps.setString(12, now);
+				ps.setString(13, now);
+				ps.executeUpdate();
+			}
+			if (initialAgentGrants != null) {
+				for (Map.Entry<String, AccessLevel> e : initialAgentGrants.entrySet()) {
+					if (e.getValue() != null) {
+						try (PreparedStatement ps = conn.prepareStatement("""
+								INSERT INTO document_agent_permissions (channel, doc_name, agent_id, access_level)
+								VALUES (?, ?, ?, ?)
+								""")) {
+							ps.setString(1, channel);
+							ps.setString(2, docName);
+							ps.setString(3, validateAgentId(e.getKey(), false));
+							ps.setString(4, e.getValue().name());
+							ps.executeUpdate();
+						}
+					}
+				}
+			}
+		} else {
+			try (PreparedStatement ps = conn.prepareStatement("""
+					UPDATE channel_documents
+					SET content = ?, version = ?, size_bytes = ?, sha256 = ?, updated_by = ?, updated_at = ?
+					WHERE channel = ? AND name = ?
+					""")) {
+				ps.setString(1, content);
+				ps.setLong(2, nextVersion);
+				ps.setInt(3, utf8.length);
+				ps.setString(4, sha);
+				ps.setString(5, actorId);
+				ps.setString(6, now);
+				ps.setString(7, channel);
+				ps.setString(8, docName);
+				ps.executeUpdate();
+			}
+		}
+
+		try (PreparedStatement rev = conn.prepareStatement("""
+				INSERT INTO document_revisions (
+					channel, doc_name, version, content, size_bytes, sha256, updated_by, summary, updated_at
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+				""")) {
+			rev.setString(1, channel);
+			rev.setString(2, docName);
+			rev.setLong(3, nextVersion);
+			rev.setString(4, content);
+			rev.setInt(5, utf8.length);
+			rev.setString(6, sha);
+			rev.setString(7, actorId);
+			rev.setString(8, changeSummary);
+			rev.setString(9, now);
+			rev.executeUpdate();
+		}
+
+		mirrorDocumentToDisk(channel, docName, utf8);
+
+		Map<String, Object> details = new LinkedHashMap<>();
+		details.put("document", docName);
+		details.put("version", nextVersion);
+		details.put("sizeBytes", utf8.length);
+		details.put("sha256", sha);
+		details.put("summary", changeSummary);
+		ChannelEvent ev = insertEvent(conn, channel, isNew ? EventType.DOCUMENT_CREATED : EventType.DOCUMENT_UPDATED,
+				actorId, docName,
+				actorId + (isNew ? " created " : " updated ") + docName + " (v" + nextVersion + "): " + changeSummary,
+				details, List.of(), now);
+		emitted.add(new StoreMutation(ev, isNew, docName));
+
+		RawDocRow saved = findRawDoc(conn, channel, docName);
+		Map<String, AccessLevel> overrides = loadAgentOverrides(conn, channel, docName);
+		ChannelMember actorMember = TigerTeamModel.OPERATOR_ACTOR.equals(actorId) ? null
+				: findMember(conn, channel, actorId);
+		AccessLevel callerAcc = computeEffectiveAccess(saved, overrides, actorId, actorMember);
+		return toDocumentSummary(saved, overrides, callerAcc);
+	}
+
+	private AccessLevel computeEffectiveAccess(
+		RawDocRow doc, Map<String, AccessLevel> overrides, String viewerId, ChannelMember viewerMember) {
+		if (TigerTeamModel.OPERATOR_ACTOR.equals(viewerId)) {
+			return AccessLevel.READ_WRITE;
+		}
+		if (viewerMember == null) {
+			// Unjoined viewer (e.g. anonymous MCP resource read): permit read only on universally readable docs.
+			return (doc.coordinatorAccess.canRead() && doc.collaboratorAccess.canRead()) ? AccessLevel.READ
+					: AccessLevel.NONE;
+		}
+		if (TigerTeamModel.PLAN_DOC.equals(doc.name) && viewerMember.role() == ChannelRole.COORDINATOR) {
+			return AccessLevel.READ_WRITE;
+		}
+		AccessLevel explicit = overrides.get(viewerMember.agentId());
+		if (explicit != null) {
+			return explicit;
+		}
+		return viewerMember.role() == ChannelRole.COORDINATOR ? doc.coordinatorAccess : doc.collaboratorAccess;
+	}
+
+	private ChannelState buildChannelState(Connection conn, String channel, String viewerId, int recentEvents)
+			throws SQLException {
+		ChannelSummary summary = requireChannelSummary(conn, channel);
+		List<ChannelMember> members = listMembersInternal(conn, channel);
+		ChannelMember caller = null;
+		if (viewerId != null && !TigerTeamModel.OPERATOR_ACTOR.equals(viewerId)) {
+			for (ChannelMember m : members) {
+				if (m.agentId().equals(viewerId)) {
+					caller = m;
+					break;
+				}
+			}
+		}
+		List<DocumentSummary> docs = listDocumentsInternal(conn, channel, viewerId);
+
+		List<ChannelEvent> events = new ArrayList<>();
+		try (PreparedStatement ps = conn.prepareStatement("""
+				SELECT seq, channel, event_type, actor_id, target_id, summary, details_json, mentions_json, created_at
+				FROM channel_events
+				WHERE channel = ?
+				ORDER BY seq DESC
+				LIMIT ?
+				""")) {
+			ps.setString(1, channel);
+			ps.setInt(2, recentEvents);
+			try (ResultSet rs = ps.executeQuery()) {
+				while (rs.next()) {
+					events.add(readEvent(rs));
+				}
+			}
+		}
+		Collections.reverse(events);
+		return new ChannelState(summary, caller, members, docs, events);
+	}
+
+	private List<ChannelMember> listMembersInternal(Connection conn, String channel) throws SQLException {
+		List<ChannelMember> out = new ArrayList<>();
+		try (PreparedStatement ps = conn.prepareStatement("""
+				SELECT channel, agent_id, display_name, role, presence, owner_node_id, harness, model, effort, os, arch,
+				       worktree, branch, status, active_milestone, files_touched, joined_at, last_seen_at
+				FROM channel_members
+				WHERE channel = ?
+				ORDER BY CASE WHEN role = 'COORDINATOR' THEN 0 ELSE 1 END, joined_at ASC, agent_id ASC
+				""")) {
+			ps.setString(1, channel);
+			try (ResultSet rs = ps.executeQuery()) {
+				while (rs.next()) {
+					out.add(readMember(rs));
+				}
+			}
+		}
+		return out;
+	}
+
+	private List<DocumentSummary> listDocumentsInternal(Connection conn, String channel, String viewerId)
+			throws SQLException {
+		ChannelMember viewer = (viewerId != null && !TigerTeamModel.OPERATOR_ACTOR.equals(viewerId))
+				? findMember(conn, channel, viewerId) : null;
+		List<RawDocRow> rows = new ArrayList<>();
+		try (PreparedStatement ps = conn.prepareStatement("""
+				SELECT channel, name, mime_type, content, version, size_bytes, sha256,
+				       coordinator_access, collaborator_access, created_by, updated_by, updated_at
+				FROM channel_documents
+				WHERE channel = ?
+				ORDER BY CASE WHEN name = 'PLAN.md' THEN 0 ELSE 1 END, name ASC
+				""")) {
+			ps.setString(1, channel);
+			try (ResultSet rs = ps.executeQuery()) {
+				while (rs.next()) {
+					rows.add(readRawDoc(rs));
+				}
+			}
+		}
+		List<DocumentSummary> out = new ArrayList<>(rows.size());
+		for (RawDocRow row : rows) {
+			Map<String, AccessLevel> overrides = loadAgentOverrides(conn, channel, row.name);
+			AccessLevel access = computeEffectiveAccess(row, overrides, viewerId, viewer);
+			if (access.canRead() || TigerTeamModel.OPERATOR_ACTOR.equals(viewerId)
+					|| (viewer != null && viewer.role() == ChannelRole.COORDINATOR)) {
+				out.add(toDocumentSummary(row, overrides, access));
+			}
+		}
+		return out;
+	}
+
+	private ChannelSummary requireChannelSummary(Connection conn, String channel) throws SQLException {
+		ChannelSummary s = findChannelSummary(conn, channel);
+		if (s == null) {
+			throw new IllegalArgumentException("Channel '" + channel + "' does not exist");
+		}
+		return s;
+	}
+
+	private ChannelSummary findChannelSummary(Connection conn, String channel) throws SQLException {
+		try (PreparedStatement ps = conn.prepareStatement("""
+				SELECT c.name, c.description, c.coordinator_id, c.created_at, c.updated_at,
+				       (SELECT COUNT(*) FROM channel_members m WHERE m.channel = c.name) AS member_count,
+				       (SELECT COUNT(*) FROM channel_documents d WHERE d.channel = c.name) AS doc_count,
+				       COALESCE((SELECT MAX(e.seq) FROM channel_events e WHERE e.channel = c.name), 0) AS last_seq
+				FROM channels c
+				WHERE c.name = ?
+				""")) {
+			ps.setString(1, channel);
+			try (ResultSet rs = ps.executeQuery()) {
+				return rs.next() ? readChannelSummary(rs) : null;
+			}
+		}
+	}
+
+	private ChannelMember findMember(Connection conn, String channel, String agentId) throws SQLException {
+		try (PreparedStatement ps = conn.prepareStatement("""
+				SELECT channel, agent_id, display_name, role, presence, owner_node_id, harness, model, effort, os, arch,
+				       worktree, branch, status, active_milestone, files_touched, joined_at, last_seen_at
+				FROM channel_members
+				WHERE channel = ? AND agent_id = ?
+				""")) {
+			ps.setString(1, channel);
+			ps.setString(2, agentId);
+			try (ResultSet rs = ps.executeQuery()) {
+				return rs.next() ? readMember(rs) : null;
+			}
+		}
+	}
+
+	private boolean documentExists(Connection conn, String channel, String docName) throws SQLException {
+		try (PreparedStatement ps = conn
+				.prepareStatement("SELECT 1 FROM channel_documents WHERE channel = ? AND name = ?")) {
+			ps.setString(1, channel);
+			ps.setString(2, docName);
+			try (ResultSet rs = ps.executeQuery()) {
+				return rs.next();
+			}
+		}
+	}
+
+	private RawDocRow findRawDoc(Connection conn, String channel, String docName) throws SQLException {
+		try (PreparedStatement ps = conn.prepareStatement("""
+				SELECT channel, name, mime_type, content, version, size_bytes, sha256,
+				       coordinator_access, collaborator_access, created_by, updated_by, updated_at
+				FROM channel_documents
+				WHERE channel = ? AND name = ?
+				""")) {
+			ps.setString(1, channel);
+			ps.setString(2, docName);
+			try (ResultSet rs = ps.executeQuery()) {
+				return rs.next() ? readRawDoc(rs) : null;
+			}
+		}
+	}
+
+	private Map<String, AccessLevel> loadAgentOverrides(Connection conn, String channel, String docName)
+			throws SQLException {
+		Map<String, AccessLevel> out = new LinkedHashMap<>();
+		try (PreparedStatement ps = conn.prepareStatement("""
+				SELECT agent_id, access_level
+				FROM document_agent_permissions
+				WHERE channel = ? AND doc_name = ?
+				ORDER BY agent_id ASC
+				""")) {
+			ps.setString(1, channel);
+			ps.setString(2, docName);
+			try (ResultSet rs = ps.executeQuery()) {
+				while (rs.next()) {
+					out.put(rs.getString("agent_id"), AccessLevel.valueOf(rs.getString("access_level")));
+				}
+			}
+		}
+		return Collections.unmodifiableMap(out);
+	}
+
+	private void updateChannelCoordinator(Connection conn, String channel, String coordinatorId, String now)
+			throws SQLException {
+		try (PreparedStatement ps = conn
+				.prepareStatement("UPDATE channels SET coordinator_id = ?, updated_at = ? WHERE name = ?")) {
+			ps.setString(1, coordinatorId);
+			ps.setString(2, now);
+			ps.setString(3, channel);
+			ps.executeUpdate();
+		}
+	}
+
+	private void touchChannel(Connection conn, String channel, String now) throws SQLException {
+		try (PreparedStatement ps = conn.prepareStatement("UPDATE channels SET updated_at = ? WHERE name = ?")) {
+			ps.setString(1, now);
+			ps.setString(2, channel);
+			ps.executeUpdate();
+		}
+	}
+
+	private void touchMemberSeen(Connection conn, String channel, String agentId, String now) throws SQLException {
+		long leaseExpiresMs = System.currentTimeMillis() + defaultLeaseDurationMs();
+		try (PreparedStatement ps = conn.prepareStatement("""
+				UPDATE channel_members
+				SET presence = 'ONLINE', lease_expires_ms = MAX(lease_expires_ms, ?), last_seen_at = ?
+				WHERE channel = ? AND agent_id = ?
+				""")) {
+			ps.setLong(1, leaseExpiresMs);
+			ps.setString(2, now);
+			ps.setString(3, channel);
+			ps.setString(4, agentId);
+			ps.executeUpdate();
+		}
+	}
+
+	private ChannelEvent insertEvent(
+		Connection conn, String channel, EventType type, String actorId, String targetId, String summary,
+		Map<String, Object> details, List<String> mentions, String now) throws SQLException {
+		String detailsJson = toJson(details != null ? details : Map.of());
+		String mentionsJson = toJson(mentions != null ? mentions : List.of());
+		long seq;
+		try (PreparedStatement ps = conn.prepareStatement("""
+				INSERT INTO channel_events (
+					channel, event_type, actor_id, target_id, summary, details_json, mentions_json, created_at
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+				""", Statement.RETURN_GENERATED_KEYS)) {
+			ps.setString(1, channel);
+			ps.setString(2, type.name());
+			ps.setString(3, actorId);
+			ps.setString(4, targetId);
+			ps.setString(5, summary);
+			ps.setString(6, detailsJson);
+			ps.setString(7, mentionsJson);
+			ps.setString(8, now);
+			ps.executeUpdate();
+			try (ResultSet keys = ps.getGeneratedKeys()) {
+				seq = keys.next() ? keys.getLong(1) : 0L;
+			}
+		}
+		return new ChannelEvent(seq, channel, type, actorId, targetId, summary,
+				details != null ? Collections.unmodifiableMap(new LinkedHashMap<>(details)) : Map.of(),
+				mentions != null ? List.copyOf(mentions) : List.of(), now);
+	}
+
+	private void mirrorDocumentToDisk(String channel, String docName, byte[] utf8) {
+		if (!config.mirrorMarkdown()) {
+			return;
+		}
+		String safeChannel = normalizeChannelName(channel);
+		String safeDoc = normalizeDocName(docName);
+		try {
+			Path channelsRoot = dataDirPath.resolve("channels").normalize();
+			Path docsRoot = channelsRoot.resolve(safeChannel).resolve("docs").normalize();
+			if (!docsRoot.startsWith(channelsRoot)) {
+				throw new SecurityException("Refusing path escape in mirrored channel: " + channel);
+			}
+			Path dst = docsRoot.resolve(safeDoc).normalize();
+			if (!dst.startsWith(docsRoot)) {
+				throw new SecurityException("Refusing path escape in mirrored document: " + docName);
+			}
+			Files.createDirectories(dst.getParent());
+			Path tmp = dst.getParent().resolve(".tmp-" + dst.getFileName() + "-" + Thread.currentThread().threadId());
+			Files.write(tmp, utf8);
+			try {
+				Files.move(tmp, dst, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+			} catch (AtomicMoveNotSupportedException e) {
+				Files.move(tmp, dst, StandardCopyOption.REPLACE_EXISTING);
+			}
+		} catch (IOException e) {
+			LOG.debugf(e, "Could not mirror %s/%s to disk", safeChannel, safeDoc);
+		}
+	}
+
+	private void deleteMirroredDocument(String channel, String docName) {
+		if (!config.mirrorMarkdown()) {
+			return;
+		}
+		String safeChannel = normalizeChannelName(channel);
+		String safeDoc = normalizeDocName(docName);
+		try {
+			Path channelsRoot = dataDirPath.resolve("channels").normalize();
+			Path docsRoot = channelsRoot.resolve(safeChannel).resolve("docs").normalize();
+			Path dst = docsRoot.resolve(safeDoc).normalize();
+			if (docsRoot.startsWith(channelsRoot) && dst.startsWith(docsRoot)) {
+				Files.deleteIfExists(dst);
+			}
+		} catch (IOException e) {
+			LOG.debugf(e, "Could not remove mirrored document %s/%s", safeChannel, safeDoc);
+		}
+	}
+
+	private void fireMutations(List<StoreMutation> emitted) {
+		for (StoreMutation m : emitted) {
+			for (Consumer<StoreMutation> listener : listeners) {
+				try {
+					listener.accept(m);
+				} catch (Exception e) {
+					LOG.warn("TigerTeam mutation listener failed", e);
+				}
+			}
+		}
+	}
+
+	private static ChannelSummary readChannelSummary(ResultSet rs) throws SQLException {
+		return new ChannelSummary(rs.getString("name"), rs.getString("description"), rs.getString("coordinator_id"),
+				rs.getInt("member_count"), rs.getInt("doc_count"), rs.getLong("last_seq"), rs.getString("created_at"),
+				rs.getString("updated_at"));
+	}
+
+	private static ChannelMember readMember(ResultSet rs) throws SQLException {
+		String rawPresence = rs.getString("presence");
+		AgentPresence presence;
+		try {
+			presence = rawPresence != null ? AgentPresence.valueOf(rawPresence) : AgentPresence.ONLINE;
+		} catch (IllegalArgumentException e) {
+			presence = AgentPresence.ONLINE;
+		}
+		String ownerNode = rs.getString("owner_node_id");
+		String model = rs.getString("model");
+		String effort = rs.getString("effort");
+		String os = rs.getString("os");
+		String arch = rs.getString("arch");
+		return new ChannelMember(rs.getString("channel"), rs.getString("agent_id"), rs.getString("display_name"),
+				ChannelRole.valueOf(rs.getString("role")), presence, ownerNode != null ? ownerNode : "",
+				rs.getString("harness"), model != null ? model : "", effort != null ? effort : "", os != null ? os : "",
+				arch != null ? arch : "", rs.getString("worktree"), rs.getString("branch"), rs.getString("status"),
+				rs.getString("active_milestone"), rs.getString("files_touched"), rs.getString("joined_at"),
+				rs.getString("last_seen_at"));
+	}
+
+	private static RawDocRow readRawDoc(ResultSet rs) throws SQLException {
+		return new RawDocRow(rs.getString("channel"), rs.getString("name"), rs.getString("mime_type"),
+				rs.getString("content"), rs.getLong("version"), rs.getInt("size_bytes"), rs.getString("sha256"),
+				AccessLevel.valueOf(rs.getString("coordinator_access")),
+				AccessLevel.valueOf(rs.getString("collaborator_access")), rs.getString("created_by"),
+				rs.getString("updated_by"), rs.getString("updated_at"));
+	}
+
+	private static DocumentSummary toDocumentSummary(
+		RawDocRow row, Map<String, AccessLevel> overrides, AccessLevel callerAccess) {
+		return new DocumentSummary(row.channel, row.name, row.mimeType, row.version, row.sizeBytes, row.sha256,
+				row.createdBy, row.updatedBy, row.updatedAt, callerAccess,
+				new DocumentAcl(row.coordinatorAccess, row.collaboratorAccess, overrides));
+	}
+
+	private ChannelEvent readEvent(ResultSet rs) throws SQLException {
+		Map<String, Object> details;
+		List<String> mentions;
+		try {
+			details = mapper.readValue(rs.getString("details_json"), MAP_TYPE);
+		} catch (Exception e) {
+			details = Map.of();
+		}
+		try {
+			mentions = mapper.readValue(rs.getString("mentions_json"), LIST_STRING_TYPE);
+		} catch (Exception e) {
+			mentions = List.of();
+		}
+		return new ChannelEvent(rs.getLong("seq"), rs.getString("channel"),
+				EventType.valueOf(rs.getString("event_type")), rs.getString("actor_id"), rs.getString("target_id"),
+				rs.getString("summary"), details, mentions, rs.getString("created_at"));
+	}
+
+	private String toJson(Object value) {
+		try {
+			return mapper.writeValueAsString(value);
+		} catch (Exception e) {
+			return "{}";
+		}
+	}
+
+	private static Set<String> extractMentions(String body, List<String> explicit) {
+		Set<String> out = new LinkedHashSet<>();
+		if (explicit != null) {
+			for (String m : explicit) {
+				if (m != null && !m.isBlank()) {
+					String cleaned = m.trim().startsWith("@") ? m.trim().substring(1) : m.trim();
+					if (AGENT_ID_PATTERN.matcher(cleaned).matches()) {
+						out.add(cleaned);
+					}
+				}
+			}
+		}
+		Matcher matcher = MENTION_PATTERN.matcher(body);
+		while (matcher.find()) {
+			out.add(matcher.group(1));
+		}
+		return out;
+	}
+
+	private static Map<String, String> stringifyOverrides(Map<String, AccessLevel> overrides) {
+		Map<String, String> out = new LinkedHashMap<>();
+		for (Map.Entry<String, AccessLevel> e : overrides.entrySet()) {
+			out.put(e.getKey(), e.getValue().name());
+		}
+		return out;
+	}
+
+	private static String sha256Hex(byte[] bytes) {
+		try {
+			MessageDigest md = MessageDigest.getInstance("SHA-256");
+			return HexFormat.of().formatHex(md.digest(bytes));
+		} catch (NoSuchAlgorithmException e) {
+			throw new IllegalStateException(e);
+		}
+	}
+
+	private static String nonBlankOr(String candidate, String fallback) {
+		return (candidate != null && !candidate.isBlank()) ? candidate.trim() : fallback;
+	}
+
+	private static String firstLinePreview(String text, int maxLen) {
+		String line = text.strip().lines().findFirst().orElse("");
+		return line.length() <= maxLen ? line : line.substring(0, maxLen - 1) + "…";
+	}
+
+	// ── Agent Liveness, Node Lease Heartbeats & Hot-Standby Replication ───
+
+	public void markAgentOffline(
+		String rawChannel, String rawAgentId, String expectedOwnerNodeId, String reason, long nowMs) {
+		String channel = normalizeChannelName(rawChannel);
+		String agentId = validateAgentId(rawAgentId, false);
+		String nowIso = Instant.ofEpochMilli(nowMs).toString();
+		List<StoreMutation> emitted = new ArrayList<>();
+
+		synchronized (writeLock) {
+			try (Connection conn = openConnection()) {
+				conn.setAutoCommit(false);
+				try {
+					markMemberOfflineInternal(conn, channel, agentId, expectedOwnerNodeId,
+							nonBlankOr(reason, "MCP session closed"), nowIso, emitted);
+					conn.commit();
+				} catch (Exception e) {
+					conn.rollback();
+					throw e;
+				}
+			} catch (SQLException e) {
+				throw new IllegalStateException("Failed to mark agent " + agentId + " offline", e);
+			}
+		}
+
+		fireMutations(emitted);
+	}
+
+	public void recordNodeHeartbeat(NodeHeartbeatRequest req, long nowMs, long leaseDurationMs) {
+		if (req == null || req.nodeId() == null || req.nodeId().isBlank()) {
+			return;
+		}
+		String nodeId = req.nodeId().trim();
+		ClusterMode mode = req.mode() != null ? req.mode() : ClusterMode.SPOKE;
+		String baseUrl = req.baseUrl() != null ? req.baseUrl().trim() : "";
+		String nodeOs = PlatformInfo.normalizeOs(req.os());
+		String nodeArch = PlatformInfo.normalizeArch(req.arch());
+		List<ChannelAgentRef> active = req.activeAgents() != null ? req.activeAgents() : List.of();
+		List<ChannelAgentRef> disconnected = req.disconnectedAgents() != null ? req.disconnectedAgents() : List.of();
+		long expiresAt = nowMs + Math.max(500L, leaseDurationMs);
+		String nowIso = Instant.ofEpochMilli(nowMs).toString();
+		List<StoreMutation> emitted = new ArrayList<>();
+
+		synchronized (writeLock) {
+			try (Connection conn = openConnection()) {
+				conn.setAutoCommit(false);
+				try {
+					try (PreparedStatement ps = conn.prepareStatement(
+							"""
+									INSERT INTO cluster_nodes (
+										node_id, mode, base_url, os, arch, active_agent_count, last_heartbeat_at, lease_expires_ms, online
+									) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)
+									ON CONFLICT(node_id) DO UPDATE SET
+										mode = excluded.mode,
+										base_url = excluded.base_url,
+										os = CASE WHEN excluded.os <> '' THEN excluded.os ELSE cluster_nodes.os END,
+										arch = CASE WHEN excluded.arch <> '' THEN excluded.arch ELSE cluster_nodes.arch END,
+										active_agent_count = excluded.active_agent_count,
+										last_heartbeat_at = excluded.last_heartbeat_at,
+										lease_expires_ms = excluded.lease_expires_ms,
+										online = 1
+									""")) {
+						ps.setString(1, nodeId);
+						ps.setString(2, mode.name());
+						ps.setString(3, baseUrl);
+						ps.setString(4, nodeOs);
+						ps.setString(5, nodeArch);
+						ps.setInt(6, active.size());
+						ps.setString(7, nowIso);
+						ps.setLong(8, expiresAt);
+						ps.executeUpdate();
+					}
+
+					String voterStorageId = req.storageInstanceId() != null ? req.storageInstanceId().trim() : "";
+					String voterUrl = (req.clusterUrl() != null && !req.clusterUrl().isBlank())
+							? req.clusterUrl().trim() : baseUrl;
+					if (!voterStorageId.isEmpty() && !voterUrl.isEmpty()) {
+						upsertClusterVoterInTx(conn, voterStorageId, nodeId, voterUrl, nowIso);
+					}
+
+					for (ChannelAgentRef disc : disconnected) {
+						if (disc != null && disc.channel() != null && disc.agentId() != null) {
+							markMemberOfflineInternal(conn, normalizeChannelName(disc.channel()),
+									validateAgentId(disc.agentId(), false), nodeId, "MCP session closed", nowIso,
+									emitted);
+						}
+					}
+
+					if (!active.isEmpty()) {
+						try (PreparedStatement ps = conn.prepareStatement("""
+								UPDATE channel_members
+								SET presence = 'ONLINE',
+								    owner_node_id = ?,
+								    persistent_session = ?,
+								    lease_expires_ms = ?,
+								    last_seen_at = ?
+								WHERE channel = ? AND agent_id = ?
+								""")) {
+							for (ChannelAgentRef ref : active) {
+								if (ref == null || ref.channel() == null || ref.agentId() == null) {
+									continue;
+								}
+								ps.setString(1, nodeId);
+								ps.setInt(2, ref.persistentSession() ? 1 : 0);
+								ps.setLong(3, expiresAt);
+								ps.setString(4, nowIso);
+								ps.setString(5, normalizeChannelName(ref.channel()));
+								ps.setString(6, validateAgentId(ref.agentId(), false));
+								ps.executeUpdate();
+							}
+						}
+					}
+
+					conn.commit();
+				} catch (Exception e) {
+					conn.rollback();
+					throw e;
+				}
+			} catch (SQLException e) {
+				throw new IllegalStateException("Failed to record heartbeat for node " + nodeId, e);
+			}
+		}
+
+		fireMutations(emitted);
+	}
+
+	public void markNodeOffline(String rawDeadNodeId, String reason, long nowMs) {
+		if (rawDeadNodeId == null || rawDeadNodeId.isBlank()) {
+			return;
+		}
+		String deadNodeId = rawDeadNodeId.trim();
+		String why = nonBlankOr(reason, "MCP instance disconnected");
+		String nowIso = Instant.ofEpochMilli(nowMs).toString();
+		List<StoreMutation> emitted = new ArrayList<>();
+
+		synchronized (writeLock) {
+			try (Connection conn = openConnection()) {
+				conn.setAutoCommit(false);
+				try {
+					markNodeAndHostedAgentsOfflineInternal(conn, deadNodeId, why, nowIso, emitted);
+					conn.commit();
+				} catch (Exception e) {
+					conn.rollback();
+					throw e;
+				}
+			} catch (SQLException e) {
+				throw new IllegalStateException("Failed to mark node " + deadNodeId + " offline", e);
+			}
+		}
+
+		fireMutations(emitted);
+	}
+
+	public int expireStaleLeases(long nowMs, String localHubNodeId) {
+		String nowIso = Instant.ofEpochMilli(nowMs).toString();
+		String hubNode = localHubNodeId != null ? localHubNodeId.trim() : "";
+		List<StoreMutation> emitted = new ArrayList<>();
+		int transitions = 0;
+
+		synchronized (writeLock) {
+			try (Connection conn = openConnection()) {
+				conn.setAutoCommit(false);
+				try {
+					// 1. Reap remote MCP instances whose heartbeat lease has expired.
+					List<String> expiredNodes = new ArrayList<>();
+					try (PreparedStatement ps = conn.prepareStatement("""
+							SELECT node_id
+							FROM cluster_nodes
+							WHERE online = 1 AND lease_expires_ms > 0 AND lease_expires_ms <= ? AND node_id <> ?
+							""")) {
+						ps.setLong(1, nowMs);
+						ps.setString(2, hubNode);
+						try (ResultSet rs = ps.executeQuery()) {
+							while (rs.next()) {
+								expiredNodes.add(rs.getString("node_id"));
+							}
+						}
+					}
+					for (String deadNodeId : expiredNodes) {
+						transitions += markNodeAndHostedAgentsOfflineInternal(conn, deadNodeId,
+								"heartbeat lease expired", nowIso, emitted);
+					}
+
+					// 2. Check individual member leases that have expired:
+					// - Persistent sessions whose lease stopped renewing -> OFFLINE (with MEMBER_OFFLINE event)
+					// - Stateless/transient HTTP callers idle past lease window -> IDLE (silent presence shift)
+					record ExpiredMemberRow(String channel, String agentId, String ownerNodeId, boolean persistent) {
+					}
+					List<ExpiredMemberRow> expiredMembers = new ArrayList<>();
+					try (PreparedStatement ps = conn.prepareStatement("""
+							SELECT channel, agent_id, owner_node_id, persistent_session
+							FROM channel_members
+							WHERE presence = 'ONLINE' AND lease_expires_ms > 0 AND lease_expires_ms <= ?
+							""")) {
+						ps.setLong(1, nowMs);
+						try (ResultSet rs = ps.executeQuery()) {
+							while (rs.next()) {
+								expiredMembers
+										.add(new ExpiredMemberRow(rs.getString("channel"), rs.getString("agent_id"),
+												rs.getString("owner_node_id"), rs.getInt("persistent_session") != 0));
+							}
+						}
+					}
+
+					for (ExpiredMemberRow row : expiredMembers) {
+						if (row.persistent()) {
+							if (markMemberOfflineInternal(conn, row.channel(), row.agentId(), row.ownerNodeId(),
+									"session lease expired", nowIso, emitted)) {
+								transitions++;
+							}
+						} else {
+							try (PreparedStatement ps = conn.prepareStatement("""
+									UPDATE channel_members
+									SET presence = 'IDLE'
+									WHERE channel = ? AND agent_id = ? AND presence = 'ONLINE'
+									""")) {
+								ps.setString(1, row.channel());
+								ps.setString(2, row.agentId());
+								transitions += ps.executeUpdate();
+							}
+						}
+					}
+
+					conn.commit();
+				} catch (Exception e) {
+					conn.rollback();
+					throw e;
+				}
+			} catch (SQLException e) {
+				throw new IllegalStateException("Failed to expire stale leases", e);
+			}
+		}
+
+		fireMutations(emitted);
+		return transitions;
+	}
+
+	public List<NodeLeaseInfo> listNodes(long nowMs) {
+		List<NodeLeaseInfo> out = new ArrayList<>();
+		try (Connection conn = openConnection();
+				PreparedStatement ps = conn.prepareStatement(
+						"""
+								SELECT node_id, mode, base_url, os, arch, active_agent_count, last_heartbeat_at, lease_expires_ms, online
+								FROM cluster_nodes
+								ORDER BY online DESC, CASE WHEN mode = 'HUB' THEN 0 ELSE 1 END, node_id ASC
+								""");
+				ResultSet rs = ps.executeQuery()) {
+			while (rs.next()) {
+				long expMs = rs.getLong("lease_expires_ms");
+				boolean online = rs.getInt("online") != 0;
+				ClusterMode mode;
+				try {
+					mode = ClusterMode.valueOf(rs.getString("mode"));
+				} catch (Exception e) {
+					mode = ClusterMode.SPOKE;
+				}
+				String os = rs.getString("os");
+				String arch = rs.getString("arch");
+				out.add(new NodeLeaseInfo(rs.getString("node_id"), mode, rs.getString("base_url"), os != null ? os : "",
+						arch != null ? arch : "", rs.getInt("active_agent_count"), rs.getString("last_heartbeat_at"),
+						expMs > 0 ? Instant.ofEpochMilli(expMs).toString() : "", online));
+			}
+			return out;
+		} catch (SQLException e) {
+			throw new IllegalStateException("Failed to list cluster nodes", e);
+		}
+	}
+
+	private int markNodeAndHostedAgentsOfflineInternal(
+		Connection conn, String deadNodeId, String reason, String nowIso, List<StoreMutation> emitted)
+			throws SQLException {
+		int changes = 0;
+		try (PreparedStatement ps = conn.prepareStatement("""
+				UPDATE cluster_nodes
+				SET online = 0, active_agent_count = 0
+				WHERE node_id = ? AND online = 1
+				""")) {
+			ps.setString(1, deadNodeId);
+			changes += ps.executeUpdate();
+		}
+
+		record HostedRef(String channel, String agentId) {
+		}
+		List<HostedRef> hosted = new ArrayList<>();
+		Set<String> affectedChannels = new LinkedHashSet<>();
+		try (PreparedStatement ps = conn.prepareStatement("""
+				SELECT channel, agent_id
+				FROM channel_members
+				WHERE owner_node_id = ? AND presence <> 'OFFLINE'
+				ORDER BY channel ASC, agent_id ASC
+				""")) {
+			ps.setString(1, deadNodeId);
+			try (ResultSet rs = ps.executeQuery()) {
+				while (rs.next()) {
+					String ch = rs.getString("channel");
+					hosted.add(new HostedRef(ch, rs.getString("agent_id")));
+					affectedChannels.add(ch);
+				}
+			}
+		}
+
+		for (String ch : affectedChannels) {
+			List<String> channelAgents = hosted.stream().filter(h -> h.channel().equals(ch)).map(HostedRef::agentId)
+					.toList();
+			Map<String, Object> details = new LinkedHashMap<>();
+			details.put("nodeId", deadNodeId);
+			details.put("reason", reason);
+			details.put("affectedAgents", channelAgents);
+			ChannelEvent nodeEv = insertEvent(conn, ch, EventType.NODE_OFFLINE, TigerTeamModel.OPERATOR_ACTOR,
+					deadNodeId,
+					"MCP instance " + deadNodeId + " went OFFLINE (" + reason + ") — affected agents: " + channelAgents,
+					details, List.of("coordinator"), nowIso);
+			emitted.add(new StoreMutation(nodeEv, false, null));
+			touchChannel(conn, ch, nowIso);
+		}
+
+		for (HostedRef ref : hosted) {
+			if (markMemberOfflineInternal(conn, ref.channel(), ref.agentId(), deadNodeId, reason, nowIso, emitted)) {
+				changes++;
+			}
+		}
+		return changes;
+	}
+
+	private boolean markMemberOfflineInternal(
+		Connection conn, String channel, String agentId, String expectedOwnerNodeId, String reason, String nowIso,
+		List<StoreMutation> emitted) throws SQLException {
+		ChannelMember existing = findMember(conn, channel, agentId);
+		if (existing == null || existing.presence() == AgentPresence.OFFLINE) {
+			return false;
+		}
+		if (expectedOwnerNodeId != null && !expectedOwnerNodeId.isBlank() && !existing.ownerNodeId().isBlank()
+				&& !expectedOwnerNodeId.trim().equals(existing.ownerNodeId())) {
+			// Agent already reconnected on a newer node; ignore stale disconnect from previous node.
+			return false;
+		}
+
+		try (PreparedStatement ps = conn.prepareStatement("""
+				UPDATE channel_members
+				SET presence = 'OFFLINE', lease_expires_ms = 0
+				WHERE channel = ? AND agent_id = ?
+				""")) {
+			ps.setString(1, channel);
+			ps.setString(2, agentId);
+			ps.executeUpdate();
+		}
+		touchChannel(conn, channel, nowIso);
+
+		boolean wasCoordinator = existing.role() == ChannelRole.COORDINATOR;
+		Map<String, Object> details = new LinkedHashMap<>();
+		details.put("role", existing.role().name());
+		details.put("wasCoordinator", wasCoordinator);
+		details.put("ownerNodeId", existing.ownerNodeId());
+		details.put("reason", reason);
+
+		List<String> mentions = wasCoordinator ? List.of("all") : List.of("coordinator");
+		String summaryText = agentId + " is now OFFLINE in #" + channel + " (" + reason + ")"
+				+ (wasCoordinator ? " — active COORDINATOR disconnected" : "");
+		ChannelEvent ev = insertEvent(conn, channel, EventType.MEMBER_OFFLINE, agentId, agentId, summaryText, details,
+				mentions, nowIso);
+		emitted.add(new StoreMutation(ev, false, null));
+		return true;
+	}
+
+	public List<AgentInfo> listAgents(
+		String rawOptionalChannel, String rawOptionalRole, Set<String> connectedChannelAgentKeys) {
+		return listAgents(rawOptionalChannel, rawOptionalRole, null, null, null, null, connectedChannelAgentKeys);
+	}
+
+	public List<AgentInfo> listAgents(
+		String rawOptionalChannel, String rawOptionalRole, String rawOptionalOs, String rawOptionalArch,
+		Set<String> connectedChannelAgentKeys) {
+		return listAgents(rawOptionalChannel, rawOptionalRole, rawOptionalOs, rawOptionalArch, null, null,
+				connectedChannelAgentKeys);
+	}
+
+	public List<AgentInfo> listAgents(
+		String rawOptionalChannel, String rawOptionalRole, String rawOptionalOs, String rawOptionalArch,
+		String rawOptionalHarness, String rawOptionalModel, Set<String> connectedChannelAgentKeys) {
+		String channelFilter = (rawOptionalChannel == null || rawOptionalChannel.isBlank()) ? null
+				: normalizeChannelName(rawOptionalChannel);
+		ChannelRole roleFilter = ChannelRole.parse(rawOptionalRole, null);
+		Set<String> connected = connectedChannelAgentKeys != null ? connectedChannelAgentKeys : Set.of();
+
+		StringBuilder sql = new StringBuilder("""
+				SELECT channel, agent_id, display_name, role, presence, owner_node_id, harness, model, effort, os, arch,
+				       worktree, branch, status, active_milestone, files_touched, joined_at, last_seen_at
+				FROM channel_members
+				WHERE 1 = 1
+				""");
+		List<String> params = new ArrayList<>();
+		if (channelFilter != null) {
+			sql.append(" AND channel = ?");
+			params.add(channelFilter);
+		}
+		if (roleFilter != null) {
+			sql.append(" AND role = ?");
+			params.add(roleFilter.name());
+		}
+		sql.append(
+				" ORDER BY channel ASC, CASE WHEN role = 'COORDINATOR' THEN 0 ELSE 1 END, joined_at ASC, agent_id ASC");
+
+		List<AgentInfo> out = new ArrayList<>();
+		try (Connection conn = openConnection(); PreparedStatement ps = conn.prepareStatement(sql.toString())) {
+			for (int i = 0; i < params.size(); i++) {
+				ps.setString(i + 1, params.get(i));
+			}
+			try (ResultSet rs = ps.executeQuery()) {
+				while (rs.next()) {
+					ChannelMember m = readMember(rs);
+					if (!PlatformInfo.matchesFilter(m.os(), rawOptionalOs, true)
+							|| !PlatformInfo.matchesFilter(m.arch(), rawOptionalArch, false)
+							|| !PlatformInfo.matchesHarnessFilter(m.harness(), rawOptionalHarness)
+							|| !PlatformInfo.matchesModelFilter(m.model(), rawOptionalModel)) {
+						continue;
+					}
+					AgentPresence presence = connected.contains(m.channel() + "::" + m.agentId()) ? AgentPresence.ONLINE
+							: m.presence();
+					out.add(new AgentInfo(m.channel(), m.agentId(), m.displayName(), m.role(), presence,
+							m.ownerNodeId(), m.harness(), m.model(), m.effort(), m.os(), m.arch(), m.worktree(),
+							m.branch(), m.status(), m.activeMilestone(), m.filesTouched(), m.joinedAt(),
+							m.lastSeenAt()));
+				}
+			}
+			return out;
+		} catch (SQLException e) {
+			throw new IllegalStateException("Failed to list agents", e);
+		}
+	}
+
+	public long globalLastEventSeq() {
+		try (Connection conn = openConnection();
+				PreparedStatement ps = conn.prepareStatement("SELECT COALESCE(MAX(seq), 0) FROM channel_events");
+				ResultSet rs = ps.executeQuery()) {
+			return rs.next() ? rs.getLong(1) : 0L;
+		} catch (SQLException e) {
+			return 0L;
+		}
+	}
+
+	public ClusterSnapshot exportClusterSnapshot(String hubNodeId, long hubEpoch) {
+		try (Connection conn = openConnection()) {
+			conn.setAutoCommit(false);
+			try {
+				String exportedClusterId = "";
+				String exportedStorageId = this.storageInstanceId;
+				try (PreparedStatement ps = conn
+						.prepareStatement("SELECT cluster_id, storage_instance_id FROM cluster_meta WHERE id = 1");
+						ResultSet rs = ps.executeQuery()) {
+					if (rs.next()) {
+						exportedClusterId = rs.getString(1);
+						exportedStorageId = rs.getString(2);
+					}
+				}
+
+				long maxSeq = 0L;
+				try (PreparedStatement ps = conn.prepareStatement("SELECT COALESCE(MAX(seq), 0) FROM channel_events");
+						ResultSet rs = ps.executeQuery()) {
+					if (rs.next()) {
+						maxSeq = rs.getLong(1);
+					}
+				}
+
+				List<ReplicatedChannelDump> channels = new ArrayList<>();
+				try (PreparedStatement ps = conn.prepareStatement(
+						"SELECT name, description, coordinator_id, created_at, updated_at FROM channels ORDER BY name ASC");
+						ResultSet rs = ps.executeQuery()) {
+					while (rs.next()) {
+						channels.add(new ReplicatedChannelDump(rs.getString("name"), rs.getString("description"),
+								rs.getString("coordinator_id"), rs.getString("created_at"),
+								rs.getString("updated_at")));
+					}
+				}
+
+				List<ChannelMember> members = new ArrayList<>();
+				Map<String, String> memberTokenHashes = new LinkedHashMap<>();
+				try (PreparedStatement ps = conn.prepareStatement(
+						"""
+								SELECT channel, agent_id, display_name, role, presence, owner_node_id, harness, model, effort, os, arch,
+								       worktree, branch, status, active_milestone, files_touched, joined_at, last_seen_at, session_token_hash
+								FROM channel_members
+								ORDER BY channel ASC, agent_id ASC
+								""");
+						ResultSet rs = ps.executeQuery()) {
+					while (rs.next()) {
+						ChannelMember member = readMember(rs);
+						members.add(member);
+						String tokHash = rs.getString("session_token_hash");
+						if (tokHash != null && !tokHash.isEmpty()) {
+							memberTokenHashes.put(member.channel() + "::" + member.agentId(), tokHash);
+						}
+					}
+				}
+
+				List<ReplicatedDocumentDump> documents = new ArrayList<>();
+				try (PreparedStatement ps = conn.prepareStatement("""
+						SELECT channel, name, mime_type, content, version, size_bytes, sha256,
+						       coordinator_access, collaborator_access, created_by, updated_by, created_at, updated_at
+						FROM channel_documents
+						ORDER BY channel ASC, name ASC
+						"""); ResultSet rs = ps.executeQuery()) {
+					while (rs.next()) {
+						String ch = rs.getString("channel");
+						String docName = rs.getString("name");
+						Map<String, AccessLevel> overrides = loadAgentOverrides(conn, ch, docName);
+						List<ReplicatedRevisionDump> revs = new ArrayList<>();
+						try (PreparedStatement rps = conn.prepareStatement("""
+								SELECT version, content, size_bytes, sha256, updated_by, summary, updated_at
+								FROM document_revisions
+								WHERE channel = ? AND doc_name = ?
+								ORDER BY version ASC
+								""")) {
+							rps.setString(1, ch);
+							rps.setString(2, docName);
+							try (ResultSet rrs = rps.executeQuery()) {
+								while (rrs.next()) {
+									revs.add(new ReplicatedRevisionDump(rrs.getLong("version"),
+											rrs.getString("content"), rrs.getInt("size_bytes"), rrs.getString("sha256"),
+											rrs.getString("updated_by"), rrs.getString("summary"),
+											rrs.getString("updated_at")));
+								}
+							}
+						}
+						documents.add(new ReplicatedDocumentDump(ch, docName, rs.getString("mime_type"),
+								rs.getString("content"), rs.getLong("version"), rs.getInt("size_bytes"),
+								rs.getString("sha256"), AccessLevel.valueOf(rs.getString("coordinator_access")),
+								AccessLevel.valueOf(rs.getString("collaborator_access")), rs.getString("created_by"),
+								rs.getString("updated_by"), rs.getString("created_at"), rs.getString("updated_at"),
+								overrides, revs));
+					}
+				}
+
+				List<ChannelEvent> events = new ArrayList<>();
+				try (PreparedStatement ps = conn.prepareStatement(
+						"""
+								SELECT seq, channel, event_type, actor_id, target_id, summary, details_json, mentions_json, created_at
+								FROM channel_events
+								ORDER BY seq ASC
+								""");
+						ResultSet rs = ps.executeQuery()) {
+					while (rs.next()) {
+						events.add(readEvent(rs));
+					}
+				}
+
+				List<ClusterVoter> voters = new ArrayList<>();
+				try (PreparedStatement ps = conn.prepareStatement("""
+						SELECT storage_instance_id, node_id, cluster_url, updated_at
+						FROM cluster_voters
+						ORDER BY storage_instance_id ASC
+						"""); ResultSet rs = ps.executeQuery()) {
+					while (rs.next()) {
+						voters.add(
+								new ClusterVoter(rs.getString(1), rs.getString(2), rs.getString(3), rs.getString(4)));
+					}
+				}
+
+				List<ProcessedRequestRecord> processedReqs = new ArrayList<>();
+				try (PreparedStatement ps = conn.prepareStatement("""
+						SELECT request_id, op, channel, target_id, result_version, created_ms
+						FROM processed_requests
+						ORDER BY created_ms DESC
+						LIMIT 4096
+						"""); ResultSet rs = ps.executeQuery()) {
+					while (rs.next()) {
+						processedReqs.add(new ProcessedRequestRecord(rs.getString(1), rs.getString(2), rs.getString(3),
+								rs.getString(4), rs.getLong(5), rs.getLong(6)));
+					}
+				}
+
+				conn.rollback();
+				return new ClusterSnapshot(hubNodeId, hubEpoch, maxSeq, dataDirPath.toString(), exportedClusterId,
+						exportedStorageId, channels, members, memberTokenHashes, documents, events, voters,
+						processedReqs);
+			} catch (Exception e) {
+				conn.rollback();
+				throw e;
+			}
+		} catch (SQLException e) {
+			throw new IllegalStateException("Failed to export cluster snapshot", e);
+		}
+	}
+
+	public boolean importClusterSnapshot(ClusterSnapshot snapshot) {
+		return importClusterSnapshotWithOutcome(snapshot) == SnapshotImportOutcome.APPLIED;
+	}
+
+	/**
+	 * Replaces this node's hot-standby SQLite state with {@code snapshot} from the active Hub.
+	 * Returns a distinct {@link SnapshotImportOutcome} so callers distinguish shared-storage and
+	 * already-current replicas from rejected stale leaders.
+	 */
+	public SnapshotImportOutcome importClusterSnapshotWithOutcome(ClusterSnapshot snapshot) {
+		if (snapshot == null) {
+			return SnapshotImportOutcome.REJECTED_STALE;
+		}
+		if (snapshot.hubStorageInstanceId() != null && !snapshot.hubStorageInstanceId().isBlank()
+				&& snapshot.hubStorageInstanceId().equals(this.storageInstanceId)) {
+			return SnapshotImportOutcome.SHARED_STORAGE;
+		}
+
+		synchronized (writeLock) {
+			try (Connection conn = openConnection()) {
+				conn.setAutoCommit(false);
+				try {
+					String localClusterId = "";
+					long lastImportedEpoch = 0L;
+					long lastImportedSeq = 0L;
+					long localHubEpoch = 0L;
+					try (PreparedStatement ps = conn.prepareStatement("""
+							SELECT cluster_id, last_imported_epoch, last_imported_seq, local_hub_epoch
+							FROM cluster_meta WHERE id = 1
+							"""); ResultSet rs = ps.executeQuery()) {
+						if (rs.next()) {
+							localClusterId = rs.getString(1);
+							lastImportedEpoch = rs.getLong(2);
+							lastImportedSeq = rs.getLong(3);
+							localHubEpoch = rs.getLong(4);
+						}
+					}
+
+					long localChannelCount = 0L;
+					try (PreparedStatement ps = conn.prepareStatement("SELECT COUNT(*) FROM channels");
+							ResultSet rs = ps.executeQuery()) {
+						if (rs.next()) {
+							localChannelCount = rs.getLong(1);
+						}
+					}
+
+					String incomingClusterId = snapshot.clusterId() != null ? snapshot.clusterId().trim() : "";
+					if (!incomingClusterId.isEmpty() && localChannelCount > 0
+							&& !incomingClusterId.equals(localClusterId)) {
+						conn.rollback();
+						throw new IllegalStateException("Refusing to overwrite non-empty local database (clusterId="
+								+ localClusterId + ") with snapshot from unrelated cluster (clusterId="
+								+ incomingClusterId + ")");
+					}
+
+					long minAcceptableEpoch = Math.max(lastImportedEpoch, localHubEpoch);
+					if (snapshot.hubEpoch() < minAcceptableEpoch || (snapshot.hubEpoch() == lastImportedEpoch
+							&& snapshot.globalLastSeq() < lastImportedSeq)) {
+						conn.rollback();
+						return SnapshotImportOutcome.REJECTED_STALE;
+					}
+					int incomingVoterCount = snapshot.voters() != null ? snapshot.voters().size() : 0;
+					int incomingReqCount = snapshot.processedRequests() != null ? snapshot.processedRequests().size()
+							: 0;
+					long localVoterCount = 0L;
+					long localReqCount = 0L;
+					try (PreparedStatement ps = conn.prepareStatement(
+							"SELECT (SELECT COUNT(*) FROM cluster_voters), (SELECT COUNT(*) FROM processed_requests)");
+							ResultSet rs = ps.executeQuery()) {
+						if (rs.next()) {
+							localVoterCount = rs.getLong(1);
+							localReqCount = rs.getLong(2);
+						}
+					}
+					if (lastImportedEpoch > 0 && snapshot.hubEpoch() == lastImportedEpoch
+							&& snapshot.globalLastSeq() == lastImportedSeq
+							&& localChannelCount == snapshot.channels().size() && localVoterCount == incomingVoterCount
+							&& localReqCount == incomingReqCount) {
+						conn.rollback();
+						return SnapshotImportOutcome.ALREADY_CURRENT;
+					}
+
+					try (Statement st = conn.createStatement()) {
+						st.execute("DELETE FROM channel_events");
+						st.execute("DELETE FROM document_revisions");
+						st.execute("DELETE FROM document_agent_permissions");
+						st.execute("DELETE FROM channel_documents");
+						st.execute("DELETE FROM channel_members");
+						st.execute("DELETE FROM channels");
+						st.execute("DELETE FROM processed_requests");
+						if (snapshot.voters() != null && !snapshot.voters().isEmpty()) {
+							st.execute("DELETE FROM cluster_voters");
+						}
+					}
+
+					for (ReplicatedChannelDump ch : snapshot.channels()) {
+						String safeCh = normalizeChannelName(ch.name());
+						String safeCoord = (ch.coordinatorId() != null && !ch.coordinatorId().isBlank())
+								? validateAgentId(ch.coordinatorId(), false) : null;
+						try (PreparedStatement ps = conn.prepareStatement("""
+								INSERT INTO channels (name, description, coordinator_id, created_at, updated_at)
+								VALUES (?, ?, ?, ?, ?)
+								""")) {
+							ps.setString(1, safeCh);
+							ps.setString(2, ch.description());
+							ps.setString(3, safeCoord);
+							ps.setString(4, ch.createdAt());
+							ps.setString(5, ch.updatedAt());
+							ps.executeUpdate();
+						}
+					}
+
+					long importNowMs = System.currentTimeMillis();
+					long importedLeaseExpiresMs = importNowMs + defaultLeaseDurationMs();
+					String importNowIso = Instant.ofEpochMilli(importNowMs).toString();
+					Map<String, Integer> onlineAgentsByNode = new LinkedHashMap<>();
+					Map<String, String> osByNode = new LinkedHashMap<>();
+					Map<String, String> archByNode = new LinkedHashMap<>();
+					Map<String, String> tokenHashes = snapshot.memberTokenHashes() != null
+							? snapshot.memberTokenHashes() : Map.of();
+
+					for (ChannelMember m : snapshot.members()) {
+						String safeCh = normalizeChannelName(m.channel());
+						String safeAgent = validateAgentId(m.agentId(), false);
+						AgentPresence p = m.presence() != null ? m.presence() : AgentPresence.ONLINE;
+						String ownerNode = m.ownerNodeId() != null ? m.ownerNodeId() : "";
+						String memberOs = PlatformInfo.normalizeOs(m.os());
+						String memberArch = PlatformInfo.normalizeArch(m.arch());
+						String tokHash = tokenHashes.getOrDefault(safeCh + "::" + safeAgent, "");
+						if (p == AgentPresence.ONLINE && !ownerNode.isBlank()) {
+							onlineAgentsByNode.merge(ownerNode, 1, Integer::sum);
+							if (!memberOs.isEmpty()) {
+								osByNode.putIfAbsent(ownerNode, memberOs);
+							}
+							if (!memberArch.isEmpty()) {
+								archByNode.putIfAbsent(ownerNode, memberArch);
+							}
+						}
+						try (PreparedStatement ps = conn.prepareStatement("""
+								INSERT INTO channel_members (
+									channel, agent_id, display_name, role, presence, owner_node_id,
+									persistent_session, lease_expires_ms, harness, model, effort, os, arch,
+									worktree, branch, status, active_milestone, files_touched, joined_at, last_seen_at,
+									session_token_hash
+								) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+								""")) {
+							ps.setString(1, safeCh);
+							ps.setString(2, safeAgent);
+							ps.setString(3, m.displayName());
+							ps.setString(4, m.role().name());
+							ps.setString(5, p.name());
+							ps.setString(6, ownerNode);
+							ps.setInt(7, !ownerNode.isBlank() ? 1 : 0);
+							ps.setLong(8, p == AgentPresence.ONLINE ? importedLeaseExpiresMs : 0L);
+							ps.setString(9, PlatformInfo.resolveHarness(m.harness(), Map.of()));
+							ps.setString(10, PlatformInfo.normalizeModel(m.model()));
+							ps.setString(11, PlatformInfo.normalizeEffort(m.effort()));
+							ps.setString(12, memberOs);
+							ps.setString(13, memberArch);
+							ps.setString(14, m.worktree());
+							ps.setString(15, m.branch());
+							ps.setString(16, m.status());
+							ps.setString(17, m.activeMilestone());
+							ps.setString(18, m.filesTouched());
+							ps.setString(19, m.joinedAt());
+							ps.setString(20, m.lastSeenAt());
+							ps.setString(21, tokHash);
+							ps.executeUpdate();
+						}
+					}
+
+					for (Map.Entry<String, Integer> nodeEntry : onlineAgentsByNode.entrySet()) {
+						String nId = nodeEntry.getKey();
+						ClusterMode nMode = nId.equals(snapshot.hubNodeId()) ? ClusterMode.HUB : ClusterMode.SPOKE;
+						try (PreparedStatement ps = conn.prepareStatement(
+								"""
+										INSERT INTO cluster_nodes (
+											node_id, mode, base_url, os, arch, active_agent_count, last_heartbeat_at, lease_expires_ms, online
+										) VALUES (?, ?, '', ?, ?, ?, ?, ?, 1)
+										ON CONFLICT(node_id) DO UPDATE SET
+											os = CASE WHEN excluded.os <> '' THEN excluded.os ELSE cluster_nodes.os END,
+											arch = CASE WHEN excluded.arch <> '' THEN excluded.arch ELSE cluster_nodes.arch END,
+											active_agent_count = excluded.active_agent_count,
+											last_heartbeat_at = excluded.last_heartbeat_at,
+											lease_expires_ms = excluded.lease_expires_ms,
+											online = 1
+										""")) {
+							ps.setString(1, nId);
+							ps.setString(2, nMode.name());
+							ps.setString(3, osByNode.getOrDefault(nId, ""));
+							ps.setString(4, archByNode.getOrDefault(nId, ""));
+							ps.setInt(5, nodeEntry.getValue());
+							ps.setString(6, importNowIso);
+							ps.setLong(7, importedLeaseExpiresMs);
+							ps.executeUpdate();
+						}
+					}
+
+					for (ReplicatedDocumentDump doc : snapshot.documents()) {
+						String safeCh = normalizeChannelName(doc.channel());
+						String safeDoc = normalizeDocName(doc.name());
+						try (PreparedStatement ps = conn.prepareStatement(
+								"""
+										INSERT INTO channel_documents (
+											channel, name, mime_type, content, version, size_bytes, sha256,
+											coordinator_access, collaborator_access, created_by, updated_by, created_at, updated_at
+										) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+										""")) {
+							ps.setString(1, safeCh);
+							ps.setString(2, safeDoc);
+							ps.setString(3, doc.mimeType());
+							ps.setString(4, doc.content());
+							ps.setLong(5, doc.version());
+							ps.setInt(6, doc.sizeBytes());
+							ps.setString(7, doc.sha256());
+							ps.setString(8, doc.coordinatorAccess().name());
+							ps.setString(9, doc.collaboratorAccess().name());
+							ps.setString(10, doc.createdBy());
+							ps.setString(11, doc.updatedBy());
+							ps.setString(12, doc.createdAt());
+							ps.setString(13, doc.updatedAt());
+							ps.executeUpdate();
+						}
+						if (doc.agentOverrides() != null) {
+							for (Map.Entry<String, AccessLevel> ov : doc.agentOverrides().entrySet()) {
+								String safeOverrideAgent = validateAgentId(ov.getKey(), false);
+								try (PreparedStatement ops = conn.prepareStatement(
+										"""
+												INSERT INTO document_agent_permissions (channel, doc_name, agent_id, access_level)
+												VALUES (?, ?, ?, ?)
+												""")) {
+									ops.setString(1, safeCh);
+									ops.setString(2, safeDoc);
+									ops.setString(3, safeOverrideAgent);
+									ops.setString(4, ov.getValue().name());
+									ops.executeUpdate();
+								}
+							}
+						}
+						if (doc.revisions() != null) {
+							for (ReplicatedRevisionDump rev : doc.revisions()) {
+								try (PreparedStatement rps = conn.prepareStatement("""
+										INSERT INTO document_revisions (
+											channel, doc_name, version, content, size_bytes, sha256,
+											updated_by, summary, updated_at
+										) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+										""")) {
+									rps.setString(1, safeCh);
+									rps.setString(2, safeDoc);
+									rps.setLong(3, rev.version());
+									rps.setString(4, rev.content());
+									rps.setInt(5, rev.sizeBytes());
+									rps.setString(6, rev.sha256());
+									rps.setString(7, rev.updatedBy());
+									rps.setString(8, rev.summary());
+									rps.setString(9, rev.updatedAt());
+									rps.executeUpdate();
+								}
+							}
+						}
+						mirrorDocumentToDisk(safeCh, safeDoc, doc.content().getBytes(StandardCharsets.UTF_8));
+					}
+
+					for (ChannelEvent ev : snapshot.events()) {
+						String safeCh = normalizeChannelName(ev.channel());
+						try (PreparedStatement ps = conn.prepareStatement(
+								"""
+										INSERT INTO channel_events (
+											seq, channel, event_type, actor_id, target_id, summary, details_json, mentions_json, created_at
+										) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+										""")) {
+							ps.setLong(1, ev.seq());
+							ps.setString(2, safeCh);
+							ps.setString(3, ev.type().name());
+							ps.setString(4, ev.actorId());
+							ps.setString(5, ev.targetId());
+							ps.setString(6, ev.summary());
+							ps.setString(7, toJson(ev.details()));
+							ps.setString(8, toJson(ev.mentions()));
+							ps.setString(9, ev.createdAt());
+							ps.executeUpdate();
+						}
+					}
+
+					if (snapshot.voters() != null) {
+						for (ClusterVoter v : snapshot.voters()) {
+							if (v != null && v.storageInstanceId() != null && !v.storageInstanceId().isBlank()) {
+								upsertClusterVoterInTx(conn, v.storageInstanceId(), v.nodeId(), v.clusterUrl(),
+										v.updatedAt() != null ? v.updatedAt() : importNowIso);
+							}
+						}
+					}
+
+					if (snapshot.processedRequests() != null) {
+						for (ProcessedRequestRecord pr : snapshot.processedRequests()) {
+							if (pr == null || pr.requestId() == null || pr.requestId().isBlank()) {
+								continue;
+							}
+							try (PreparedStatement ps = conn.prepareStatement("""
+									INSERT OR REPLACE INTO processed_requests (
+										request_id, op, channel, target_id, result_version, response_json, created_ms
+									) VALUES (?, ?, ?, ?, ?, '', ?)
+									""")) {
+								ps.setString(1, pr.requestId());
+								ps.setString(2, pr.op() != null ? pr.op() : "");
+								ps.setString(3, pr.channel() != null ? pr.channel() : "");
+								ps.setString(4, pr.targetId() != null ? pr.targetId() : "");
+								ps.setLong(5, pr.resultVersion());
+								ps.setLong(6, pr.createdAtMs());
+								ps.executeUpdate();
+							}
+						}
+					}
+
+					try (PreparedStatement metaUpd = conn.prepareStatement("""
+							UPDATE cluster_meta
+							SET cluster_id = CASE WHEN ? <> '' THEN ? ELSE cluster_id END,
+							    last_imported_epoch = ?,
+							    last_imported_seq = ?,
+							    local_hub_epoch = CASE WHEN local_hub_epoch < ? THEN ? ELSE local_hub_epoch END
+							WHERE id = 1
+							""")) {
+						metaUpd.setString(1, incomingClusterId);
+						metaUpd.setString(2, incomingClusterId);
+						metaUpd.setLong(3, snapshot.hubEpoch());
+						metaUpd.setLong(4, snapshot.globalLastSeq());
+						metaUpd.setLong(5, snapshot.hubEpoch());
+						metaUpd.setLong(6, snapshot.hubEpoch());
+						metaUpd.executeUpdate();
+					}
+
+					conn.commit();
+					return SnapshotImportOutcome.APPLIED;
+				} catch (Exception e) {
+					conn.rollback();
+					throw e;
+				}
+			} catch (SQLException e) {
+				throw new IllegalStateException("Failed to import cluster snapshot", e);
+			}
+		}
+	}
+
+	private record RawDocRow(String channel, String name, String mimeType, String content, long version, int sizeBytes,
+			String sha256, AccessLevel coordinatorAccess, AccessLevel collaboratorAccess, String createdBy,
+			String updatedBy, String updatedAt) {
+	}
+}

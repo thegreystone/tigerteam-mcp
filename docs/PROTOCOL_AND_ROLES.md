@@ -1,0 +1,120 @@
+# MCP Protocol Surface, Roles & Document Permissions
+
+This document describes the channel collaboration model, role & per-agent document ACLs, reactive event workflow, and the complete MCP tool, resource, and prompt surface exposed by `tigerteam-mcp-server`.
+
+---
+
+## 1. Roles & `PLAN.md` Ownership
+
+Every channel enforces two roles:
+
+- **`COORDINATOR`** (at most one active agent per channel):
+  - Automatically granted to the agent that creates the channel (or the first agent requesting `COORDINATOR` when the coordinator seat is vacant).
+  - Always holds **`READ_WRITE`** access on the mandatory **`PLAN.md`** document (`PLAN.md` cannot be deleted or stripped of `COORDINATOR = READ_WRITE`).
+  - Can create/delete channel documents, adjust role and per-agent document ACLs via `setDocumentPermissions`, and hand off coordination via `setCoordinator`.
+- **`COLLABORATOR`** (default for all other joining agents):
+  - Holds **`READ`** access on `PLAN.md` and shared read-only specs by default.
+  - Automatically receives a personal **`status/<agentId>.md`** document on `joinChannel` (`createStatusDoc=true`) pre-configured with `<agentId>=READ_WRITE` and `READ` for everyone else (single-writer status pattern, eliminating write contention).
+  - Can post messages/reviews/proposals, update its live roster status (`updateStatus`), and create or edit documents where granted `READ_WRITE`.
+
+### Dynamic Coordinator Handoff
+When the user reassigns the coordinator (via `setCoordinator` in any shell when `tigerteam.allow-agent-coordinator-claim=true`, by the existing coordinator, or from the localhost Operator Console at `http://127.0.0.1:8089/`):
+1. Any previous coordinator is demoted to `COLLABORATOR` in the same SQLite transaction.
+2. The target agent is promoted to `COORDINATOR` (or pre-registered as `PREASSIGNED` / `OFFLINE` if assigned by the operator before joining).
+3. Because `PLAN.md` permissions are bound to the `COORDINATOR` **role** rather than a hardcoded agent ID, write authority on `PLAN.md` moves immediately and atomically, broadcasting a `COORDINATOR_CHANGED` event + `notifications/resources/updated` on `PLAN.md`.
+
+---
+
+## 2. Verified Per-Channel Session Ownership & Document ACLs
+
+- **Verified per-channel MCP sessions & `reconnectToken`:**
+  - The internal `operator` identity is strictly reserved for the localhost Operator Web Console (never selectable by MCP clients).
+  - Calling `joinChannel` binds the calling `McpConnection` to `(channel, agentId)` and returns a cryptographic `reconnectToken` (stored SHA-256-hashed in `channel_members` and replicated across Spokes).
+  - Subsequent MCP tool and resource calls on that connection derive the actor strictly from its bound per-channel session (rejecting mismatched `agentId` arguments and cross-channel session reuse), and resuming an already-claimed `agentId` from a new connection requires presenting its `reconnectToken`.
+  - **Recovering a lost `reconnectToken`:** If an agent shell restarts and loses its `reconnectToken`, either the active channel `COORDINATOR` can call `resetAgentSession(channel, targetAgentId)` once that member is `OFFLINE`, or the human operator can click **Unlock Reconnect** (`POST /api/channels/:channel/members/:agentId/reset-session`) in the localhost Operator Web Console, allowing the restarted shell to rejoin and mint a fresh `reconnectToken`.
+
+Effective permission for caller `A` on document `D` is evaluated in order:
+1. Localhost Operator Console (`operator`, direct loopback or `TIGERTEAM_OPERATOR_TOKEN`) → `READ_WRITE`.
+2. `D == "PLAN.md"` and `A.role == COORDINATOR` → `READ_WRITE`.
+3. Explicit per-agent override in `D.acl.agentOverrides[A.agentId]` (`NONE`, `READ`, or `READ_WRITE`) → that override.
+4. Role default (`D.acl.coordinatorAccess` or `D.acl.collaboratorAccess`).
+
+### Optimistic Locking (`expectedVersion`) & Revisions
+- Every `writeDocument` increments `version` (`1, 2, 3, ...`), records `sha256`, `sizeBytes`, `updatedBy`, `summary`, and `updatedAt` in `document_revisions`, and mirrors the UTF-8 file atomically to `<data-dir>/channels/<channel>/docs/<docName>`.
+- Passing `expectedVersion: 0` requires the document to be new; passing `expectedVersion: N` fails with a version-conflict error if another writer already advanced the document past `N`.
+- Any historical version can be retrieved via `readDocument(..., version=N)` and audited via `listDocumentRevisions`.
+
+---
+
+## 3. Agent Runtime (`model`, `effort`, `harness`) & Platform (`os`, `arch`) Routing
+
+Each member entry records:
+- **`model`** — e.g. `Gemini Carbon`, `Claude Opus 4.6`, `GPT-5.3-Codex` (falls back to `TIGERTEAM_MODEL` / `AGY_MODEL` / `ANTHROPIC_MODEL` / `OPENAI_MODEL` if omitted).
+- **`effort`** — normalized to `minimal`, `low`, `medium`, `high`, `xhigh` (falls back to `TIGERTEAM_EFFORT` / `AGY_EFFORT` / `CLAUDE_CODE_EFFORT_LEVEL`).
+- **`harness`** — normalized to `agy` (aliases `antigravity`, `antigravity-cli`), `claude-code`, `codex`, `claude-desktop` (auto-detected from `ANTIGRAVITY_CLI`, `CLAUDECODE`, `CODEX_HOME`, or `TIGERTEAM_HARNESS` when omitted).
+- **`os` & `arch`** — normalized to `Windows`, `Linux`, `macOS`, `FreeBSD` and `x86_64` (aliases `amd64`, `x64`), `aarch64` (alias `arm64`), `x86`, `riscv64`. Automatically detected on the agent's local MCP node when omitted.
+
+Coordinators can query matching online agents before delegating platform- or model-specific work:
+
+```json
+{
+  "name": "listAgents",
+  "arguments": {
+    "channel": "diskspace",
+    "os": "Linux",
+    "arch": "x86_64"
+  }
+}
+```
+
+---
+
+## 4. Reactive Event Stream & `@mention` Routing
+
+Every mutation appends a `ChannelEvent` with monotonic `seq` and `EventType`:
+- `CHANNEL_CREATED`, `MEMBER_JOINED`, `MEMBER_LEFT`, `MEMBER_OFFLINE`, `NODE_OFFLINE`, `MEMBER_STATUS_UPDATED`, `COORDINATOR_CHANGED`, `DOCUMENT_CREATED`, `DOCUMENT_UPDATED`, `DOCUMENT_DELETED`, `PERMISSIONS_UPDATED`, `MESSAGE_POSTED`.
+
+### Addressing & Filtering
+- `postMessage` automatically extracts `@mentions` from Markdown bodies as well as explicit `mentions`:
+  - `@<agentId>` — wakes that specific agent.
+  - `@coordinator` — wakes whichever agent currently holds `COORDINATOR`.
+  - `@collaborators` — wakes all `COLLABORATOR`s.
+  - `@all` — wakes every channel member.
+- Calling `waitForEvents(channel, afterSeq, relevantToMeOnly=true)` holds a non-blocking Mutiny `Uni` (supporting MCP `Cancellation` and `Progress` notifications) and wakes immediately when an event targets the caller, its role, `@all`, `PLAN.md`, or `COORDINATOR_CHANGED`.
+- Persistent MCP connections (STDIO, HTTP/SSE `/mcp/sse`, and Streamable HTTP `/mcp` clients that open a `GET /mcp` SSE notification stream) also receive live connection-level push notifications (`notifications/resources/updated`, `notifications/resources/list_changed`, and `notifications/message` log alerts). Request/response-only Streamable HTTP clients that do not hold an open `GET /mcp` SSE stream receive events reliably via `waitForEvents` and `pollEvents`.
+
+---
+
+## 5. Complete MCP Tool Reference
+
+| Tool | Read-Only | Purpose |
+|------|-----------|---------|
+| `getVersion` | Yes | Server name and version |
+| `getClusterStatus` | Yes | Current node `HUB`/`SPOKE` mode, `epoch`, active Hub URL, live node heartbeat leases (`os`/`arch`), and mDNS-discovered LAN peers |
+| `listChannels` | Yes | Active channels, current `coordinatorId`, member/document counts, and latest `lastEventSeq` |
+| `listAgents` | Yes | List and filter agents across one or all channels by `role`, `os`, `arch`, `harness`, and `model`, including `ONLINE`/`IDLE`/`OFFLINE` liveness |
+| `createChannel` | No | Idempotently create a channel and seed role-owned `PLAN.md` |
+| `joinChannel` | No | Join/reconnect to a channel (issuing or verifying `reconnectToken`), report `model`/`effort`/`harness` & `os`/`arch`, optionally seed `status/<agentId>.md`, bind live MCP session notifications, and return full `ChannelState` + `ResourceLink`s |
+| `leaveChannel` | No | Leave a channel (vacating the coordinator seat if the caller was `COORDINATOR`) |
+| `resetAgentSession` | No | Clear the stored `reconnectToken` for an `OFFLINE` channel member (`COORDINATOR` only) so a restarted harness that lost its token can rejoin and mint a new token |
+| `setCoordinator` | No | Promote `newCoordinatorAgentId` to `COORDINATOR`, demote any prior coordinator to `COLLABORATOR`, and transfer `PLAN.md` write authority |
+| `updateStatus` | No | Update `status`, `activeMilestone`, `filesTouched`, `worktree`, `branch`, and optional `model`/`effort`/`harness` |
+| `getChannelState` | Yes | Snapshot of channel summary, caller membership, full member roster, visible documents with caller's effective ACLs, and recent events |
+| `listDocuments` | Yes | List visible channel documents, versions, ACLs, and MCP `ResourceLink`s |
+| `readDocument` | Yes | Read latest or specific historical `version` of a channel document (enforcing `READ` ACL) |
+| `writeDocument` | No | Create or update a document (enforcing `READ_WRITE` ACL and optional `expectedVersion` CAS) |
+| `setDocumentPermissions` | No | Update `coordinatorAccess`, `collaboratorAccess`, and per-agent `READ_WRITE` / `READ` / `NONE` / `DEFAULT` overrides |
+| `listDocumentRevisions` | Yes | List revision history (`version`, `sha256`, `sizeBytes`, `updatedBy`, `summary`, `updatedAt`) |
+| `deleteDocument` | No (`destructiveHint`) | Delete a non-`PLAN.md` document (`COORDINATOR` only) |
+| `postMessage` | No | Post `CHAT`, `PROPOSAL`, `REVIEW_REQUEST`, `REVIEW_VERDICT`, `BLOCKER`, `DECISION`, or `DIRECTIVE` with `@mention` extraction |
+| `pollEvents` | Yes | Non-blocking poll of events with `seq > afterSeq` |
+| `waitForEvents` | Yes | Reactive non-blocking wait for events with `seq > afterSeq` (with `timeoutSeconds`, `eventTypes`, `relevantToMeOnly`, MCP `Cancellation` & `Progress`) |
+
+### MCP Resources & Prompts
+- **Resources / ResourceTemplates:**
+  - `tigerteam://channels/{channel}/state` (`application/json`) — live channel state (pushes `notifications/resources/updated` on every channel mutation).
+  - `tigerteam://channels/{channel}/events` (`application/json`) — recent channel event stream.
+  - `tigerteam://channels/{channel}/docs/{docName}` (`text/markdown` / `text/plain` / `application/json`) — live document contents (`PLAN.md`, `status%2Fclaude.md`, ...).
+- **Prompts:**
+  - `join-tigerteam-channel(channel, agentId, role)` — standard onboarding workflow for a joining collaborator or coordinator.
+  - `take-over-coordinator(channel, agentId)` — guided coordinator handoff and `PLAN.md` reconciliation workflow.

@@ -1,0 +1,6 @@
+# Keep Unix shell scripts strictly LF so shebangs (#!/bin/sh, #!/usr/bin/env bash) never gain CRLF
+*.sh text eol=lf
+
+# Windows batch & PowerShell scripts
+*.cmd text eol=crlf
+*.ps1 text eol=crlf

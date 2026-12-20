@@ -1,0 +1,152 @@
+/*
+ * Copyright (C) 2026 Marcus Hirt
+ *
+ * This software is free:
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions
+ * are met:
+ *
+ * 1. Redistributions of source code must retain the above copyright
+ *    notice, this list of conditions and the following disclaimer.
+ * 2. Redistributions in binary form must reproduce the above copyright
+ *    notice, this list of conditions and the following disclaimer in the
+ *    documentation and/or other materials provided with the distribution.
+ * 3. The name of the author may not be used to endorse or promote products
+ *    derived from this software without specific prior written permission.
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE AUTHOR ``AS IS'' AND ANY EXPRESSED OR
+ * IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES
+ * OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED.
+ * IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY DIRECT, INDIRECT,
+ * INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT
+ * NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+ * DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+ * THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+ * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF
+ * THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ */
+package se.hirt.mcp.tigerteam;
+
+import io.smallrye.config.ConfigMapping;
+import io.smallrye.config.WithDefault;
+
+import java.util.Optional;
+
+@ConfigMapping(prefix = "tigerteam")
+public interface TigerTeamConfig {
+
+	/**
+	 * Directory storing {@code tigerteam.db}, {@code hub.json}, and mirrored Markdown channel
+	 * documents.
+	 */
+	@WithDefault("${user.home}/.tigerteam-mcp")
+	String dataDir();
+
+	/**
+	 * Mirror channel documents as plain files under {@code <data-dir>/channels/<channel>/docs/}.
+	 */
+	@WithDefault("true")
+	boolean mirrorMarkdown();
+
+	/**
+	 * Allow any channel member to invoke {@code setCoordinator} when instructed by the user in its
+	 * shell. When {@code false}, only the current {@code COORDINATOR} or the localhost Operator UI
+	 * / API can reassign the coordinator role.
+	 */
+	@WithDefault("true")
+	boolean allowAgentCoordinatorClaim();
+
+	/**
+	 * Maximum seconds a single {@code waitForEvents} call may hold open before returning an empty
+	 * poll.
+	 */
+	@WithDefault("120")
+	int maxWaitSeconds();
+
+	/**
+	 * Optional explicit hub URL (e.g. {@code https://192.168.1.10:54321}) overriding mDNS/local
+	 * discovery.
+	 */
+	Optional<String> hubUrl();
+
+	/**
+	 * Shared secret enabling cross-machine LAN coordination over auto-generated TLS 1.3 + mutual
+	 * certificate-bound HMAC-SHA256. When unset, the server operates in strictly local loopback
+	 * mode ({@code 127.0.0.1}) without LAN listeners or mDNS traffic.
+	 */
+	Optional<String> authToken();
+
+	/**
+	 * Optional bearer/basic password required to access the localhost Operator Web Console and
+	 * {@code /api/channels*} operator routes.
+	 */
+	Optional<String> operatorToken();
+
+	/**
+	 * Optional explicit override for LAN cluster listener &amp; mDNS activation. By default, LAN
+	 * mode activates automatically when {@link #authToken()} is non-blank, and remains off when
+	 * {@link #authToken()} is unset.
+	 */
+	Optional<Boolean> lanEnabled();
+
+	/**
+	 * TCP port for the dedicated TLS 1.3 LAN cluster listener ({@code 0.0.0.0}) when LAN mode is
+	 * enabled ({@code 0} = OS-assigned ephemeral port advertised via mDNS).
+	 */
+	@WithDefault("0")
+	int lanPort();
+
+	/** Enable automatic Hub election, Spoke replication, and automatic failover. */
+	@WithDefault("true")
+	boolean clusterEnabled();
+
+	/**
+	 * Enable outbound peer-to-peer {@code /api/cluster/vote} and
+	 * {@code /api/cluster/announce-leader} quorum election RPCs across replicated
+	 * {@code cluster_voters}.
+	 */
+	@WithDefault("true")
+	boolean peerElectionRpcEnabled();
+
+	/** Milliseconds to listen for an existing Hub on startup before self-promoting to Hub. */
+	@WithDefault("350")
+	int discoveryTimeoutMs();
+
+	/** Interval in seconds between automatic Spoke-to-Hub / local session lease heartbeats. */
+	@WithDefault("3")
+	int heartbeatIntervalSeconds();
+
+	/**
+	 * Seconds without a lease renewal after which a crashed MCP instance and its agents are marked
+	 * OFFLINE.
+	 */
+	@WithDefault("10")
+	int leaseTimeoutSeconds();
+
+	Mdns mdns();
+
+	interface Mdns {
+		/**
+		 * Enable RFC 6762 / DNS-SD mDNS ({@code _tigerteam-mcp._tcp.local.}) discovery and
+		 * advertisement.
+		 */
+		@WithDefault("true")
+		boolean enabled();
+
+		/**
+		 * UDP multicast port for mDNS (standard RFC 6762 port is 5353; overridable for isolated
+		 * tests).
+		 */
+		@WithDefault("5353")
+		int port();
+
+		/** Multicast IPv4 group address for mDNS (RFC 6762 standard is {@code 224.0.0.251}). */
+		@WithDefault("224.0.0.251")
+		String group();
+
+		/** Periodic announcement interval in seconds while acting as the elected Hub. */
+		@WithDefault("15")
+		int announceIntervalSeconds();
+	}
+}
