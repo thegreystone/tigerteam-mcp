@@ -160,21 +160,21 @@ class TigerTeamMdnsAndFailoverTest {
 
 		JsonNode ch1All = mapper.readTree(tools.listAgents("agents-ch1", null, null, null, null, null));
 		assertEquals(2, ch1All.get("count").asInt());
-		assertEquals("coord-one", ch1All.get("agents").get(0).get("agentId").asText());
-		assertEquals("COORDINATOR", ch1All.get("agents").get(0).get("role").asText());
-		assertEquals("agy", ch1All.get("agents").get(0).get("harness").asText());
-		assertEquals("Gemini Carbon", ch1All.get("agents").get(0).get("model").asText());
-		assertEquals("high", ch1All.get("agents").get(0).get("effort").asText());
-		assertEquals(PlatformInfo.localOs(), ch1All.get("agents").get(0).get("os").asText());
-		assertEquals(PlatformInfo.localArch(), ch1All.get("agents").get(0).get("arch").asText());
+		assertEquals("coord-one", ch1All.get("agents").get(0).get("agentId").asString());
+		assertEquals("COORDINATOR", ch1All.get("agents").get(0).get("role").asString());
+		assertEquals("agy", ch1All.get("agents").get(0).get("harness").asString());
+		assertEquals("Gemini Carbon", ch1All.get("agents").get(0).get("model").asString());
+		assertEquals("high", ch1All.get("agents").get(0).get("effort").asString());
+		assertEquals(PlatformInfo.localOs(), ch1All.get("agents").get(0).get("os").asString());
+		assertEquals(PlatformInfo.localArch(), ch1All.get("agents").get(0).get("arch").asString());
 
-		assertEquals("worker-linux", ch1All.get("agents").get(1).get("agentId").asText());
-		assertEquals("COLLABORATOR", ch1All.get("agents").get(1).get("role").asText());
-		assertEquals("claude-code", ch1All.get("agents").get(1).get("harness").asText());
-		assertEquals("Claude Opus 4.6", ch1All.get("agents").get(1).get("model").asText());
-		assertEquals("high", ch1All.get("agents").get(1).get("effort").asText());
-		assertEquals("Linux", ch1All.get("agents").get(1).get("os").asText());
-		assertEquals("x86_64", ch1All.get("agents").get(1).get("arch").asText());
+		assertEquals("worker-linux", ch1All.get("agents").get(1).get("agentId").asString());
+		assertEquals("COLLABORATOR", ch1All.get("agents").get(1).get("role").asString());
+		assertEquals("claude-code", ch1All.get("agents").get(1).get("harness").asString());
+		assertEquals("Claude Opus 4.6", ch1All.get("agents").get(1).get("model").asString());
+		assertEquals("high", ch1All.get("agents").get(1).get("effort").asString());
+		assertEquals("Linux", ch1All.get("agents").get(1).get("os").asString());
+		assertEquals("x86_64", ch1All.get("agents").get(1).get("arch").asString());
 
 		// Seeded status/<agentId>.md records Model, Effort, Harness, and Platform automatically
 		DocumentSnapshot coordStatus = store.readDocument("agents-ch1", "status/coord-one.md", "coord-one", null);
@@ -187,33 +187,33 @@ class TigerTeamMdnsAndFailoverTest {
 		// Mid-session model/effort update via updateStatus
 		JsonNode upgraded = mapper.readTree(tools.updateStatus("agents-ch1", "IN_PROGRESS", "LI-3", null, null, null,
 				"Gemini Neon", "xhigh", null, "coord-one", null, null));
-		assertEquals("Gemini Neon", upgraded.get("model").asText());
-		assertEquals("xhigh", upgraded.get("effort").asText());
+		assertEquals("Gemini Neon", upgraded.get("model").asString());
+		assertEquals("xhigh", upgraded.get("effort").asString());
 
 		// Coordinator queries by OS/arch, by harness ('agy'), and by model substring ('Opus')
 		JsonNode linuxOnly = mapper.readTree(tools.listAgents("agents-ch1", null, "linux", "x86_64", null, null));
 		assertEquals(1, linuxOnly.get("count").asInt());
-		assertEquals("worker-linux", linuxOnly.get("agents").get(0).get("agentId").asText());
+		assertEquals("worker-linux", linuxOnly.get("agents").get(0).get("agentId").asString());
 
 		JsonNode agyOnly = mapper.readTree(tools.listAgents("agents-ch1", null, null, null, "antigravity", null));
 		assertEquals(1, agyOnly.get("count").asInt());
-		assertEquals("coord-one", agyOnly.get("agents").get(0).get("agentId").asText());
+		assertEquals("coord-one", agyOnly.get("agents").get(0).get("agentId").asString());
 
 		JsonNode opusOnly = mapper.readTree(tools.listAgents("agents-ch1", null, null, null, null, "Opus"));
 		assertEquals(1, opusOnly.get("count").asInt());
-		assertEquals("worker-linux", opusOnly.get("agents").get(0).get("agentId").asText());
+		assertEquals("worker-linux", opusOnly.get("agents").get(0).get("agentId").asString());
 
 		JsonNode macOnly = mapper.readTree(tools.listAgents("agents-ch2", null, "macos", "aarch64", null, null));
 		assertEquals(1, macOnly.get("count").asInt());
-		assertEquals("worker-mac", macOnly.get("agents").get(0).get("agentId").asText());
-		assertEquals("macOS", macOnly.get("agents").get(0).get("os").asText());
-		assertEquals("aarch64", macOnly.get("agents").get(0).get("arch").asText());
-		assertEquals("xhigh", macOnly.get("agents").get(0).get("effort").asText());
+		assertEquals("worker-mac", macOnly.get("agents").get(0).get("agentId").asString());
+		assertEquals("macOS", macOnly.get("agents").get(0).get("os").asString());
+		assertEquals("aarch64", macOnly.get("agents").get(0).get("arch").asString());
+		assertEquals("xhigh", macOnly.get("agents").get(0).get("effort").asString());
 
 		JsonNode ch1Coordinators = mapper
 				.readTree(tools.listAgents("agents-ch1", "COORDINATOR", null, null, null, null));
 		assertEquals(1, ch1Coordinators.get("count").asInt());
-		assertEquals("coord-one", ch1Coordinators.get("agents").get(0).get("agentId").asText());
+		assertEquals("coord-one", ch1Coordinators.get("agents").get(0).get("agentId").asString());
 
 		Response restResp = RestAssured.get("/api/agents?channel=agents-ch1&os=Linux&harness=claude-code");
 		assertEquals(200, restResp.statusCode());
@@ -331,9 +331,9 @@ class TigerTeamMdnsAndFailoverTest {
 			JsonNode survivingLinux = mapper
 					.readTree(tools.listAgents("failover-diskspace", null, "Linux", "x86_64", "claude-code", "Opus"));
 			assertEquals(1, survivingLinux.get("count").asInt());
-			assertEquals("linux-verifier", survivingLinux.get("agents").get(0).get("agentId").asText());
-			assertEquals("Claude Opus 4.6", survivingLinux.get("agents").get(0).get("model").asText());
-			assertEquals("high", survivingLinux.get("agents").get(0).get("effort").asText());
+			assertEquals("linux-verifier", survivingLinux.get("agents").get(0).get("agentId").asString());
+			assertEquals("Claude Opus 4.6", survivingLinux.get("agents").get(0).get("model").asString());
+			assertEquals("high", survivingLinux.get("agents").get(0).get("effort").asString());
 			assertEquals(3, store.listDocumentRevisions("failover-diskspace", "PLAN.md", "gemini", 10).size());
 		} finally {
 			try {

@@ -291,7 +291,7 @@ class TigerTeamSecurityAndRegressionTest {
 		ToolResponse aliceJoinResp = tools.joinChannel("sec-id-ch1", "alice", "Alice Lead", "agy", "Gemini Carbon",
 				"high", null, null, "COORDINATOR", false, null, null, null, null, connAlice, null);
 		JsonNode aliceJoinJson = mapper.readTree(((TextContent) aliceJoinResp.firstContent()).text());
-		String aliceReconnectToken = aliceJoinJson.get("reconnectToken").asText();
+		String aliceReconnectToken = aliceJoinJson.get("reconnectToken").asString();
 		assertNotNull(aliceReconnectToken);
 		assertTrue(aliceReconnectToken.length() >= 32);
 
@@ -820,7 +820,7 @@ class TigerTeamSecurityAndRegressionTest {
 		JsonNode firstWorkerJoin = mapper.readTree(
 				((TextContent) tools.joinChannel("token-reset-ch", "worker", "Worker", "claude-code", null, null, null,
 						null, null, false, null, null, null, null, connWorker1, null).firstContent()).text());
-		String originalToken = firstWorkerJoin.get("reconnectToken").asText();
+		String originalToken = firstWorkerJoin.get("reconnectToken").asString();
 		tools.joinChannel("token-reset-ch", "peer", "Peer", "codex", null, null, null, null, null, false, null, null,
 				null, null, connPeer, null);
 
@@ -843,7 +843,7 @@ class TigerTeamSecurityAndRegressionTest {
 		// 4. Coordinator resets the OFFLINE worker's session -> restarted worker can now rejoin and gets a new token
 		JsonNode resetMember = mapper.readTree(tools.resetAgentSession("token-reset-ch", "worker",
 				"Worker restarted and lost reconnectToken", null, connCoord));
-		assertEquals("worker", resetMember.get("agentId").asText());
+		assertEquals("worker", resetMember.get("agentId").asString());
 
 		JsonNode secondWorkerJoin = mapper
 				.readTree(
@@ -851,7 +851,7 @@ class TigerTeamSecurityAndRegressionTest {
 								.joinChannel("token-reset-ch", "worker", "Worker Restarted", "claude-code", null, null,
 										null, null, null, false, null, null, null, null, connWorker2, null)
 								.firstContent()).text());
-		String rotatedToken = secondWorkerJoin.get("reconnectToken").asText();
+		String rotatedToken = secondWorkerJoin.get("reconnectToken").asString();
 		assertNotNull(rotatedToken);
 		assertFalse(originalToken.equals(rotatedToken), "Rejoin after reset must mint a fresh reconnectToken");
 

@@ -31,13 +31,22 @@ package se.hirt.mcp.tigerteam;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 import org.junit.jupiter.api.io.TempDir;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -46,20 +55,25 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * <p>
  * Spawns the native binary with <b>zero CLI flags</b> over piped STDIO (verifying
  * {@link TigerTeamMain}'s zero-config STDIO auto-detection, SQLite JDBC native feature, and Jackson
- * 3 reflection metadata), joins a channel reporting {@code Gemini Carbon / high / agy}, updates
- * {@code PLAN.md}, and queries {@code listAgents}.
+ * 3 reflection metadata), exercises tools ({@code joinChannel}, {@code listAgents},
+ * {@code writeDocument}, {@code readDocument}, {@code postMessage}, {@code pollEvents}), MCP
+ * resources &amp; prompts ({@code resources/read}, {@code prompts/list}, {@code prompts/get}), and
+ * the co-hosted loopback HTTP Operator Console ({@code /}, {@code /api/channels}) and Streamable
+ * HTTP MCP endpoint ({@code /mcp}).
  * <p>
  * Skipped unless {@code -Dnative.image.path=...} is set:
  *
  * <pre>
- *   mvn -B test-compile failsafe:integration-test failsafe:verify -Dnative.image.path=target/tigerteam-mcp-server-0.1.0-SNAPSHOT-runner.exe
+ *   mvn -B test-compile failsafe:integration-test failsafe:verify -Dnative.image.path=target/tigerteam-mcp-server-0.1.0-SNAPSHOT-runner
  * </pre>
  */
 class NativeImageSanityIT {
 
+	private final ObjectMapper mapper = new ObjectMapper();
+
 	@Test
 	@EnabledIfSystemProperty(named = "native.image.path", matches = ".+")
-	void nativeBinaryZeroConfigStdioSqliteAndToolsWorkEndToEnd(
+	void nativeBinaryZeroConfigStdioSqliteResourcesPromptsAndHttpWorkEndToEnd(
 		@TempDir
 		Path tempDataDir) throws Exception {
 		String binaryPath = System.getProperty("native.image.path");
@@ -78,58 +92,189 @@ class NativeImageSanityIT {
 			InputStream stdout = process.getInputStream();
 
 			// 1. MCP initialize handshake
-			String initReq = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{"
-					+ "\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},"
-					+ "\"clientInfo\":{\"name\":\"native-sanity\",\"version\":\"1.0\"}}}\n";
-			stdin.write(initReq.getBytes(StandardCharsets.UTF_8));
-			stdin.flush();
-
-			String initResp = readResponse(stdout, 10_000);
+			sendLine(stdin,
+					"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{"
+							+ "\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},"
+							+ "\"clientInfo\":{\"name\":\"native-sanity\",\"version\":\"1.0\"}}}");
+			String initResp = readResponse(stdout, 1, 10_000);
 			assertNotNull(initResp, "No response from native binary for initialize");
 			assertTrue(initResp.contains("\"tigerteam-mcp-server\""), "Expected serverInfo in: " + initResp);
 
-			stdin.write("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n"
-					.getBytes(StandardCharsets.UTF_8));
-			stdin.flush();
+			sendLine(stdin, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}");
 
 			// 2. tools/list
-			stdin.write("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}\n"
-					.getBytes(StandardCharsets.UTF_8));
-			stdin.flush();
-			String toolsResp = readResponse(stdout, 10_000);
+			sendLine(stdin, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}");
+			String toolsResp = readResponse(stdout, 2, 10_000);
 			assertNotNull(toolsResp, "No response for tools/list");
-			assertTrue(toolsResp.contains("\"joinChannel\"") && toolsResp.contains("\"listAgents\""),
+			assertTrue(
+					toolsResp.contains("\"joinChannel\"") && toolsResp.contains("\"listAgents\"")
+							&& toolsResp.contains("\"writeDocument\"") && toolsResp.contains("\"postMessage\""),
 					"Expected core tools in: " + toolsResp);
 
 			// 3. joinChannel + SQLite WAL + model/effort/harness + auto OS/arch
-			String joinReq = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{"
-					+ "\"name\":\"joinChannel\",\"arguments\":{"
-					+ "\"channel\":\"native-smoke\",\"agentId\":\"gemini\",\"harness\":\"agy\","
-					+ "\"model\":\"Gemini Carbon\",\"effort\":\"high\"}}}\n";
-			stdin.write(joinReq.getBytes(StandardCharsets.UTF_8));
-			stdin.flush();
-			String joinResp = readResponse(stdout, 10_000);
+			sendLine(stdin,
+					"{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{"
+							+ "\"name\":\"joinChannel\",\"arguments\":{"
+							+ "\"channel\":\"native-smoke\",\"agentId\":\"gemini\",\"harness\":\"agy\","
+							+ "\"model\":\"Gemini Carbon\",\"effort\":\"high\"}}}");
+			String joinResp = readResponse(stdout, 3, 10_000);
 			assertNotNull(joinResp, "No response for joinChannel");
 			assertTrue(joinResp.contains("COORDINATOR") && joinResp.contains("PLAN.md"),
 					"Expected COORDINATOR + PLAN.md in joinChannel response: " + joinResp);
 
 			// 4. listAgents verifies Jackson 3 reflection + platform/runtime serialization
-			String listReq = "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{"
-					+ "\"name\":\"listAgents\",\"arguments\":{\"channel\":\"native-smoke\"}}}\n";
-			stdin.write(listReq.getBytes(StandardCharsets.UTF_8));
-			stdin.flush();
-			String listResp = readResponse(stdout, 10_000);
+			sendLine(stdin, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{"
+					+ "\"name\":\"listAgents\",\"arguments\":{\"channel\":\"native-smoke\"}}}");
+			String listResp = readResponse(stdout, 4, 10_000);
 			assertNotNull(listResp, "No response for listAgents");
 			assertTrue(listResp.contains("Gemini Carbon") && listResp.contains("agy"),
 					"Expected runtime metadata in listAgents response: " + listResp);
+
+			// 5. writeDocument + readDocument + mirrored Markdown on disk
+			sendLine(stdin,
+					"{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{"
+							+ "\"name\":\"writeDocument\",\"arguments\":{"
+							+ "\"channel\":\"native-smoke\",\"docName\":\"PLAN.md\","
+							+ "\"content\":\"# Native Plan v2\\nVerified end-to-end.\\n\","
+							+ "\"expectedVersion\":1,\"changeSummary\":\"native sanity update\"}}}");
+			String writeResp = readResponse(stdout, 5, 10_000);
+			assertNotNull(writeResp, "No response for writeDocument");
+			assertFalse(mapper.readTree(writeResp).path("result").path("isError").asBoolean(false),
+					"writeDocument returned error: " + writeResp);
+			Path mirroredPlan = tempDataDir.resolve("channels/native-smoke/docs/PLAN.md");
+			assertTrue(Files.isRegularFile(mirroredPlan), "Mirrored PLAN.md should exist on disk");
+			assertTrue(Files.readString(mirroredPlan, StandardCharsets.UTF_8).contains("Native Plan v2"));
+
+			sendLine(stdin, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{"
+					+ "\"name\":\"readDocument\",\"arguments\":{\"channel\":\"native-smoke\",\"docName\":\"PLAN.md\"}}}");
+			String readResp = readResponse(stdout, 6, 10_000);
+			assertNotNull(readResp, "No response for readDocument");
+			assertTrue(readResp.contains("Native Plan v2"), "Expected updated PLAN.md content in: " + readResp);
+
+			// 6. postMessage + pollEvents
+			sendLine(stdin,
+					"{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{"
+							+ "\"name\":\"postMessage\",\"arguments\":{"
+							+ "\"channel\":\"native-smoke\",\"body\":\"Native smoke wave ready @all\"}}}");
+			String postResp = readResponse(stdout, 7, 10_000);
+			assertNotNull(postResp, "No response for postMessage");
+			assertFalse(mapper.readTree(postResp).path("result").path("isError").asBoolean(false),
+					"postMessage returned error: " + postResp);
+
+			sendLine(stdin, "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{"
+					+ "\"name\":\"pollEvents\",\"arguments\":{\"channel\":\"native-smoke\",\"afterSeq\":0}}}");
+			String pollResp = readResponse(stdout, 8, 10_000);
+			assertNotNull(pollResp, "No response for pollEvents");
+			assertTrue(pollResp.contains("MESSAGE_POSTED") && pollResp.contains("Native smoke wave ready"),
+					"Expected MESSAGE_POSTED in pollEvents response: " + pollResp);
+
+			// 7. MCP resources (state, events, PLAN.md, and %2F-encoded nested status/gemini.md)
+			sendLine(stdin, "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"resources/read\",\"params\":{"
+					+ "\"uri\":\"tigerteam://channels/native-smoke/state\"}}");
+			String stateRes = readResponse(stdout, 9, 10_000);
+			assertNotNull(stateRes, "No response for state resource");
+			assertTrue(stateRes.contains("native-smoke") && stateRes.contains("gemini"),
+					"Expected channel state in resource response: " + stateRes);
+
+			sendLine(stdin, "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"resources/read\",\"params\":{"
+					+ "\"uri\":\"tigerteam://channels/native-smoke/events\"}}");
+			String eventsRes = readResponse(stdout, 10, 10_000);
+			assertNotNull(eventsRes, "No response for events resource");
+			assertTrue(eventsRes.contains("DOCUMENT_UPDATED") && eventsRes.contains("MESSAGE_POSTED"),
+					"Expected events in resource response: " + eventsRes);
+
+			sendLine(stdin, "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"resources/read\",\"params\":{"
+					+ "\"uri\":\"tigerteam://channels/native-smoke/docs/status%2Fgemini.md\"}}");
+			String nestedDocRes = readResponse(stdout, 11, 10_000);
+			assertNotNull(nestedDocRes, "No response for nested status doc resource");
+			assertTrue(nestedDocRes.contains("gemini") && !nestedDocRes.contains("\"error\""),
+					"Expected nested status doc in resource response: " + nestedDocRes);
+
+			// 8. MCP prompts (prompts/list + prompts/get)
+			sendLine(stdin, "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"prompts/list\",\"params\":{}}");
+			String promptsList = readResponse(stdout, 12, 10_000);
+			assertNotNull(promptsList, "No response for prompts/list");
+			assertTrue(promptsList.contains("join-tigerteam-channel") && promptsList.contains("take-over-coordinator"),
+					"Expected prompts in prompts/list: " + promptsList);
+
+			sendLine(stdin, "{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"prompts/get\",\"params\":{"
+					+ "\"name\":\"join-tigerteam-channel\","
+					+ "\"arguments\":{\"channel\":\"native-smoke\",\"agentId\":\"codex\",\"role\":\"COLLABORATOR\"}}}");
+			String joinPrompt = readResponse(stdout, 13, 10_000);
+			assertNotNull(joinPrompt, "No response for prompts/get join-tigerteam-channel");
+			assertTrue(joinPrompt.contains("native-smoke") && joinPrompt.contains("codex"),
+					"Expected rendered prompt in: " + joinPrompt);
+
+			sendLine(stdin,
+					"{\"jsonrpc\":\"2.0\",\"id\":14,\"method\":\"prompts/get\",\"params\":{"
+							+ "\"name\":\"take-over-coordinator\","
+							+ "\"arguments\":{\"channel\":\"native-smoke\",\"agentId\":\"claude\"}}}");
+			String coordPrompt = readResponse(stdout, 14, 10_000);
+			assertNotNull(coordPrompt, "No response for prompts/get take-over-coordinator");
+			assertTrue(coordPrompt.contains("setCoordinator") && coordPrompt.contains("claude"),
+					"Expected rendered coordinator prompt in: " + coordPrompt);
+
+			// 9. Co-hosted loopback HTTP Operator Console (/) + /api/channels + Streamable HTTP (/mcp)
+			String loopbackBaseUrl = awaitHubLoopbackUrl(tempDataDir.resolve("hub.json"), 5_000);
+			HttpClient http = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1)
+					.connectTimeout(Duration.ofSeconds(3)).build();
+
+			HttpResponse<String> consoleResp = http.send(HttpRequest.newBuilder(URI.create(loopbackBaseUrl + "/"))
+					.timeout(Duration.ofSeconds(5)).GET().build(), HttpResponse.BodyHandlers.ofString());
+			assertEquals(200, consoleResp.statusCode(), "Operator Console / must return 200 in native mode");
+			assertTrue(consoleResp.body().contains("TigerTeam MCP"), "Expected Operator Console HTML");
+
+			HttpResponse<String> channelsResp = http
+					.send(HttpRequest.newBuilder(URI.create(loopbackBaseUrl + "/api/channels"))
+							.timeout(Duration.ofSeconds(5)).GET().build(), HttpResponse.BodyHandlers.ofString());
+			assertEquals(200, channelsResp.statusCode(), "GET /api/channels must return 200 in native mode");
+			assertTrue(channelsResp.body().contains("native-smoke"),
+					"Expected native-smoke channel in /api/channels: " + channelsResp.body());
+
+			HttpResponse<String> mcpHttpInit = http.send(HttpRequest.newBuilder(URI.create(loopbackBaseUrl + "/mcp"))
+					.timeout(Duration.ofSeconds(5)).header("Content-Type", "application/json")
+					.header("Accept", "application/json, text/event-stream")
+					.POST(HttpRequest.BodyPublishers
+							.ofString("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{"
+									+ "\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},"
+									+ "\"clientInfo\":{\"name\":\"native-http-sanity\",\"version\":\"1.0\"}}}"))
+					.build(), HttpResponse.BodyHandlers.ofString());
+			assertEquals(200, mcpHttpInit.statusCode(), "Streamable HTTP POST /mcp must return 200 in native mode");
+			assertTrue(mcpHttpInit.body().contains("tigerteam-mcp-server"),
+					"Expected serverInfo from native HTTP /mcp: " + mcpHttpInit.body());
 		} finally {
 			process.destroyForcibly();
 			process.waitFor();
 		}
 	}
 
-	private static String readResponse(InputStream stdout, long timeoutMs) throws Exception {
+	private static void sendLine(OutputStream stdin, String json) throws Exception {
+		stdin.write((json + "\n").getBytes(StandardCharsets.UTF_8));
+		stdin.flush();
+	}
+
+	private String awaitHubLoopbackUrl(Path hubJsonFile, long timeoutMs) throws Exception {
 		long deadline = System.currentTimeMillis() + timeoutMs;
+		while (System.currentTimeMillis() < deadline) {
+			if (Files.isRegularFile(hubJsonFile)) {
+				String raw = Files.readString(hubJsonFile, StandardCharsets.UTF_8).trim();
+				if (!raw.isEmpty()) {
+					JsonNode node = mapper.readTree(raw);
+					String url = node.path("url").asString("");
+					if (!url.isBlank()) {
+						return url;
+					}
+				}
+			}
+			Thread.sleep(50);
+		}
+		throw new AssertionError("hub.json did not record url within " + timeoutMs + "ms at " + hubJsonFile);
+	}
+
+	private static String readResponse(InputStream stdout, int expectedId, long timeoutMs) throws Exception {
+		long deadline = System.currentTimeMillis() + timeoutMs;
+		String idToken = "\"id\":" + expectedId;
+		String idTokenSpaced = "\"id\": " + expectedId;
 		StringBuilder sb = new StringBuilder();
 		while (System.currentTimeMillis() < deadline) {
 			if (stdout.available() > 0) {
@@ -139,10 +284,10 @@ class NativeImageSanityIT {
 				}
 				if (b == '\n') {
 					String line = sb.toString().trim();
-					if (!line.isEmpty()) {
+					sb.setLength(0);
+					if (!line.isEmpty() && (line.contains(idToken) || line.contains(idTokenSpaced))) {
 						return line;
 					}
-					sb.setLength(0);
 				} else {
 					sb.append((char) b);
 				}
@@ -151,6 +296,7 @@ class NativeImageSanityIT {
 			}
 		}
 		String remaining = sb.toString().trim();
-		return remaining.isEmpty() ? null : remaining;
+		return (!remaining.isEmpty() && (remaining.contains(idToken) || remaining.contains(idTokenSpaced))) ? remaining
+				: null;
 	}
 }

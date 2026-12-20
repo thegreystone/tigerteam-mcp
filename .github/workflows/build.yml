@@ -55,3 +55,43 @@ jobs:
           name: tigerteam-mcp-server
           path: target/tigerteam-mcp-server-*-runner.jar
           retention-days: 14
+
+  native:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up GraalVM Community 25
+        uses: graalvm/setup-graalvm@v1
+        with:
+          java-version: '25'
+          distribution: 'graalvm-community'
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Configure Maven settings
+        run: |
+          mkdir -p ~/.m2
+          cp .github/maven-settings.xml ~/.m2/settings.xml
+
+      - name: Cache Maven repository
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.m2/repository
+            !~/.m2/repository/**/*.lastUpdated
+            !~/.m2/repository/**/resolver-status.properties
+            !~/.m2/repository/**/_remote.repositories
+          key: ${{ runner.os }}-${{ runner.arch }}-maven-${{ hashFiles('**/pom.xml') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-maven-
+            ${{ runner.os }}-maven-
+
+      - name: Build native image
+        run: mvn -B -ntp package -Dnative -DskipTests
+
+      - name: Verify native image
+        run: |
+          VERSION="$(mvn -B -ntp help:evaluate -Dexpression=project.version -q -DforceStdout)"
+          mvn -B -ntp test-compile failsafe:integration-test failsafe:verify \
+            -Dnative.image.path="target/tigerteam-mcp-server-${VERSION}-runner"

@@ -47,6 +47,14 @@ import se.hirt.mcp.tigerteam.TigerTeamModel.DocumentSummary;
 import se.hirt.mcp.tigerteam.TigerTeamModel.EventType;
 import se.hirt.mcp.tigerteam.TigerTeamModel.JoinResult;
 
+import java.io.BufferedReader;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
@@ -184,8 +192,8 @@ class TigerTeamMcpServerTest {
 			assertFalse(payload.get("timedOut").asBoolean());
 			assertEquals(1, payload.get("count").asInt());
 			JsonNode ev = payload.get("events").get(0);
-			assertEquals(EventType.MESSAGE_POSTED.name(), ev.get("type").asText());
-			assertTrue(ev.get("summary").asText().contains("Review LI-2"));
+			assertEquals(EventType.MESSAGE_POSTED.name(), ev.get("type").asString());
+			assertTrue(ev.get("summary").asString().contains("Review LI-2"));
 		} finally {
 			exec.shutdownNow();
 		}
@@ -241,7 +249,7 @@ class TigerTeamMcpServerTest {
 				.post("/mcp");
 		assertEquals(200, resResp.statusCode());
 		JsonNode resJson = parseJsonOrSseData(resResp.asString());
-		assertTrue(resJson.path("result").path("contents").get(0).path("text").asText()
+		assertTrue(resJson.path("result").path("contents").get(0).path("text").asString()
 				.contains("Master Coordination Plan"));
 
 		// 4. Operator Console HTML + REST coordinator switch (/api/channels/http-channel/coordinator)
@@ -255,7 +263,7 @@ class TigerTeamMcpServerTest {
 				.post("/api/channels/http-channel/coordinator");
 		assertEquals(200, switchCoord.statusCode());
 		JsonNode switched = mapper.readTree(switchCoord.asString());
-		assertEquals("agent-beta", switched.path("channel").path("coordinatorId").asText());
+		assertEquals("agent-beta", switched.path("channel").path("coordinatorId").asString());
 
 		// Verify agent-alpha (now demoted to COLLABORATOR on that bound MCP session!) can no longer write PLAN.md
 		var deniedWrite = RestAssured.given().header("Content-Type", "application/json").header("Accept",
@@ -274,6 +282,111 @@ class TigerTeamMcpServerTest {
 
 		List<ChannelEvent> events = store.pollEvents("http-channel", 0L, 50, null, null);
 		assertTrue(events.stream().anyMatch(e -> e.type() == EventType.COORDINATOR_CHANGED));
+	}
+
+	@Test
+	void mcpResourceTemplatesPromptsAndLegacySseEndpointWorkEndToEnd() throws Exception {
+		// 1. Initialize HTTP MCP session and join a channel
+		Map<String, Object> initReq = Map.of("jsonrpc", "2.0", "id", 1, "method", "initialize", "params",
+				Map.of("protocolVersion", "2025-06-18", "capabilities", Map.of(), "clientInfo",
+						Map.of("name", "res-prompt-test", "version", "1.0.0")));
+		Response initResp = RestAssured.given().header("Content-Type", "application/json")
+				.header("Accept", "application/json, text/event-stream").body(mapper.writeValueAsString(initReq))
+				.post("/mcp");
+		assertEquals(200, initResp.statusCode());
+		String sessionId = initResp.getHeader("Mcp-Session-Id");
+
+		postMcp(sessionId, Map.of("jsonrpc", "2.0", "method", "notifications/initialized"));
+		JsonNode joinJson = parseJsonOrSseData(postMcp(sessionId,
+				Map.of("jsonrpc", "2.0", "id", 2, "method", "tools/call", "params",
+						Map.of("name", "joinChannel", "arguments",
+								Map.of("channel", "proto-room", "agentId", "claude", "harness", "claude-code"))))
+				.asString());
+		assertFalse(joinJson.path("result").path("isError").asBoolean(false));
+
+		// 2. Resource templates: state, events, and %2F-encoded nested document path
+		JsonNode stateRes = parseJsonOrSseData(postMcp(sessionId, Map.of("jsonrpc", "2.0", "id", 3, "method",
+				"resources/read", "params", Map.of("uri", "tigerteam://channels/proto-room/state"))).asString());
+		String stateText = stateRes.path("result").path("contents").get(0).path("text").asString();
+		assertTrue(stateText.contains("proto-room") && stateText.contains("claude"));
+
+		JsonNode eventsRes = parseJsonOrSseData(postMcp(sessionId, Map.of("jsonrpc", "2.0", "id", 4, "method",
+				"resources/read", "params", Map.of("uri", "tigerteam://channels/proto-room/events"))).asString());
+		String eventsText = eventsRes.path("result").path("contents").get(0).path("text").asString();
+		assertTrue(eventsText.contains("CHANNEL_CREATED") && eventsText.contains("MEMBER_JOINED"),
+				"Expected CHANNEL_CREATED and MEMBER_JOINED in events resource: " + eventsText);
+
+		JsonNode nestedRes = parseJsonOrSseData(
+				postMcp(sessionId, Map.of("jsonrpc", "2.0", "id", 5, "method", "resources/read", "params",
+						Map.of("uri", "tigerteam://channels/proto-room/docs/status%2Fclaude.md"))).asString());
+		String nestedText = nestedRes.path("result").path("contents").get(0).path("text").asString();
+		assertTrue(nestedText.contains("claude"), "Expected status/claude.md content, got: " + nestedText);
+
+		// 3. Prompts: prompts/list + prompts/get for both onboarding prompts
+		JsonNode promptsList = parseJsonOrSseData(
+				postMcp(sessionId, Map.of("jsonrpc", "2.0", "id", 6, "method", "prompts/list", "params", Map.of()))
+						.asString());
+		String promptsJson = promptsList.toString();
+		assertTrue(promptsJson.contains("join-tigerteam-channel") && promptsJson.contains("take-over-coordinator"));
+
+		JsonNode joinPrompt = parseJsonOrSseData(postMcp(sessionId,
+				Map.of("jsonrpc", "2.0", "id", 7, "method", "prompts/get", "params",
+						Map.of("name", "join-tigerteam-channel", "arguments",
+								Map.of("channel", "proto-room", "agentId", "codex", "role", "COLLABORATOR"))))
+				.asString());
+		String joinPromptText = joinPrompt.path("result").path("messages").get(0).path("content").path("text")
+				.asString();
+		assertTrue(joinPromptText.contains("joinChannel(channel=\"proto-room\", agentId=\"codex\""));
+
+		JsonNode coordPrompt = parseJsonOrSseData(postMcp(sessionId,
+				Map.of("jsonrpc", "2.0", "id", 8, "method", "prompts/get", "params", Map.of("name",
+						"take-over-coordinator", "arguments", Map.of("channel", "proto-room", "agentId", "gemini"))))
+				.asString());
+		String coordPromptText = coordPrompt.path("result").path("messages").get(0).path("content").path("text")
+				.asString();
+		assertTrue(coordPromptText.contains("setCoordinator(channel=\"proto-room\", newCoordinatorAgentId=\"gemini\""));
+
+		// 4. Legacy HTTP/SSE endpoint GET /mcp/sse opens stream and advertises message endpoint
+		HttpClient sseClient = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1)
+				.connectTimeout(Duration.ofSeconds(3)).build();
+		HttpResponse<InputStream> sseResp = sseClient.send(
+				HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + RestAssured.port + "/mcp/sse"))
+						.timeout(Duration.ofSeconds(5)).header("Accept", "text/event-stream").GET().build(),
+				HttpResponse.BodyHandlers.ofInputStream());
+		assertEquals(200, sseResp.statusCode());
+		assertTrue(sseResp.headers().firstValue("content-type").orElse("").contains("text/event-stream"));
+		try (BufferedReader reader = new BufferedReader(
+				new InputStreamReader(sseResp.body(), StandardCharsets.UTF_8))) {
+			boolean sawEndpointEvent = false;
+			boolean sawEndpointData = false;
+			for (int i = 0; i < 6; i++) {
+				String line = reader.readLine();
+				if (line == null) {
+					break;
+				}
+				if ("event:endpoint".equals(line.replace(" ", ""))) {
+					sawEndpointEvent = true;
+				}
+				if (line.startsWith("data:") && line.contains("/mcp/messages/")) {
+					sawEndpointData = true;
+					break;
+				}
+			}
+			assertTrue(sawEndpointEvent && sawEndpointData,
+					"Expected SSE endpoint event and /mcp/messages/ data frame from GET /mcp/sse");
+		}
+	}
+
+	private Response postMcp(String sessionId, Map<String, Object> body) throws Exception {
+		var req = RestAssured.given().header("Content-Type", "application/json").header("Accept",
+				"application/json, text/event-stream");
+		if (sessionId != null) {
+			req.header("Mcp-Session-Id", sessionId);
+		}
+		Response resp = req.body(mapper.writeValueAsString(body)).post("/mcp");
+		assertTrue(resp.statusCode() == 200 || resp.statusCode() == 202,
+				"Unexpected HTTP status from /mcp: " + resp.statusCode());
+		return resp;
 	}
 
 	private JsonNode parseJsonOrSseData(String raw) throws Exception {

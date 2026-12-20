@@ -47,6 +47,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
@@ -63,21 +64,13 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * Real two-JVM integration test spawning two independent {@code tigerteam-mcp-server} processes on
- * separate SQLite directories with ephemeral ports ({@code --port=0}, {@code --lan-port=0}) and
+ * Real multi-process integration test spawning independent {@code tigerteam-mcp-server} processes
+ * on separate SQLite directories with ephemeral ports ({@code --port=0}, {@code --lan-port=0}) and
  * {@code TIGERTEAM_AUTH_TOKEN} over TLS 1.3 HTTPS.
  * <p>
- * Reproduces the exact multi-process scenario from review:
- * <ol>
- * <li>Verifies {@code --port=0} records the actual bound ephemeral port in {@code hub.json} and
- * health (never {@code 8089}).</li>
- * <li>Verifies the Spoke replicates live writes directly from the Hub over the encrypted TLS 1.3
- * HTTP/1.1 SSE stream <b>without</b> invoking any Spoke MCP tool.</li>
- * <li>Verifies the Spoke rejects direct {@code /api/cluster/rpc} mutations ({@code 409}) while in
- * {@code SPOKE} mode.</li>
- * <li>Stops the Hub abruptly, waits for the Spoke to promote to {@code HUB}, and verifies the very
- * last acknowledged Hub write and {@code reconnectToken} ownership survived intact.</li>
- * </ol>
+ * When {@code -Dnative.image.path=...} is provided, spawns the compiled GraalVM native binary so
+ * TLS 1.3, certificate pinning, HMAC auth, SSE replication, quorum failover, and STDIO push are
+ * verified directly on the native executable; otherwise spawns the JVM uber-jar.
  */
 class TwoProcessReplicationAndFailoverIT {
 
@@ -93,11 +86,7 @@ class TwoProcessReplicationAndFailoverIT {
 	void twoSeparateJvmsReplicateLiveOverTls13AdvertiseActualEphemeralPortAndPreserveFinalWriteAcrossFailover(
 		@TempDir
 		Path tempRoot) throws Exception {
-		Path runnerJar = findRunnerJar();
-		String javaBin = Path
-				.of(System.getProperty("java.home"), "bin",
-						System.getProperty("os.name", "").toLowerCase().contains("win") ? "java.exe" : "java")
-				.toString();
+		LaunchTarget target = resolveLaunchTarget();
 
 		Path hubDataDir = tempRoot.resolve("host-a/.tigerteam-mcp");
 		Path spokeADataDir = tempRoot.resolve("host-b/.tigerteam-mcp");
@@ -106,7 +95,7 @@ class TwoProcessReplicationAndFailoverIT {
 		Files.createDirectories(spokeADataDir);
 		Files.createDirectories(spokeBDataDir);
 
-		SpawnedServer hub = startServer(javaBin, runnerJar, hubDataDir, null, true, true, 0);
+		SpawnedServer hub = startServer(target, hubDataDir, null, true, true, 0);
 		SpawnedServer spokeA = null;
 		SpawnedServer spokeB = null;
 		try {
@@ -124,13 +113,13 @@ class TwoProcessReplicationAndFailoverIT {
 				JsonNode n = mapper.readTree(Files.readString(hubLeaseFile, StandardCharsets.UTF_8));
 				return n.hasNonNull("url") ? n : null;
 			});
-			assertEquals(hubLoopbackUrl, leaseJson.get("url").asText(),
+			assertEquals(hubLoopbackUrl, leaseJson.get("url").asString(),
 					"hub.json must advertise the actual bound ephemeral port");
 
 			JsonNode hubStatus = signedLoopbackGetJson(hubLoopbackUrl, "/api/cluster/status");
-			assertEquals("HUB", hubStatus.get("mode").asText());
+			assertEquals("HUB", hubStatus.get("mode").asString());
 			assertTrue(hubStatus.get("lanEnabled").asBoolean());
-			String rawLanTlsUrl = hubStatus.get("lanTlsUrl").asText();
+			String rawLanTlsUrl = hubStatus.get("lanTlsUrl").asString();
 			int lanTlsPort = URI.create(rawLanTlsUrl).getPort();
 			assertTrue(lanTlsPort > 0, "Expected active TLS 1.3 LAN cluster port in: " + rawLanTlsUrl);
 			String hubLanTlsLoopbackUrl = "https://127.0.0.1:" + lanTlsPort;
@@ -150,8 +139,8 @@ class TwoProcessReplicationAndFailoverIT {
 					"Cluster token on TLS port must never permit actorId/creatorId='operator'");
 
 			// 2. Start TWO separate-SQLite Spoke JVMs pointing at the Hub's TLS 1.3 cluster listener (mDNS disabled!)
-			spokeA = startServer(javaBin, runnerJar, spokeADataDir, hubLanTlsLoopbackUrl, true, true, 0);
-			spokeB = startServer(javaBin, runnerJar, spokeBDataDir, hubLanTlsLoopbackUrl, true, true, 0);
+			spokeA = startServer(target, spokeADataDir, hubLanTlsLoopbackUrl, true, true, 0);
+			spokeB = startServer(target, spokeBDataDir, hubLanTlsLoopbackUrl, true, true, 0);
 			int spokeAHttpPort = spokeA.boundHttpPort.get(20, TimeUnit.SECONDS);
 			int spokeBHttpPort = spokeB.boundHttpPort.get(20, TimeUnit.SECONDS);
 			String spokeALoopbackUrl = "http://127.0.0.1:" + spokeAHttpPort;
@@ -164,17 +153,17 @@ class TwoProcessReplicationAndFailoverIT {
 					throw new IllegalStateException("Spoke A exited:\n" + String.join("\n", spokeARef.logs));
 				}
 				JsonNode h = signedLoopbackGetJson(spokeALoopbackUrl, "/api/cluster/health");
-				return "SPOKE".equals(h.path("mode").asText()) ? h : null;
+				return "SPOKE".equals(h.path("mode").asString()) ? h : null;
 			});
 			JsonNode spokeBInitial = awaitCondition("Spoke B attach over TLS 1.3", Duration.ofSeconds(10), () -> {
 				if (!spokeBRef.process.isAlive()) {
 					throw new IllegalStateException("Spoke B exited:\n" + String.join("\n", spokeBRef.logs));
 				}
 				JsonNode h = signedLoopbackGetJson(spokeBLoopbackUrl, "/api/cluster/health");
-				return "SPOKE".equals(h.path("mode").asText()) ? h : null;
+				return "SPOKE".equals(h.path("mode").asString()) ? h : null;
 			});
-			assertEquals(hubLanTlsLoopbackUrl, spokeAInitial.get("activeHubUrl").asText());
-			assertEquals(hubLanTlsLoopbackUrl, spokeBInitial.get("activeHubUrl").asText());
+			assertEquals(hubLanTlsLoopbackUrl, spokeAInitial.get("activeHubUrl").asString());
+			assertEquals(hubLanTlsLoopbackUrl, spokeBInitial.get("activeHubUrl").asString());
 
 			// Wait for Hub to record heartbeats from all 3 voters (hub + spokeA + spokeB)
 			awaitCondition("All 3 cluster nodes registered on Hub", Duration.ofSeconds(8), () -> {
@@ -193,7 +182,7 @@ class TwoProcessReplicationAndFailoverIT {
 			JsonNode joinOut = callMcpTool(hubLoopbackUrl, hubMcpSession, 2, "joinChannel",
 					Map.of("channel", "live-failover", "agentId", "gemini", "harness", "agy", "model", "Gemini Carbon",
 							"effort", "high", "requestedRole", "COORDINATOR"));
-			String geminiReconnectToken = joinOut.get("reconnectToken").asText();
+			String geminiReconnectToken = joinOut.get("reconnectToken").asString();
 			assertNotNull(geminiReconnectToken);
 
 			callMcpTool(hubLoopbackUrl, hubMcpSession, 3, "postMessage",
@@ -232,8 +221,8 @@ class TwoProcessReplicationAndFailoverIT {
 					Duration.ofSeconds(12), () -> {
 						JsonNode hA = signedLoopbackGetJson(spokeALoopbackUrl, "/api/cluster/health");
 						JsonNode hB = signedLoopbackGetJson(spokeBLoopbackUrl, "/api/cluster/health");
-						String mA = hA.path("mode").asText();
-						String mB = hB.path("mode").asText();
+						String mA = hA.path("mode").asString();
+						String mB = hB.path("mode").asString();
 						if (("HUB".equals(mA) && "SPOKE".equals(mB)) || ("SPOKE".equals(mA) && "HUB".equals(mB))) {
 							return new String[] {mA, mB};
 						}
@@ -262,7 +251,7 @@ class TwoProcessReplicationAndFailoverIT {
 				}
 				return mapper.readTree(Files.readString(promotedLeasePath, StandardCharsets.UTF_8));
 			});
-			assertEquals(promotedLoopbackUrl, promotedLease.get("url").asText());
+			assertEquals(promotedLoopbackUrl, promotedLease.get("url").asString());
 
 			// 8. Reconnect as legitimate coordinator 'gemini' on BOTH spokeA and spokeB and submit CONFLICTING expectedVersion=1 writes! (Codex Recheck P1 #1)
 			String sessionA = initializeMcpHttpSession(spokeALoopbackUrl);
@@ -302,15 +291,15 @@ class TwoProcessReplicationAndFailoverIT {
 						Map.of("channel", "live-failover", "docName", "PLAN.md"));
 				return (docA.path("summary").path("version").asLong() == 2L
 						&& docB.path("summary").path("version").asLong() == 2L
-						&& expectedWinnerPlan.equals(docA.path("content").asText())
-						&& expectedWinnerPlan.equals(docB.path("content").asText())) ? Boolean.TRUE : null;
+						&& expectedWinnerPlan.equals(docA.path("content").asString())
+						&& expectedWinnerPlan.equals(docB.path("content").asString())) ? Boolean.TRUE : null;
 			});
 
 			JsonNode polled = callMcpTool(promotedLoopbackUrl, "HUB".equals(failoverRoles[0]) ? sessionA : sessionB, 21,
 					"pollEvents", Map.of("channel", "live-failover", "afterSeq", 0));
 			long finalMsgCopies = 0;
 			for (JsonNode ev : polled.get("events")) {
-				if (ev.path("summary").asText().contains("Final acknowledged Hub message must survive failover!")) {
+				if (ev.path("summary").asString().contains("Final acknowledged Hub message must survive failover!")) {
 					finalMsgCopies++;
 				}
 			}
@@ -330,11 +319,7 @@ class TwoProcessReplicationAndFailoverIT {
 	void threeProcessesWithIsolatedSpokesFailClosedOnHubCrashAndConvergeWhenHubReturns(
 		@TempDir
 		Path tempRoot) throws Exception {
-		Path runnerJar = findRunnerJar();
-		String javaBin = Path
-				.of(System.getProperty("java.home"), "bin",
-						System.getProperty("os.name", "").toLowerCase().contains("win") ? "java.exe" : "java")
-				.toString();
+		LaunchTarget target = resolveLaunchTarget();
 
 		Path hubDir = tempRoot.resolve("iso-hub/.tigerteam-mcp");
 		Path spoke1Dir = tempRoot.resolve("iso-s1/.tigerteam-mcp");
@@ -343,7 +328,7 @@ class TwoProcessReplicationAndFailoverIT {
 		Files.createDirectories(spoke1Dir);
 		Files.createDirectories(spoke2Dir);
 
-		SpawnedServer isoHub = startServer(javaBin, runnerJar, hubDir, null, false, true, 0);
+		SpawnedServer isoHub = startServer(target, hubDir, null, false, true, 0);
 		SpawnedServer isoSpoke1 = null;
 		SpawnedServer isoSpoke2 = null;
 		SpawnedServer restartedHub = null;
@@ -352,8 +337,8 @@ class TwoProcessReplicationAndFailoverIT {
 			String hubUrl = "http://127.0.0.1:" + hubPort;
 
 			// Start 2 spokes with LAN & mDNS disabled AND peer-to-peer election RPC disabled (modeling isolated spokes that can only reach Hub)
-			isoSpoke1 = startServer(javaBin, runnerJar, spoke1Dir, hubUrl, false, false, 0);
-			isoSpoke2 = startServer(javaBin, runnerJar, spoke2Dir, hubUrl, false, false, 0);
+			isoSpoke1 = startServer(target, spoke1Dir, hubUrl, false, false, 0);
+			isoSpoke2 = startServer(target, spoke2Dir, hubUrl, false, false, 0);
 			String s1Url = "http://127.0.0.1:" + isoSpoke1.boundHttpPort.get(20, TimeUnit.SECONDS);
 			String s2Url = "http://127.0.0.1:" + isoSpoke2.boundHttpPort.get(20, TimeUnit.SECONDS);
 
@@ -365,7 +350,7 @@ class TwoProcessReplicationAndFailoverIT {
 			String hubSess = initializeMcpHttpSession(hubUrl);
 			JsonNode joinJson = callMcpTool(hubUrl, hubSess, 2, "joinChannel",
 					Map.of("channel", "recheck-iso", "agentId", "coord", "requestedRole", "COORDINATOR"));
-			String coordToken = joinJson.get("reconnectToken").asText();
+			String coordToken = joinJson.get("reconnectToken").asString();
 			JsonNode msg = callMcpTool(hubUrl, hubSess, 3, "postMessage",
 					Map.of("channel", "recheck-iso", "body", "Sync 3-voter roster before hub loss"));
 			long targetSeq = msg.get("seq").asLong();
@@ -388,9 +373,9 @@ class TwoProcessReplicationAndFailoverIT {
 			isoHub.close();
 			Thread.sleep(2200);
 
-			assertEquals("SPOKE", signedLoopbackGetJson(s1Url, "/api/cluster/health").path("mode").asText(),
+			assertEquals("SPOKE", signedLoopbackGetJson(s1Url, "/api/cluster/health").path("mode").asString(),
 					"Isolated spoke 1 without majority quorum must fail closed in SPOKE mode");
-			assertEquals("SPOKE", signedLoopbackGetJson(s2Url, "/api/cluster/health").path("mode").asText(),
+			assertEquals("SPOKE", signedLoopbackGetJson(s2Url, "/api/cluster/health").path("mode").asString(),
 					"Isolated spoke 2 without majority quorum must fail closed in SPOKE mode");
 
 			JsonNode blockedWrite1 = callMcpToolRaw(s1Url, s1Sess, 5, "writeDocument", Map.of("channel", "recheck-iso",
@@ -403,13 +388,13 @@ class TwoProcessReplicationAndFailoverIT {
 					"Write to isolated spoke 2 without quorum must fail closed");
 
 			// Communication resumes when Hub restarts on its persisted SQLite directory & original port (wins quorum at epoch >= 2)
-			restartedHub = startServer(javaBin, runnerJar, hubDir, null, false, true, hubPort);
+			restartedHub = startServer(target, hubDir, null, false, true, hubPort);
 			restartedHub.boundHttpPort.get(20, TimeUnit.SECONDS);
 
 			JsonNode recoveredHealth = awaitCondition("Restarted Hub wins quorum at epoch >= 2", Duration.ofSeconds(10),
 					() -> {
 						JsonNode h = signedLoopbackGetJson(hubUrl, "/api/cluster/health");
-						return ("HUB".equals(h.path("mode").asText()) && h.path("epoch").asLong() >= 2L) ? h : null;
+						return ("HUB".equals(h.path("mode").asString()) && h.path("epoch").asLong() >= 2L) ? h : null;
 					});
 			assertTrue(recoveredHealth.get("epoch").asLong() >= 2L);
 
@@ -426,8 +411,8 @@ class TwoProcessReplicationAndFailoverIT {
 						Map.of("channel", "recheck-iso", "docName", "PLAN.md"));
 				return (d1.path("summary").path("version").asLong() == 2L
 						&& d2.path("summary").path("version").asLong() == 2L
-						&& "# Converged Plan v2 After Recovery\n".equals(d1.path("content").asText())
-						&& "# Converged Plan v2 After Recovery\n".equals(d2.path("content").asText())) ? Boolean.TRUE
+						&& "# Converged Plan v2 After Recovery\n".equals(d1.path("content").asString())
+						&& "# Converged Plan v2 After Recovery\n".equals(d2.path("content").asString())) ? Boolean.TRUE
 								: null;
 			});
 		} finally {
@@ -448,18 +433,14 @@ class TwoProcessReplicationAndFailoverIT {
 	void simultaneousZeroConfigStartElectsSingleHubDeliversIdleSpokePushAndFailsLoudlyOnBadHubConfig(
 		@TempDir
 		Path tempRoot) throws Exception {
-		Path runnerJar = findRunnerJar();
-		String javaBin = Path
-				.of(System.getProperty("java.home"), "bin",
-						System.getProperty("os.name", "").toLowerCase().contains("win") ? "java.exe" : "java")
-				.toString();
+		LaunchTarget target = resolveLaunchTarget();
 
 		// ── Part A: Two zero-config nodes started at the exact same instant on a fresh shared dataDir ──
 		Path sharedDataDir = tempRoot.resolve("same-machine-shared/.tigerteam-mcp");
 		Files.createDirectories(sharedDataDir);
 
-		SpawnedServer nodeA = startZeroConfigLocalServer(javaBin, runnerJar, sharedDataDir);
-		SpawnedServer nodeB = startZeroConfigLocalServer(javaBin, runnerJar, sharedDataDir);
+		SpawnedServer nodeA = startZeroConfigLocalServer(target, sharedDataDir);
+		SpawnedServer nodeB = startZeroConfigLocalServer(target, sharedDataDir);
 		StdioMcpProcess stdioSpoke = null;
 		try {
 			int portA = nodeA.boundHttpPort.get(20, TimeUnit.SECONDS);
@@ -489,10 +470,10 @@ class TwoProcessReplicationAndFailoverIT {
 			String[] roles = awaitCondition("1 HUB + 1 SPOKE election", Duration.ofSeconds(10), () -> {
 				JsonNode hA = signedGetJsonWithSecret(localSecret, urlA, "/api/cluster/health");
 				JsonNode hB = signedGetJsonWithSecret(localSecret, urlB, "/api/cluster/health");
-				String mA = hA.path("mode").asText();
-				String mB = hB.path("mode").asText();
+				String mA = hA.path("mode").asString();
+				String mB = hB.path("mode").asString();
 				if (("HUB".equals(mA) && "SPOKE".equals(mB)) || ("SPOKE".equals(mA) && "HUB".equals(mB))) {
-					assertEquals(hA.path("activeHubUrl").asText(), hB.path("activeHubUrl").asText());
+					assertEquals(hA.path("activeHubUrl").asString(), hB.path("activeHubUrl").asString());
 					return new String[] {mA, mB};
 				}
 				return null;
@@ -502,13 +483,13 @@ class TwoProcessReplicationAndFailoverIT {
 			Thread.sleep(1200);
 			JsonNode steadyA = signedGetJsonWithSecret(localSecret, urlA, "/api/cluster/health");
 			JsonNode steadyB = signedGetJsonWithSecret(localSecret, urlB, "/api/cluster/health");
-			assertEquals(roles[0], steadyA.path("mode").asText());
-			assertEquals(roles[1], steadyB.path("mode").asText());
+			assertEquals(roles[0], steadyA.path("mode").asString());
+			assertEquals(roles[1], steadyB.path("mode").asString());
 
 			String hubUrl = "HUB".equals(roles[0]) ? urlA : urlB;
 
 			// ── Part B: Idle STDIO agent on a same-machine Spoke + idle HTTP session on Hub ──
-			stdioSpoke = startStdioSpokeProcess(javaBin, runnerJar, sharedDataDir);
+			stdioSpoke = startStdioSpokeProcess(target, sharedDataDir);
 			stdioSpoke.sendJsonRpc(Map.of("jsonrpc", "2.0", "id", 1, "method", "initialize", "params",
 					Map.of("protocolVersion", "2025-06-18", "capabilities", Map.of(), "clientInfo",
 							Map.of("name", "stdio-spoke-it", "version", "1.0"))));
@@ -522,8 +503,8 @@ class TwoProcessReplicationAndFailoverIT {
 					Map.of("name", "getClusterStatus", "arguments", Map.of())));
 			JsonNode stdioClusterStatusResp = stdioSpoke.awaitResponseById(3, Duration.ofSeconds(5));
 			JsonNode stdioStatus = mapper
-					.readTree(stdioClusterStatusResp.path("result").path("content").get(0).path("text").asText());
-			assertEquals("SPOKE", stdioStatus.path("mode").asText(),
+					.readTree(stdioClusterStatusResp.path("result").path("content").get(0).path("text").asString());
+			assertEquals("SPOKE", stdioStatus.path("mode").asString(),
 					"Third same-machine STDIO instance must attach cleanly as SPOKE");
 
 			stdioSpoke.sendJsonRpc(Map.of("jsonrpc", "2.0", "id", 4, "method", "tools/call", "params",
@@ -548,12 +529,12 @@ class TwoProcessReplicationAndFailoverIT {
 			final StdioMcpProcess spokeRef = stdioSpoke;
 			awaitCondition("Idle same-machine STDIO Spoke push notifications", Duration.ofSeconds(6), () -> {
 				boolean sawListChanged = spokeRef.notifications.stream()
-						.anyMatch(n -> "notifications/resources/list_changed".equals(n.path("method").asText()));
+						.anyMatch(n -> "notifications/resources/list_changed".equals(n.path("method").asString()));
 				boolean sawMentionLog = spokeRef.notifications.stream()
-						.anyMatch(n -> "notifications/message".equals(n.path("method").asText())
+						.anyMatch(n -> "notifications/message".equals(n.path("method").asString())
 								&& n.toString().contains("@claude-stdio"));
 				boolean sawDocLog = spokeRef.notifications.stream()
-						.anyMatch(n -> "notifications/message".equals(n.path("method").asText())
+						.anyMatch(n -> "notifications/message".equals(n.path("method").asString())
 								&& n.toString().contains("specs/new-design.md"));
 				return (sawListChanged && sawMentionLog && sawDocLog) ? Boolean.TRUE : null;
 			});
@@ -574,9 +555,9 @@ class TwoProcessReplicationAndFailoverIT {
 		// ── Part C: Misconfigured --hub URL must fail loudly with non-zero exit code (Claude #6) ──
 		Path badHubDir = tempRoot.resolve("misconfigured-hub/.tigerteam-mcp");
 		Files.createDirectories(badHubDir);
-		ProcessBuilder badPb = new ProcessBuilder(javaBin, "--enable-native-access=ALL-UNNAMED",
-				"-Dtigerteam.mdns.enabled=false", "-jar", runnerJar.toString(), "--daemon", "--port=0",
-				"--hub=http://192.168.254.254:8089", "--data-dir=" + badHubDir.toAbsolutePath());
+		ProcessBuilder badPb = new ProcessBuilder(
+				buildCommand(target, List.of("-Dtigerteam.mdns.enabled=false"), List.of("--daemon", "--port=0",
+						"--hub=http://192.168.254.254:8089", "--data-dir=" + badHubDir.toAbsolutePath())));
 		badPb.redirectErrorStream(true);
 		Process badProc = badPb.start();
 		List<String> badLogs = new CopyOnWriteArrayList<>();
@@ -610,6 +591,39 @@ class TwoProcessReplicationAndFailoverIT {
 		}
 	}
 
+	private record LaunchTarget(Path nativeBinary, String javaBin, Path runnerJar) {
+	}
+
+	private LaunchTarget resolveLaunchTarget() throws IOException {
+		String nativePath = System.getProperty("native.image.path");
+		if (nativePath != null && !nativePath.isBlank()) {
+			Path binary = Path.of(nativePath).toAbsolutePath();
+			assertTrue(Files.exists(binary), "Native binary not found at: " + binary);
+			return new LaunchTarget(binary, null, null);
+		}
+		String javaBin = Path
+				.of(System.getProperty("java.home"), "bin",
+						System.getProperty("os.name", "").toLowerCase().contains("win") ? "java.exe" : "java")
+				.toString();
+		return new LaunchTarget(null, javaBin, findRunnerJar());
+	}
+
+	private List<String> buildCommand(LaunchTarget target, List<String> sysProps, List<String> appArgs) {
+		List<String> cmd = new ArrayList<>();
+		if (target.nativeBinary() != null) {
+			cmd.add(target.nativeBinary().toString());
+			cmd.addAll(sysProps);
+		} else {
+			cmd.add(target.javaBin());
+			cmd.add("--enable-native-access=ALL-UNNAMED");
+			cmd.addAll(sysProps);
+			cmd.add("-jar");
+			cmd.add(target.runnerJar().toString());
+		}
+		cmd.addAll(appArgs);
+		return cmd;
+	}
+
 	private Path findRunnerJar() throws IOException {
 		Path targetDir = Path.of("target").toAbsolutePath();
 		try (Stream<Path> files = Files.list(targetDir)) {
@@ -621,22 +635,23 @@ class TwoProcessReplicationAndFailoverIT {
 	}
 
 	private SpawnedServer startServer(
-		String javaBin, Path runnerJar, Path dataDir, String optionalHubUrl, boolean lanEnabled,
-		boolean peerElectionRpcEnabled, int httpPort) throws IOException {
-		List<String> cmd = new java.util.ArrayList<>(List.of(javaBin, "--enable-native-access=ALL-UNNAMED",
-				"-Dtigerteam.mdns.enabled=false", "-Dtigerteam.peer-election-rpc-enabled=" + peerElectionRpcEnabled,
+		LaunchTarget target, Path dataDir, String optionalHubUrl, boolean lanEnabled, boolean peerElectionRpcEnabled,
+		int httpPort) throws IOException {
+		List<String> sysProps = List.of("-Dtigerteam.mdns.enabled=false",
+				"-Dtigerteam.peer-election-rpc-enabled=" + peerElectionRpcEnabled,
 				"-Dtigerteam.heartbeat-interval-seconds=1", "-Dtigerteam.lease-timeout-seconds=4",
-				"-Dtigerteam.discovery-timeout-ms=80", "-jar", runnerJar.toString(), "--daemon", "--port=" + httpPort,
+				"-Dtigerteam.discovery-timeout-ms=80");
+		List<String> appArgs = new ArrayList<>(List.of("--daemon", "--port=" + httpPort,
 				"--auth-token=" + CLUSTER_SECRET, "--data-dir=" + dataDir.toAbsolutePath()));
 		if (lanEnabled) {
-			cmd.add("--lan-port=0");
+			appArgs.add("--lan-port=0");
 		} else {
-			cmd.add("--no-lan");
+			appArgs.add("--no-lan");
 		}
 		if (optionalHubUrl != null) {
-			cmd.add("--hub=" + optionalHubUrl);
+			appArgs.add("--hub=" + optionalHubUrl);
 		}
-		ProcessBuilder pb = new ProcessBuilder(cmd);
+		ProcessBuilder pb = new ProcessBuilder(buildCommand(target, sysProps, appArgs));
 		pb.redirectErrorStream(true);
 		Process proc = pb.start();
 
@@ -669,11 +684,11 @@ class TwoProcessReplicationAndFailoverIT {
 		return new SpawnedServer(proc, portFuture, capturedLogs);
 	}
 
-	private SpawnedServer startZeroConfigLocalServer(String javaBin, Path runnerJar, Path sharedDataDir)
-			throws IOException {
-		List<String> cmd = List.of(javaBin, "--enable-native-access=ALL-UNNAMED", "-Dtigerteam.mdns.enabled=false",
-				"-Dtigerteam.heartbeat-interval-seconds=1", "-Dtigerteam.lease-timeout-seconds=4", "-jar",
-				runnerJar.toString(), "--daemon", "--port=0", "--data-dir=" + sharedDataDir.toAbsolutePath());
+	private SpawnedServer startZeroConfigLocalServer(LaunchTarget target, Path sharedDataDir) throws IOException {
+		List<String> cmd = buildCommand(target,
+				List.of("-Dtigerteam.mdns.enabled=false", "-Dtigerteam.heartbeat-interval-seconds=1",
+						"-Dtigerteam.lease-timeout-seconds=4"),
+				List.of("--daemon", "--port=0", "--data-dir=" + sharedDataDir.toAbsolutePath()));
 		ProcessBuilder pb = new ProcessBuilder(cmd);
 		pb.redirectErrorStream(true);
 		Process proc = pb.start();
@@ -707,11 +722,10 @@ class TwoProcessReplicationAndFailoverIT {
 		return new SpawnedServer(proc, portFuture, capturedLogs);
 	}
 
-	private StdioMcpProcess startStdioSpokeProcess(String javaBin, Path runnerJar, Path sharedDataDir)
-			throws IOException {
-		List<String> cmd = List.of(javaBin, "--enable-native-access=ALL-UNNAMED", "-Dtigerteam.mdns.enabled=false",
-				"-Dtigerteam.heartbeat-interval-seconds=1", "-jar", runnerJar.toString(), "--stdio", "--port=0",
-				"--data-dir=" + sharedDataDir.toAbsolutePath());
+	private StdioMcpProcess startStdioSpokeProcess(LaunchTarget target, Path sharedDataDir) throws IOException {
+		List<String> cmd = buildCommand(target,
+				List.of("-Dtigerteam.mdns.enabled=false", "-Dtigerteam.heartbeat-interval-seconds=1"),
+				List.of("--stdio", "--port=0", "--data-dir=" + sharedDataDir.toAbsolutePath()));
 		ProcessBuilder pb = new ProcessBuilder(cmd);
 		Process proc = pb.start();
 		BufferedWriter stdin = new BufferedWriter(
@@ -819,7 +833,7 @@ class TwoProcessReplicationAndFailoverIT {
 		JsonNode envelope = callMcpToolRaw(baseUrl, sessionId, id, toolName, args);
 		assertFalse(envelope.path("result").path("isError").asBoolean(false),
 				"MCP tool " + toolName + " returned error: " + envelope);
-		String text = envelope.path("result").path("content").get(0).path("text").asText();
+		String text = envelope.path("result").path("content").get(0).path("text").asString();
 		return mapper.readTree(text);
 	}
 

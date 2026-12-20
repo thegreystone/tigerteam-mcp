@@ -2465,8 +2465,8 @@ public class TigerTeamClusterService {
 				Map.of("Content-Type", "application/json"));
 		JsonNode root = mapper.readTree(resp.body());
 		if (resp.statusCode() >= 400 || !root.path("ok").asBoolean(false)) {
-			String errType = root.path("errorType").asText("IllegalStateException");
-			String msg = root.path("error").asText("Remote Hub error (HTTP " + resp.statusCode() + ")");
+			String errType = root.path("errorType").asString("IllegalStateException");
+			String msg = root.path("error").asString("Remote Hub error (HTTP " + resp.statusCode() + ")");
 			return new RemoteRpcOutcome<>(null, new RemoteRpcError(resp.statusCode(), errType, msg));
 		}
 		T parsed = mapper.convertValue(root.get("result"), responseType);

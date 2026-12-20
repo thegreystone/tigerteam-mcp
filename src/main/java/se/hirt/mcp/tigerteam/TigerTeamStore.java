@@ -34,6 +34,7 @@ import jakarta.annotation.PostConstruct;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 import org.jboss.logging.Logger;
+import org.sqlite.JDBC;
 import se.hirt.mcp.tigerteam.TigerTeamModel.AccessLevel;
 import se.hirt.mcp.tigerteam.TigerTeamModel.AgentInfo;
 import se.hirt.mcp.tigerteam.TigerTeamModel.AgentPresence;
@@ -70,7 +71,6 @@ import java.nio.file.StandardCopyOption;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.sql.Connection;
-import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
@@ -85,6 +85,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Properties;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -578,7 +579,7 @@ public class TigerTeamStore {
 	}
 
 	private Connection openConnection() throws SQLException {
-		Connection conn = DriverManager.getConnection(jdbcUrl);
+		Connection conn = JDBC.createConnection(jdbcUrl, new Properties());
 		try (Statement st = conn.createStatement()) {
 			// Set busy_timeout FIRST before journal_mode=WAL so simultaneous multi-JVM startup waits cleanly on WAL creation!
 			st.execute("PRAGMA busy_timeout = 8000");
