@@ -1312,6 +1312,117 @@ class TigerTeamSecurityAndRegressionTest {
 		assertFalse(v1.member().waitingForEvents());
 	}
 
+	@Test
+	void channelOrdinalsSurviveLegacyWritersAndSnapshotRoundTrips(
+		@TempDir
+		Path root) throws Exception {
+		Path dir = root.resolve("source");
+		TigerTeamStore source = newIsolatedStore(dir);
+		for (String ch : List.of("ordinal-a", "ordinal-b")) {
+			source.joinChannel(ch, "alice", null, "codex", null, null, null, false, null);
+		}
+		for (String ch : List.of("ordinal-a", "ordinal-b", "ordinal-a")) {
+			source.postMessage(ch, "alice", "CHAT", null, "interleaved", List.of());
+		}
+		ClusterSnapshot initial = source.exportClusterSnapshot("source", 2);
+		String url = "jdbc:sqlite:" + dir.resolve("tigerteam.db");
+		try (var db = java.sql.DriverManager.getConnection(url); var st = db.createStatement()) {
+			st.execute("DROP INDEX idx_channel_events_channel_cseq");
+			st.execute("ALTER TABLE channel_events DROP COLUMN channel_seq");
+		}
+		TigerTeamStore migrated = newIsolatedStore(dir);
+		assertEquals(initial.events(), migrated.exportClusterSnapshot("source", 2).events());
+		String legacyInsert = """
+				INSERT INTO channel_events(channel, event_type, actor_id, target_id, summary, details_json, mentions_json, created_at)
+				VALUES ('ordinal-a', 'MESSAGE_POSTED', 'alice', '', 'old writer', '{}', '[]', '2026-01-01T00:00:00Z')
+				""";
+		try (var db = java.sql.DriverManager.getConnection(url); var st = db.createStatement()) {
+			st.executeUpdate(legacyInsert);
+			st.executeUpdate(legacyInsert);
+			try (var rows = st.executeQuery("SELECT count(*) FROM channel_events WHERE channel_seq = 0")) {
+				assertTrue(rows.next());
+				assertEquals(2, rows.getInt(1));
+			}
+		}
+		// Before a new writer repairs the tail, the latest ordinal is unknown. A limited
+		// scan that ends earlier still reports the ordinal at its own global cursor.
+		var latest = migrated.getChannelState("ordinal-a", "alice", 0).channel();
+		assertEquals(0L, latest.lastChannelSeq());
+		assertEquals(initial.globalLastSeq() + 2, latest.lastEventSeq());
+		assertTrue(migrated.listChannels().contains(latest));
+		var firstPage = migrated.pollEventsWithCursor("ordinal-a", 0, 1, null, null);
+		assertEquals(1L, firstPage.scannedThroughChannelSeq());
+		var throughZero = migrated.pollEventsWithCursor("ordinal-a", 0,
+				(int) initial.events().stream().filter(e -> e.channel().equals("ordinal-a")).count() + 1, null, null);
+		assertEquals(initial.globalLastSeq() + 1, throughZero.scannedThroughSeq());
+		assertEquals(0L, throughZero.scannedThroughChannelSeq());
+		var tail = migrated.pollEventsWithCursor("ordinal-a", initial.globalLastSeq(), 10, null, null);
+		assertEquals(2, tail.events().size());
+		assertEquals(latest.lastEventSeq(), tail.scannedThroughSeq());
+		assertEquals(0L, tail.scannedThroughChannelSeq());
+		var empty = migrated.pollEventsWithCursor("ordinal-a", latest.lastEventSeq(), 10, null, null);
+		assertTrue(empty.events().isEmpty());
+		assertEquals(0L, empty.scannedThroughChannelSeq());
+		migrated.postMessage("ordinal-a", "alice", "CHAT", null, "tail", List.of());
+		assertOrdinals(migrated);
+		// Interleaved holes require renumbering already-assigned rows as well.
+		try (var db = java.sql.DriverManager.getConnection(url); var st = db.createStatement()) {
+			st.executeUpdate("UPDATE channel_events SET channel_seq=0 WHERE channel='ordinal-a' AND channel_seq=2");
+			st.executeUpdate("UPDATE channel_events SET channel_seq=99 WHERE channel='ordinal-a' AND channel_seq=3");
+		}
+		migrated.postMessage("ordinal-a", "alice", "CHAT", null, "repaired", List.of());
+		assertOrdinals(migrated);
+		ClusterSnapshot complete = migrated.exportClusterSnapshot("source", 3);
+		TigerTeamStore replica = newIsolatedStore(root.resolve("replica"));
+		assertTrue(replica.importClusterSnapshot(complete));
+		assertEquals(complete.events(), replica.exportClusterSnapshot("replica", 4).events());
+
+		// A v1 Hub omits ordinals. Reverse the input to test assignment by global seq.
+		var old = (tools.jackson.databind.node.ObjectNode) mapper.valueToTree(complete);
+		var reversed = old.putArray("events");
+		for (ChannelEvent event : complete.events().reversed()) {
+			var row = (tools.jackson.databind.node.ObjectNode) mapper.valueToTree(event);
+			row.remove("channelSeq");
+			reversed.add(row);
+		}
+		TigerTeamStore legacyReplica = newIsolatedStore(root.resolve("legacy"));
+		assertTrue(legacyReplica.importClusterSnapshot(mapper.treeToValue(old, ClusterSnapshot.class)));
+		assertEquals(complete.events(), legacyReplica.exportClusterSnapshot("legacy", 5).events());
+		// A mixed export can number a later row 1 after an unnumbered first row.
+		// Keep the reversed input and the interleaved second channel.
+		var mixed = old.putArray("events");
+		for (var event : complete.events().reversed()) {
+			var row = (tools.jackson.databind.node.ObjectNode) mapper.valueToTree(event);
+			if (event.channel().equals("ordinal-a")) {
+				row.put("channelSeq", event.channelSeq() - 1);
+			}
+			mixed.add(row);
+		}
+		TigerTeamStore mixedReplica = newIsolatedStore(root.resolve("mixed"));
+		assertTrue(mixedReplica.importClusterSnapshot(mapper.treeToValue(old, ClusterSnapshot.class)));
+		assertEquals(complete.events(), mixedReplica.exportClusterSnapshot("mixed", 5).events());
+		assertOrdinals(mixedReplica);
+		legacyReplica.postMessage("ordinal-b", "alice", "CHAT", null, "after promotion", List.of());
+		assertOrdinals(legacyReplica);
+	}
+
+	private static void assertOrdinals(TigerTeamStore db) {
+		for (var summary : db.listChannels()) {
+			var events = db.pollEvents(summary.name(), 0, 500, null, null);
+			assertFalse(events.isEmpty());
+			long ordinal = 0;
+			long previous = 0;
+			for (var event : events) {
+				assertTrue(event.seq() > previous);
+				assertEquals(++ordinal, event.channelSeq());
+				previous = event.seq();
+			}
+			assertEquals(ordinal, summary.lastChannelSeq());
+			assertEquals(previous, summary.lastEventSeq());
+			assertEquals(summary, db.getChannelState(summary.name(), null, 0).channel());
+		}
+	}
+
 	private TigerTeamStore newIsolatedStore(Path dir) {
 		return newIsolatedStore(dir, false);
 	}

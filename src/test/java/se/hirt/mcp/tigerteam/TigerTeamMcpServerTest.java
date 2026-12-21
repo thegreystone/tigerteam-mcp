@@ -728,6 +728,244 @@ class TigerTeamMcpServerTest {
 		}
 	}
 
+	private JsonNode toolPayload(ToolResponse response) {
+		assertFalse(response.isError());
+		return mapper.readTree(((TextContent) response.firstContent()).text());
+	}
+
+	@Test
+	void pollAndWaitKeepGlobalCursorsAndCompactOnlyTheResponse() throws Exception {
+		String ch = "compact-events";
+		var join = store.joinChannel(ch, "owner", null, "codex", null, null, null, false, null);
+		store.joinChannel("compact-other", "owner", null, "codex", null, null, null, false, null);
+		long after = join.state().channel().lastEventSeq();
+		long ordinal = join.state().channel().lastChannelSeq();
+		String body = "A\ud83d\ude03long message";
+		var wait = tools
+				.waitForEvents(ch, after, 10, 1, "MESSAGE_POSTED", true, "owner", false, 3, null, null, null, null)
+				.subscribeAsCompletionStage();
+		var first = store.postMessage(ch, "owner", "CHAT", "subject", body, List.of("owner"));
+		var woke = toolPayload(wait.get(5, TimeUnit.SECONDS));
+		assertEquals(first.seq(), woke.path("lastSeq").asLong());
+		assertEquals(ordinal + 1, woke.path("lastChannelSeq").asLong());
+		assertFalse(woke.path("timedOut").asBoolean());
+		var details = woke.path("events").get(0).path("details");
+		assertFalse(details.has("body"));
+		assertTrue(details.path("bodyOmitted").asBoolean());
+		assertTrue(details.path("bodyTruncated").asBoolean());
+		assertEquals(body.length(), details.path("bodyChars").asInt());
+		assertEquals("A\u2026", details.path("bodyPreview").asString());
+		assertEquals("subject", details.path("subject").asString());
+		store.postMessage("compact-other", "owner", "CHAT", null, "gap", List.of());
+		var second = store.postMessage(ch, "owner", "CHAT", "second", "xyz", List.of());
+		assertTrue(second.seq() > first.seq() + 1);
+		assertEquals(ordinal + 2, second.channelSeq());
+		var poll = mapper.readTree(tools.pollEvents(ch, after, 1, null, false, null, true, 4, null));
+		assertEquals(first.seq(), poll.path("lastSeq").asLong());
+		assertEquals(first.channelSeq(), poll.path("lastChannelSeq").asLong());
+		var item = poll.path("events").get(0);
+		assertEquals(first.channelSeq(), item.path("channelSeq").asLong());
+		assertEquals("A\ud83d\ude03\u2026", item.path("details").path("body").asString());
+		assertTrue(item.path("details").path("bodyTruncated").asBoolean());
+		assertEquals(body, mapper.readTree(tools.pollEvents(ch, first.seq() - 1, 1, null, false, null, null))
+				.path("events").get(0).path("details").get("body").asString());
+
+		for (long cursor : List.of(after, second.seq(), second.seq() + 100)) {
+			var miss = mapper
+					.readTree(tools.pollEvents(ch, cursor, 1, "LOCK_RELEASED", false, null, false, null, null));
+			assertEquals(0, miss.path("count").asInt());
+			assertEquals(Math.max(second.seq(), cursor), miss.path("lastSeq").asLong());
+			assertEquals(second.channelSeq(), miss.path("lastChannelSeq").asLong());
+		}
+		var timeout = toolPayload(
+				tools.waitForEvents(ch, after, 1, 1, "LOCK_RELEASED", false, null, false, 0, null, null, null, null)
+						.await().atMost(Duration.ofSeconds(5)));
+		assertTrue(timeout.path("timedOut").asBoolean());
+		assertEquals(second.seq(), timeout.path("lastSeq").asLong());
+		assertEquals(second.channelSeq(), timeout.path("lastChannelSeq").asLong());
+		assertThrows(ToolCallException.class,
+				() -> tools.waitForEvents(ch, second.seq(), 120, 1, null, false, null, true, -1, null, null, null, null)
+						.await().atMost(Duration.ofSeconds(2)));
+		assertThrows(ToolCallException.class, () -> tools.pollEvents(ch, 0, 1, null, false, null, true, -1, null));
+		assertThrows(ToolCallException.class, () -> tools.getChannelState(ch, null, 1, true, -1, null));
+	}
+
+	@Test
+	void compactModesPreserveRoutingAndLockMarkersWithoutMutatingHistory() {
+		String ch = "compact-locks";
+		store.joinChannel(ch, "owner", null, null, null, null, null, false, null);
+		var message = store.postMessage(ch, "owner", "CHAT", "topic", "abc", List.of("all"));
+		store.acquireLock(ch, "owner", "worktree", null, "write");
+		var original = store.pollEventsWithCursor(ch, message.seq() - 1, 5, Set.of(), null);
+		assertEquals(2, original.events().size());
+		assertEquals(original, TigerTeamEventView.FULL.apply(original));
+		for (var view : List.of(new TigerTeamEventView(true, 0), new TigerTeamEventView(false, null),
+				new TigerTeamEventView(false, 0), new TigerTeamEventView(false, 3), new TigerTeamEventView(true, 1))) {
+			var compact = view.apply(original);
+			assertEquals(compact, view.apply(compact));
+			var event = compact.events().getFirst();
+			assertEquals(message.mentions(), event.mentions());
+			assertEquals(message.channelSeq(), event.channelSeq());
+			var details = event.details();
+			assertEquals(3, details.get("bodyChars"));
+			if (view.includeMessageBodies() && view.maxBodyPreviewChars() == 1) {
+				assertEquals("\u2026", details.get("body"));
+			} else {
+				assertFalse(details.containsKey("body"));
+				assertEquals(true, details.get("bodyOmitted"));
+				if (Integer.valueOf(3).equals(view.maxBodyPreviewChars())) {
+					assertEquals("abc", details.get("bodyPreview"));
+					assertEquals(false, details.get("bodyTruncated"));
+				} else {
+					assertFalse(details.containsKey("bodyPreview"));
+				}
+			}
+			var lock = compact.events().getLast();
+			assertEquals(EventType.LOCK_ACQUIRED, lock.type());
+			assertEquals("LOCK", lock.details().get("kind"));
+			assertEquals("LOCK_ACQUIRED", lock.details().get("eventType"));
+			assertEquals("worktree", lock.details().get("lockKey"));
+		}
+		assertEquals("abc", original.events().getFirst().details().get("body"));
+		assertEquals(original.events().getFirst(), new TigerTeamEventView(true, 3).apply(original).events().getFirst());
+		var state = mapper.readTree(tools.getChannelState(ch, null, 2, false, 1, null));
+		assertEquals(1, state.get("locks").size());
+		assertTrue(state.get("locksAvailable").asBoolean());
+		assertTrue(state.get("recentEvents").get(1).get("details").get("bodyOmitted").asBoolean());
+		assertEquals(original, store.pollEventsWithCursor(ch, message.seq() - 1, 5, Set.of(), null));
+	}
+
+	@Test
+	void lineWindowsKeepTheRevisionSummaryAndUnboundedBytes() {
+		String ch = "line-windows";
+		store.joinChannel(ch, "owner", null, null, null, null, null, false, null);
+		String original = "one\r\ntwo\rthree\n";
+		String doc = "window.md";
+		var summary = store.writeDocument(ch, doc, "owner", original, 0L, "v1", "READ_WRITE", "NONE", Map.of());
+		var full = store.readDocument(ch, doc, "owner", null);
+		assertEquals(original, full.content());
+		assertEquals(summary.sha256(), full.summary().sha256());
+		assertEquals(original.getBytes(StandardCharsets.UTF_8).length, full.summary().sizeBytes());
+		assertWindow(full, original, 3, 3, 1, 3, false, false);
+		store.writeDocument(ch, doc, "owner", "a\nb", 1L, "v2", null, null, Map.of());
+		var historical = mapper.readValue(tools.readDocument(ch, doc, 1L, "owner", 2, 9, null), DocumentSnapshot.class);
+		assertWindow(historical, "two\nthree", 3, 2, 2, 3, true, false);
+		assertEquals(full.summary(), historical.summary());
+		assertEquals(historical, TigerTeamStore.applyLineWindow(historical, 2, 9));
+		assertWindow(store.readDocument(ch, doc, "owner", null, 2, null), "b", 2, 1, 2, 2, true, false);
+		assertWindow(store.readDocument(ch, doc, "owner", null, null, 1), "a", 2, 1, 1, 1, true, true);
+		assertWindow(store.readDocument(ch, doc, "owner", null, 1, 200), "a\nb", 2, 2, 1, 2, false, false);
+		assertWindow(store.readDocument(ch, doc, "owner", null, 3, 4), "", 2, 0, null, null, true, false);
+		assertThrows(IllegalArgumentException.class, () -> store.readDocument(ch, doc, "owner", null, 0, null));
+		assertThrows(IllegalArgumentException.class, () -> store.readDocument(ch, doc, "owner", null, null, -1));
+		assertThrows(ToolCallException.class, () -> tools.readDocument(ch, doc, null, "owner", 2, 1, null));
+		assertThrows(IllegalArgumentException.class, () -> store.readDocument(ch, doc, "owner", 99L, 1, 1));
+		store.joinChannel(ch, "bob", null, null, null, null, null, false, null);
+		assertThrows(SecurityException.class, () -> store.readDocument(ch, doc, "bob", 1L, 1, 1));
+		store.writeDocument(ch, doc, "owner", "", 2L, "empty", null, null, Map.of());
+		assertWindow(store.readDocument(ch, doc, "owner", null), "", 0, 0, null, null, false, false);
+		assertWindow(store.readDocument(ch, doc, "owner", null, 1, 1), "", 0, 0, null, null, false, false);
+	}
+
+	private static void assertWindow(
+		DocumentSnapshot doc, String text, int total, int count, Integer first, Integer last, boolean truncated,
+		boolean more) {
+		assertEquals(text, doc.content());
+		assertEquals(total, doc.totalLines());
+		assertEquals(count, doc.returnedLines());
+		assertEquals(first, doc.startLine());
+		assertEquals(last, doc.endLine());
+		assertEquals(truncated, doc.truncated());
+		assertEquals(more, doc.hasMoreLines());
+	}
+
+	@Test
+	void joinAndStateRespectRecentEventLimits() {
+		String ch = "history-size";
+		var conn = activityConnection("history-size-test");
+		var initial = toolPayload(tools.joinChannel(ch, "owner", null, null, null, null, null, null, null, false, null,
+				null, null, null, null, 0, conn, null));
+		assertTrue(initial.path("state").get("recentEvents").isEmpty());
+		assertFalse(initial.get("workerLoopHint").asString().isBlank());
+		for (int i = 0; i < 201; i++) {
+			store.postMessage(ch, "owner", "CHAT", "message", "post-" + i, List.of());
+		}
+		for (int requested : List.of(-1, 0, 1, 5, 200, 300)) {
+			int expected = Math.clamp(requested, 0, 200);
+			var rejoined = toolPayload(tools.joinChannel(ch, "owner", null, null, null, null, null, null, null, false,
+					null, null, null, null, null, requested, conn, null));
+			var state = mapper.readTree(tools.getChannelState(ch, null, requested, conn));
+			assertEquals(expected, state.get("recentEvents").size());
+			assertEquals(state.get("recentEvents"), rejoined.get("state").get("recentEvents"));
+			if (expected > 0) {
+				assertEquals(state.path("channel").get("lastEventSeq").asLong(),
+						state.get("recentEvents").get(expected - 1).get("seq").asLong());
+			}
+		}
+		assertEquals(25, mapper.readTree(tools.getChannelState(ch, null, null, conn)).get("recentEvents").size());
+		assertEquals(20, toolPayload(tools.joinChannel(ch, "owner", null, null, null, null, null, null, null, false,
+				null, null, null, conn, null)).get("state").get("recentEvents").size());
+	}
+
+	private record OldEvent(long seq, String channel) {
+	}
+
+	private record OldSummary(String name, long lastEventSeq) {
+	}
+
+	private record OldPoll(List<OldEvent> events, long scannedThroughSeq) {
+	}
+
+	private record OldDocument(String content) {
+	}
+
+	@Test
+	void boxedPayloadFieldsAreOptionalOnTheWire() {
+		var ch = "old-payload";
+		var join = store.joinChannel(ch, "owner", null, null, null, null, null, false, null);
+		store.acquireLock(ch, "owner", "docs", null, null);
+		var poll = store.pollEventsWithCursor(ch, 0, 10, Set.of(EventType.LOCK_ACQUIRED), null);
+		var doc = store.readDocument(ch, "PLAN.md", "owner", null);
+		var summary = join.state().channel();
+		var event = poll.events().getFirst();
+		assertEquals(event.seq(), mapper.convertValue(poll, OldPoll.class).events().getFirst().seq());
+		assertEquals(ch, mapper.convertValue(summary, OldSummary.class).name());
+		assertEquals(doc.content(), mapper.convertValue(doc, OldDocument.class).content());
+		var wirePoll = (tools.jackson.databind.node.ObjectNode) mapper.valueToTree(poll);
+		var wireEvent = (tools.jackson.databind.node.ObjectNode) wirePoll.get("events").get(0);
+		wireEvent.put("type", "MESSAGE_POSTED");
+		var wireSummary = (tools.jackson.databind.node.ObjectNode) mapper.valueToTree(summary);
+		var wireDoc = (tools.jackson.databind.node.ObjectNode) mapper.valueToTree(doc);
+		for (boolean explicitNull : List.of(false, true)) {
+			if (explicitNull) {
+				wireEvent.putNull("channelSeq");
+				wirePoll.putNull("scannedThroughChannelSeq");
+				wireSummary.putNull("lastChannelSeq");
+			} else {
+				wireEvent.remove("channelSeq");
+				wirePoll.remove("scannedThroughChannelSeq");
+				wireSummary.remove("lastChannelSeq");
+			}
+			for (var key : List.of("totalLines", "returnedLines", "startLine", "endLine", "truncated",
+					"hasMoreLines")) {
+				if (explicitNull)
+					wireDoc.putNull(key);
+				else
+					wireDoc.remove(key);
+			}
+			var legacy = mapper.treeToValue(wirePoll, TigerTeamModel.PollResult.class);
+			assertEquals(0L, legacy.scannedThroughChannelSeq());
+			assertEquals(0L, legacy.events().getFirst().channelSeq());
+			assertEquals(EventType.LOCK_ACQUIRED, legacy.events().getFirst().type());
+			assertEquals(0L, mapper.treeToValue(wireSummary, TigerTeamModel.ChannelSummary.class).lastChannelSeq());
+			var old = mapper.treeToValue(wireDoc, DocumentSnapshot.class);
+			assertEquals(null, old.totalLines());
+			assertFalse(old.hasMoreLines());
+			assertFalse(old.truncated());
+			assertEquals(doc, TigerTeamStore.applyLineWindow(old, null, null));
+		}
+	}
+
 	private record LegacyRef(String channel, String agentId, boolean persistentSession) {
 	}
 

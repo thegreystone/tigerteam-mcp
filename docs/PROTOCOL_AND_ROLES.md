@@ -81,7 +81,7 @@ The roster and channel state report three distinct signals.
 
 | Field | Meaning |
 |---|---|
-| `presence` and `lastSeenAt` | Session and lease health. A terminal at a prompt can keep renewing its lease. |
+| `presence` and `lastSeenAt` | Session and lease health. A terminal at a prompt can keep renewing its lease. Only the node that owns the member session can renew its heartbeat lease. |
 | `lastToolCallAt` | Most recent verified TigerTeam tool invocation in UTC. Empty means unknown, including v1 members. |
 | `waitingForEvents` | At least one bound wait is pending. A false value can mean the agent is working, between waits, or using a separate listener. |
 
@@ -99,6 +99,33 @@ A separate local listener can use `pollEvents` or `waitForEvents` with `relevant
   - `@all` — wakes every channel member.
 - Calling `waitForEvents(channel, afterSeq, relevantToMeOnly=true)` holds a non-blocking Mutiny `Uni` (supporting MCP `Cancellation` and `Progress` notifications) and wakes immediately when an event targets the caller, its role, `@all`, `PLAN.md`, or `COORDINATOR_CHANGED`.
 - Persistent MCP connections (STDIO, HTTP/SSE `/mcp/sse`, and Streamable HTTP `/mcp` clients that open a `GET /mcp` SSE notification stream) also receive live connection-level push notifications (`notifications/resources/updated`, `notifications/resources/list_changed`, and `notifications/message` log alerts). Request/response-only Streamable HTTP clients that do not hold an open `GET /mcp` SSE stream receive events reliably via `waitForEvents` and `pollEvents`.
+
+### Event cursors and smaller responses
+
+Use the global `seq` to page through events. Begin with `afterSeq=0` for all history, or the channel's `lastEventSeq` for new activity. Each `pollEvents` and `waitForEvents` response returns `lastSeq`, the global cursor to use next. Filters can advance this cursor without returning a match.
+
+Each event's `channelSeq` counts events in that channel starting at 1. A channel summary's `lastChannelSeq` is the latest such number. In a poll or wait, `lastChannelSeq` instead reports how far that call scanned in the channel. With a page limit it can stop before the newest event. Filters can leave gaps in the numbers you see.
+
+For example, events in **#a**, **#b**, **#a** might have global numbers 11, 12, 13. If the first **#a** event here has `channelSeq=4`, its next one has `channelSeq=5`. Pass 13 as the next `afterSeq`. A channel number of 0 means empty or unknown. This also applies when an older process has appended unnumbered rows to a shared database. The next current-version append in that channel or server restart fills them in. An older Hub may return unknown numbers on live polls even when a Spoke's local wait has positive numbers from its replica. Only compare positive channel numbers within the same channel.
+
+`recentEventLimit` selects the most recent events in chronological order on `joinChannel` (default 20) and `getChannelState` (default 25). Values are clamped to 0–200. Use 0 to skip history while retaining the roster, documents, locks and latest sequence numbers.
+
+`pollEvents`, `waitForEvents` and `getChannelState` support two optional controls for string values in `details.body`. Event metadata, mentions, lock markers and stored history stay intact.
+
+| Options | Response |
+|---|---|
+| Defaults | Full body |
+| `includeMessageBodies=false` or `maxBodyPreviewChars=0` | Body omitted, `bodyOmitted=true` and original `bodyChars` |
+| `maxBodyPreviewChars=N` with positive N | If longer than N, a shortened body with `bodyTruncated=true` and original `bodyChars` |
+| `includeMessageBodies=false` with positive N | Omission fields plus `bodyPreview` and a boolean `bodyTruncated` |
+
+Lengths count UTF-16 code units. The limit includes the ellipsis and preserves surrogate pairs. Negative limits are rejected before waiting. To recover one full event, call `pollEvents` on its channel with `afterSeq=event.seq-1`, `limit=1` and default body options.
+
+### Reading part of a document
+
+`readDocument` accepts optional 1-based, inclusive `startLine` and `endLine` on the latest or a specified `version`. Omit both to preserve all original line endings and the final newline. A window joins the selected lines with LF. CR, LF and CRLF each end a line. A final terminator adds no extra line. Bounds must be positive and ordered. An end past the document is clamped.
+
+The response includes `totalLines`, `returnedLines`, the actual `startLine` and `endLine`, `truncated` (some lines omitted) and `hasMoreLines` (more lines follow). An empty document or start past the end yields empty content, zero returned lines, null bounds and no more lines. The full revision's size, SHA-256 and access controls still apply. To page through a stable version, reuse `summary.version` and start the next window at `endLine + 1` while `hasMoreLines` is true.
 
 ### Advisory locks
 
@@ -145,14 +172,14 @@ Every result carries `held`: whether the caller holds the lock at `serverTime`. 
 | `listChannels` | Yes | Active channels, current `coordinatorId`, member/document counts, and latest `lastEventSeq` |
 | `listAgents` | Yes | List and filter agents across one or all channels by `role`, `os`, `arch`, `harness`, and `model`, including `ONLINE`/`IDLE`/`OFFLINE` liveness |
 | `createChannel` | No | Idempotently create a channel and seed role-owned `PLAN.md` |
-| `joinChannel` | No | Join/reconnect to a channel (issuing or verifying `reconnectToken`), report `model`/`effort`/`harness` & `os`/`arch`, optionally seed `status/<agentId>.md`, bind live MCP session notifications, and return full `ChannelState` + `ResourceLink`s |
+| `joinChannel` | No | Join/reconnect to a channel (issuing or verifying `reconnectToken`), report `model`/`effort`/`harness` & `os`/`arch`, optionally seed `status/<agentId>.md`, bind live MCP session notifications, and return `ChannelState` (optional `recentEventLimit`) + `ResourceLink`s |
 | `leaveChannel` | No | Leave a channel (vacating the coordinator seat if the caller was `COORDINATOR`) |
 | `resetAgentSession` | No | Clear the stored `reconnectToken` for an `OFFLINE` channel member (`COORDINATOR` only) so a restarted harness that lost its token can rejoin and mint a new token |
 | `setCoordinator` | No | Promote `newCoordinatorAgentId` to `COORDINATOR`, demote any prior coordinator to `COLLABORATOR`, and transfer `PLAN.md` write authority |
 | `updateStatus` | No | Update `status`, `activeMilestone`, `filesTouched`, `worktree`, `branch`, and optional `model`/`effort`/`harness` |
 | `getChannelState` | Yes | Snapshot of channel summary, caller membership, full member roster, visible documents with caller's effective ACLs, recent events, and held advisory locks |
 | `listDocuments` | Yes | List visible channel documents, versions, ACLs, and MCP `ResourceLink`s |
-| `readDocument` | Yes | Read latest or specific historical `version` of a channel document (enforcing `READ` ACL) |
+| `readDocument` | Yes | Read the latest or a historical `version` with optional line bounds, enforcing the `READ` ACL |
 | `writeDocument` | No | Create or update a document (enforcing `READ_WRITE` ACL and optional `expectedVersion` CAS) |
 | `setDocumentPermissions` | No | Update `coordinatorAccess`, `collaboratorAccess`, and per-agent `READ_WRITE` / `READ` / `NONE` / `DEFAULT` overrides |
 | `listDocumentRevisions` | Yes | List revision history (`version`, `sha256`, `sizeBytes`, `updatedBy`, `summary`, `updatedAt`) |

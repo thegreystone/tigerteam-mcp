@@ -522,6 +522,21 @@ class TigerTeamLockTest {
 		assertSame3LockEvents(
 				mapper.convertValue(mapper.readTree(poll.asString()).get("result"), PollResult.class).events());
 
+		// A Hub should shrink the response before it crosses the wire, without dropping the lock marker.
+		Response compact = signedLoopbackRpc(secret, Map.of("op", "pollEventsWithCursor", "args", Map.of("channel", ch,
+				"typeFilter", List.of("LOCK_ACQUIRED"), "includeMessageBodies", false, "maxBodyPreviewChars", 4)));
+		assertEquals(200, compact.statusCode(), compact.asString());
+		JsonNode compactEvent = mapper.readTree(compact.asString()).get("result").get("events").get(0);
+		assertTrue(compactEvent.get("channelSeq").asLong() > 0);
+		assertEquals("MESSAGE_POSTED", compactEvent.get("type").asString());
+		assertEquals("LOCK_ACQUIRED", compactEvent.get("details").get("eventType").asString());
+		assertFalse(compactEvent.get("details").has("body"));
+		assertEquals(4, compactEvent.get("details").get("bodyPreview").asString().length());
+		Response listPoll = signedLoopbackRpc(secret, Map.of("op", "pollEvents", "args", Map.of("channel", ch,
+				"typeFilter", List.of("LOCK_ACQUIRED"), "includeMessageBodies", false, "maxBodyPreviewChars", 4)));
+		assertEquals(200, listPoll.statusCode(), listPoll.asString());
+		assertEquals(compactEvent, mapper.readTree(listPoll.asString()).get("result").get(0));
+
 		// Nested events: ChannelState from setCoordinator and JoinResult from joinChannel.
 		Response handoff = signedLoopbackRpc(secret, Map.of("op", "setCoordinator", "args", Map.of("channel", ch,
 				"newCoordinatorId", "coord", "actorId", "coord", "agentToken", coordToken, "reason", "transport")));
@@ -893,7 +908,14 @@ class TigerTeamLockTest {
 	@Test
 	void aProtocol1HubIsReportedAsHavingNoLocksAndOtherErrorsStayErrors() throws Exception {
 		String ch = "lock-legacy-hub-ch";
-		store.joinChannel(ch, "coord", "Coord", "agy", null, null, "COORDINATOR", false, null);
+		var join = store.joinChannel(ch, "coord", "Coord", "agy", null, null, "COORDINATOR", false, null);
+		for (int i = 0; i < 20; i++) {
+			store.postMessage(ch, "coord", "CHAT", "legacy", "older message " + i, List.of());
+		}
+		ChannelState oldState = store.getChannelState(ch, "coord", 20);
+		var oldJoin = new JoinResult(false, join.member(), oldState, null);
+		var oldDoc = Map.of("content", "one\r\ntwo\nthree", "summary",
+				store.readDocument(ch, "PLAN.md", "coord", null).summary());
 		String secret = cluster.effectiveLoopbackClusterSecret();
 		String now = Instant.now().toString();
 		ClusterSnapshot baseline = store.exportClusterSnapshot("base", 1L);
@@ -932,14 +954,26 @@ class TigerTeamLockTest {
 			JsonNode request = mapper.readTree(ex.getRequestBody().readAllBytes());
 			String op = request.path("op").asString("");
 			seenOps.add(op);
-			if ("pollEventsWithCursor".equals(op)) {
+			// The old Hub ignores all preview options, clamps state history to at least one
+			// and always supplies 20 entries on join. No line window metadata is returned.
+			if ("joinChannel".equals(op) || "getChannelState".equals(op) || "readDocument".equals(op)) {
+				Object result = switch (op) {
+				case "joinChannel" -> oldJoin;
+				case "getChannelState" -> store.getChannelState(ch, "coord",
+						Math.max(1, request.path("args").path("recentEventLimit").asInt()));
+				default -> oldDoc;
+				};
+				respond(ex, 200, mapper.writeValueAsString(Map.of("ok", true, "result", result)), hubProtocol.get());
+			} else if ("pollEventsWithCursor".equals(op)) {
 				if (request.path("args").path("typeFilter").toString().contains("LOCK_")) {
 					respond(ex, 400,
 							error("IllegalArgumentException",
 									"No enum constant se.hirt.mcp.tigerteam.TigerTeamModel.EventType.LOCK_RELEASED"),
 							hubProtocol.get());
 				} else {
-					respond(ex, 200, "{\"ok\":true,\"result\":{\"events\":[],\"scannedThroughSeq\":7}}",
+					respond(ex, 200,
+							mapper.writeValueAsString(Map.of("ok", true, "result",
+									Map.of("events", oldState.recentEvents(), "scannedThroughSeq", 7))),
 							hubProtocol.get());
 				}
 			} else if ("postMessage".equals(op)) {
@@ -958,6 +992,26 @@ class TigerTeamLockTest {
 		try {
 			cluster.becomeSpoke("legacy-hub", hubUrl, hubEpoch);
 			assertEquals(ClusterMode.SPOKE, cluster.getClusterStatus().mode());
+
+			for (int limit : List.of(0, 1, 5)) {
+				var joined = cluster.joinChannel(ch, "coord", "Coord", "agy", null, null, null, null, null, null, null,
+						null, null, false, null, null, false, join.reconnectToken(), null, null, limit);
+				assertEquals(oldState.recentEvents().subList(20 - limit, 20), joined.state().recentEvents());
+				assertFalse(joined.workerLoopHint().isBlank());
+				var trimmed = cluster.getChannelState(ch, null, limit, new TigerTeamEventView(false, 2));
+				assertEquals(limit, trimmed.recentEvents().size());
+				for (var event : trimmed.recentEvents()) {
+					assertFalse(event.details().containsKey("body"));
+					assertEquals(true, event.details().get("bodyOmitted"));
+				}
+			}
+			var compact = cluster.pollEventsWithCursor(ch, 0, 50, Set.of(), null, new TigerTeamEventView(false, null));
+			assertEquals(0L, compact.scannedThroughChannelSeq());
+			assertTrue(compact.events().getFirst().details().containsKey("bodyOmitted"));
+			var slice = cluster.readDocument(ch, "PLAN.md", null, null, 2, 2);
+			assertEquals("two", slice.content());
+			assertEquals(3, slice.totalLines());
+			assertTrue(slice.hasMoreLines());
 
 			// Lock calls fail with advice the caller can act on.
 			IllegalStateException noLocks = assertThrows(IllegalStateException.class,

@@ -207,7 +207,15 @@ public final class TigerTeamModel {
 
 	@RegisterForReflection
 	public record ChannelSummary(String name, String description, String coordinatorId, int memberCount,
-			int documentCount, long lastEventSeq, String createdAt, String updatedAt) {
+			int documentCount, long lastEventSeq, String createdAt, String updatedAt, Long lastChannelSeq) {
+		public ChannelSummary {
+			lastChannelSeq = lastChannelSeq == null ? 0L : Math.max(0L, lastChannelSeq);
+		}
+
+		public ChannelSummary(String name, String description, String coordinatorId, int memberCount, int documentCount,
+				long lastEventSeq, String createdAt, String updatedAt) {
+			this(name, description, coordinatorId, memberCount, documentCount, lastEventSeq, createdAt, updatedAt, 0L);
+		}
 	}
 
 	@RegisterForReflection
@@ -376,7 +384,18 @@ public final class TigerTeamModel {
 	}
 
 	@RegisterForReflection
-	public record DocumentSnapshot(DocumentSummary summary, String content) {
+	public record DocumentSnapshot(DocumentSummary summary, String content, Integer totalLines, Integer returnedLines,
+			Integer startLine, Integer endLine, Boolean truncated, Boolean hasMoreLines) {
+		public DocumentSnapshot {
+			content = content == null ? "" : content;
+			// A missing totalLines identifies an unsliced response from an older Hub.
+			truncated = Boolean.TRUE.equals(truncated);
+			hasMoreLines = Boolean.TRUE.equals(hasMoreLines);
+		}
+
+		public DocumentSnapshot(DocumentSummary summary, String content) {
+			this(summary, content, null, null, null, null, false, false);
+		}
 	}
 
 	@RegisterForReflection
@@ -386,7 +405,12 @@ public final class TigerTeamModel {
 
 	@RegisterForReflection
 	public record ChannelEvent(long seq, String channel, EventType type, String actorId, String targetId,
-			String summary, Map<String, Object> details, List<String> mentions, String createdAt) {
+			String summary, Map<String, Object> details, List<String> mentions, String createdAt, Long channelSeq) {
+
+		public ChannelEvent(long seq, String channel, EventType type, String actorId, String targetId, String summary,
+				Map<String, Object> details, List<String> mentions, String createdAt) {
+			this(seq, channel, type, actorId, targetId, summary, details, mentions, createdAt, 0L);
+		}
 
 		public ChannelEvent {
 			// A lock event is stored and sent as MESSAGE_POSTED. Restore its type wherever one is built: SQLite
@@ -399,6 +423,7 @@ public final class TigerTeamModel {
 					type = EventType.LOCK_RELEASED;
 				}
 			}
+			channelSeq = channelSeq == null ? 0L : Math.max(0L, channelSeq);
 		}
 	}
 
@@ -485,7 +510,14 @@ public final class TigerTeamModel {
 	}
 
 	@RegisterForReflection
-	public record PollResult(List<ChannelEvent> events, long scannedThroughSeq) {
+	public record PollResult(List<ChannelEvent> events, long scannedThroughSeq, Long scannedThroughChannelSeq) {
+		public PollResult {
+			scannedThroughChannelSeq = scannedThroughChannelSeq == null ? 0L : Math.max(0L, scannedThroughChannelSeq);
+		}
+
+		public PollResult(List<ChannelEvent> events, long scannedThroughSeq) {
+			this(events, scannedThroughSeq, 0L);
+		}
 	}
 
 	@RegisterForReflection

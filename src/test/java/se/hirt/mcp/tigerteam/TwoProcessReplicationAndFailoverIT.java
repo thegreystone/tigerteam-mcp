@@ -335,9 +335,23 @@ class TwoProcessReplicationAndFailoverIT {
 
 			// Lock events cross the cluster wire as MESSAGE_POSTED and reach the agent under their own type.
 			JsonNode lockEvents = callMcpTool(survivingSpokeUrl, survivingSpokeSession, 24, "pollEvents",
-					Map.of("channel", "live-failover", "afterSeq", 0, "eventTypes", "LOCK_ACQUIRED,LOCK_RELEASED"));
+					Map.of("channel", "live-failover", "afterSeq", 0, "eventTypes", "LOCK_ACQUIRED,LOCK_RELEASED",
+							"includeMessageBodies", false, "maxBodyPreviewChars", 8));
 			assertEquals(1, lockEvents.path("events").size(), "Expected one lock event: " + lockEvents);
 			assertEquals("LOCK_ACQUIRED", lockEvents.path("events").get(0).path("type").asString());
+			JsonNode lockEvent = lockEvents.get("events").get(0);
+			assertTrue(lockEvent.get("channelSeq").asLong() > 0);
+			assertTrue(lockEvents.get("lastChannelSeq").asLong() >= lockEvent.get("channelSeq").asLong());
+			assertFalse(lockEvent.get("details").has("body"));
+			assertEquals(8, lockEvent.get("details").get("bodyPreview").asString().length());
+			var noHistory = callMcpTool(survivingSpokeUrl, survivingSpokeSession, 27, "getChannelState",
+					Map.of("channel", "live-failover", "recentEventLimit", 0));
+			assertTrue(noHistory.get("recentEvents").isEmpty());
+			assertEquals(1, noHistory.get("locks").size());
+			var window = callMcpTool(survivingSpokeUrl, survivingSpokeSession, 28, "readDocument",
+					Map.of("channel", "live-failover", "docName", "PLAN.md", "startLine", 1, "endLine", 1));
+			assertEquals(1, window.get("returnedLines").asInt());
+			assertFalse(window.get("content").asString().contains("\n"));
 
 			JsonNode releasedAfterFailover = callMcpTool(survivingSpokeUrl, survivingSpokeSession, 25, "releaseLock",
 					Map.of("channel", "live-failover", "lockKey", "build:shared"));

@@ -191,6 +191,31 @@ class NativeImageSanityIT {
 			assertTrue(pollResp.contains("MESSAGE_POSTED") && pollResp.contains("Native smoke wave ready"),
 					"Expected MESSAGE_POSTED in pollEvents response: " + pollResp);
 
+			sendLine(stdin,
+					"{\"jsonrpc\":\"2.0\",\"id\":30,\"method\":\"tools/call\",\"params\":{"
+							+ "\"name\":\"readDocument\",\"arguments\":{\"channel\":\"native-smoke\","
+							+ "\"docName\":\"PLAN.md\",\"startLine\":2,\"endLine\":2}}}");
+			JsonNode slice = toolJson(readResponse(stdout, 30, 10_000), "readDocument");
+			assertEquals("Verified end-to-end.", slice.get("content").asString());
+			assertEquals(2, slice.get("totalLines").asInt());
+			assertEquals(1, slice.get("returnedLines").asInt());
+			assertTrue(slice.get("truncated").asBoolean());
+			for (int id : new int[] {31, 32}) {
+				String tool = id == 31 ? "pollEvents" : "waitForEvents";
+				sendLine(stdin,
+						"{\"jsonrpc\":\"2.0\",\"id\":" + id + ",\"method\":\"tools/call\",\"params\":{" + "\"name\":\""
+								+ tool + "\",\"arguments\":{\"channel\":\"native-smoke\","
+								+ "\"afterSeq\":0,\"eventTypes\":\"MESSAGE_POSTED\",\"includeMessageBodies\":false,"
+								+ "\"maxBodyPreviewChars\":4}}}");
+				JsonNode result = toolJson(readResponse(stdout, id, 10_000), tool);
+				JsonNode message = result.get("events").get(0);
+				assertTrue(message.get("channelSeq").asLong() > 0);
+				assertTrue(result.get("lastChannelSeq").asLong() >= message.get("channelSeq").asLong());
+				assertTrue(message.get("details").get("bodyOmitted").asBoolean());
+				assertFalse(message.get("details").has("body"));
+				assertEquals("Nat\u2026", message.get("details").get("bodyPreview").asString());
+			}
+
 			// 6b. Advisory locks: lock records through native reflection, the lock table, typed lock events
 			sendLine(stdin,
 					"{\"jsonrpc\":\"2.0\",\"id\":20,\"method\":\"tools/call\",\"params\":{"

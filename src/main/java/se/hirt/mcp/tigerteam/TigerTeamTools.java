@@ -75,6 +75,7 @@ import java.util.Set;
  */
 @ApplicationScoped
 public class TigerTeamTools {
+	private static final String EVENT_HELP = " Only global seq is a cursor. A positive channelSeq or lastChannelSeq counts events in one channel. Zero means empty or unknown on a legacy Hub. To fetch a full body, call pollEvents(channel, afterSeq=event.seq-1, limit=1) with default options.";
 
 	@Inject
 	TigerTeamClusterService cluster;
@@ -144,7 +145,7 @@ public class TigerTeamTools {
 		}
 	}
 
-	@Tool(description = "Lists all active collaboration channels, their current coordinator, member/document counts, and latest event sequence.", annotations = @Tool.Annotations(readOnlyHint = true, destructiveHint = false, idempotentHint = true))
+	@Tool(description = "Lists all active collaboration channels, their current coordinator, member/document counts, and global lastEventSeq for paging. lastChannelSeq counts events within each channel. Zero means empty or unknown on a legacy Hub.", annotations = @Tool.Annotations(readOnlyHint = true, destructiveHint = false, idempotentHint = true))
 	public String listChannels(McpConnection connection) {
 		eventHub.recordGlobalToolCall(connection, null);
 		try {
@@ -253,7 +254,15 @@ public class TigerTeamTools {
 				createStatusDoc, channelDescription, os, arch, reconnectToken, null, connection, mcpLog);
 	}
 
-	@Tool(description = "Joins (or reconnects to) a named channel as an agent. Creates the channel automatically if absent, assigns COORDINATOR to the initial founder (or COLLABORATOR when a coordinator already exists), records the agent's model, effort, harness, agentVersion, mcpProtocolVersion, hosting TigerTeam serverVersion and cluster protocolVersion, and OS/CPU architecture (auto-detected locally when omitted), optionally provisions a single-writer status/<agentId>.md document, binds live MCP push notifications to this connection, and returns full channel state, latest eventSeq, and a secret reconnectToken for resuming the identity from future sessions.", annotations = @Tool.Annotations(readOnlyHint = false, destructiveHint = false, idempotentHint = true))
+	public ToolResponse joinChannel(
+		String channel, String agentId, String displayName, String harness, String model, String effort,
+		String worktree, String branch, String requestedRole, Boolean createStatusDoc, String channelDescription,
+		String os, String arch, String reconnectToken, String agentVersion, McpConnection connection, McpLog mcpLog) {
+		return joinChannel(channel, agentId, displayName, harness, model, effort, worktree, branch, requestedRole,
+				createStatusDoc, channelDescription, os, arch, reconnectToken, agentVersion, 20, connection, mcpLog);
+	}
+
+	@Tool(description = "Joins (or reconnects to) a named channel as an agent. Creates the channel automatically if absent, assigns COORDINATOR to the initial founder (or COLLABORATOR when a coordinator already exists), records the agent's model, effort, harness, agentVersion, mcpProtocolVersion, hosting TigerTeam serverVersion and cluster protocolVersion, and OS/CPU architecture (auto-detected locally when omitted), optionally provisions a single-writer status/<agentId>.md document, binds live MCP push notifications to this connection, and returns channel state, global lastEventSeq, and a secret reconnectToken for resuming the identity from future sessions.", annotations = @Tool.Annotations(readOnlyHint = false, destructiveHint = false, idempotentHint = true))
 	public ToolResponse joinChannel(
 		@ToolArg(description = "Channel name to join (e.g. 'diskspace')")
 		String channel,
@@ -284,7 +293,9 @@ public class TigerTeamTools {
 		@ToolArg(description = "Secret reconnectToken returned on initial join (required when resuming an existing agentId from a new MCP session; auto-supplied when re-calling on the same session)", required = false)
 		String reconnectToken,
 		@ToolArg(description = "Agent/harness version (e.g. '1.19.0', '0.118.0'); auto-detected from MCP initialize clientInfo.version or environment when omitted", required = false)
-		String agentVersion, McpConnection connection, McpLog mcpLog) {
+		String agentVersion,
+		@ToolArg(description = "Recent events in the returned state (0..200, default 20). Use 0 to skip history.", required = false, defaultValue = "20")
+		Integer recentEventLimit, McpConnection connection, McpLog mcpLog) {
 		try {
 			boolean makeStatus = createStatusDoc == null || createStatusDoc;
 			boolean persistentSession = connection != null && connection.id() != null && !connection.isTransient();
@@ -301,7 +312,8 @@ public class TigerTeamTools {
 			JoinResult res = cluster.joinChannel(channel, agentId, displayName, effectiveHarness, model, effort, os,
 					arch, checkout.explicitWorktree(), checkout.explicitBranch(), checkout.autoWorktree(),
 					checkout.autoBranch(), requestedRole, makeStatus, channelDescription, cluster.nodeId(),
-					persistentSession, effectiveToken, effectiveAgentVersion, effectiveMcpProtocol);
+					persistentSession, effectiveToken, effectiveAgentVersion, effectiveMcpProtocol,
+					recentEventLimit == null ? 20 : recentEventLimit);
 			eventHub.bindSession(connection, mcpLog, res.member().channel(), res.member().agentId(),
 					res.reconnectToken());
 			eventHub.recordToolCall(connection, channel, res.member().agentId());
@@ -497,19 +509,29 @@ public class TigerTeamTools {
 		}
 	}
 
-	@Tool(description = "Reads the full state of a channel: coordinator, member roster, visible documents with caller's effective READ/READ_WRITE permissions, and recent events with latest eventSeq.", annotations = @Tool.Annotations(readOnlyHint = true, destructiveHint = false, idempotentHint = true))
+	public String getChannelState(String channel, String agentId, Integer recentEventLimit, McpConnection connection) {
+		return getChannelState(channel, agentId, recentEventLimit, true, null, connection);
+	}
+
+	@Tool(description = "Returns the coordinator, roster, locks, visible documents with effective permissions, and recent events with global lastEventSeq."
+			+ EVENT_HELP, annotations = @Tool.Annotations(readOnlyHint = true, destructiveHint = false, idempotentHint = true))
 	public String getChannelState(
 		@ToolArg(description = "Channel name")
 		String channel,
 		@ToolArg(description = "Viewer agentId for computing effective document permissions (optional if bound via joinChannel)", required = false)
 		String agentId,
-		@ToolArg(description = "Number of recent events to include (1..200, default 25)", required = false, defaultValue = "25")
-		Integer recentEventLimit, McpConnection connection) {
+		@ToolArg(description = "Number of recent events to include (0..200, default 25). Use 0 to skip history.", required = false, defaultValue = "25")
+		Integer recentEventLimit,
+		@ToolArg(description = "Include details.body (default true). False omits it and optionally returns a preview.", required = false, defaultValue = "true")
+		Boolean includeMessageBodies,
+		@ToolArg(description = "Optional body or preview length including the ellipsis. Zero omits bodies. Omit for full length.", required = false)
+		Integer maxBodyPreviewChars, McpConnection connection) {
 		try {
 			String viewer = eventHub.resolveViewerId(agentId, connection, channel);
 			eventHub.recordToolCall(connection, channel, viewer);
 			int limit = recentEventLimit != null ? recentEventLimit : 25;
-			return toJson(cluster.getChannelState(channel, viewer, limit));
+			return toJson(cluster.getChannelState(channel, viewer, limit,
+					new TigerTeamEventView(!Boolean.FALSE.equals(includeMessageBodies), maxBodyPreviewChars)));
 		} catch (Exception e) {
 			throw failure("getChannelState failed", e);
 		}
@@ -538,7 +560,11 @@ public class TigerTeamTools {
 		}
 	}
 
-	@Tool(description = "Reads a channel document (such as 'PLAN.md', 'interfaces.md', or 'status/claude.md'), optionally at a specific historical version. Enforces role and per-agent READ permissions.", annotations = @Tool.Annotations(readOnlyHint = true, destructiveHint = false, idempotentHint = true))
+	public String readDocument(String channel, String docName, Long version, String agentId, McpConnection connection) {
+		return readDocument(channel, docName, version, agentId, null, null, connection);
+	}
+
+	@Tool(description = "Reads a channel document (such as 'PLAN.md', 'interfaces.md', or 'status/claude.md'), optionally at a specific historical version. Enforces role and per-agent READ permissions. Optional inclusive line bounds return LF-separated lines. Size and sha256 describe the full revision. Omit both bounds to preserve line endings.", annotations = @Tool.Annotations(readOnlyHint = true, destructiveHint = false, idempotentHint = true))
 	public String readDocument(
 		@ToolArg(description = "Channel name")
 		String channel,
@@ -547,11 +573,15 @@ public class TigerTeamTools {
 		@ToolArg(description = "Optional historical version number (omit for latest)", required = false)
 		Long version,
 		@ToolArg(description = "Viewer agentId (optional if bound via joinChannel)", required = false)
-		String agentId, McpConnection connection) {
+		String agentId,
+		@ToolArg(description = "First line to return, counting from 1 (inclusive)", required = false)
+		Integer startLine,
+		@ToolArg(description = "Last line to return, counting from 1 (inclusive)", required = false)
+		Integer endLine, McpConnection connection) {
 		try {
 			String viewer = eventHub.resolveViewerId(agentId, connection, channel);
 			eventHub.recordToolCall(connection, channel, viewer);
-			DocumentSnapshot snap = cluster.readDocument(channel, docName, viewer, version);
+			DocumentSnapshot snap = cluster.readDocument(channel, docName, viewer, version, startLine, endLine);
 			return toJson(snap);
 		} catch (Exception e) {
 			throw failure("readDocument failed", e);
@@ -793,7 +823,14 @@ public class TigerTeamTools {
 		return new EventAudience(filtered ? viewer : null, eventHub.recordToolCall(connection, channel, viewer));
 	}
 
-	@Tool(description = "Polls channel events strictly after 'afterSeq' without waiting. Returns events in ascending sequence order along with 'lastSeq' to pass into the next pollEvents or waitForEvents call.", annotations = @Tool.Annotations(readOnlyHint = true, destructiveHint = false, idempotentHint = true))
+	public String pollEvents(
+		String channel, long afterSeq, Integer limit, String eventTypes, Boolean relevantToMeOnly, String agentId,
+		McpConnection connection) {
+		return pollEvents(channel, afterSeq, limit, eventTypes, relevantToMeOnly, agentId, true, null, connection);
+	}
+
+	@Tool(description = "Polls channel events strictly after 'afterSeq' without waiting. Returns events in ascending sequence order along with 'lastSeq' to pass into the next pollEvents or waitForEvents call."
+			+ EVENT_HELP, annotations = @Tool.Annotations(readOnlyHint = true, destructiveHint = false, idempotentHint = true))
 	public String pollEvents(
 		@ToolArg(description = "Channel name")
 		String channel,
@@ -806,27 +843,42 @@ public class TigerTeamTools {
 		@ToolArg(description = "If true, only return events mentioning this agent, @all, its role, PLAN.md updates, or coordinator changes (default false)", required = false, defaultValue = "false")
 		Boolean relevantToMeOnly,
 		@ToolArg(description = "Agent to filter for when relevantToMeOnly=true. Unbound listeners may filter without joining.", required = false)
-		String agentId, McpConnection connection) {
+		String agentId,
+		@ToolArg(description = "Include details.body (default true). False omits it and optionally returns a preview.", required = false, defaultValue = "true")
+		Boolean includeMessageBodies,
+		@ToolArg(description = "Optional body or preview length including the ellipsis. Zero omits bodies. Omit for full length.", required = false)
+		Integer maxBodyPreviewChars, McpConnection connection) {
 		try {
 			Set<EventType> types = parseEventTypes(eventTypes);
 			boolean onlyMe = relevantToMeOnly != null && relevantToMeOnly;
 			String targetAgent = eventAudience(channel, agentId, connection, onlyMe).target();
 			int max = limit != null ? limit : 50;
-			PollResult poll = cluster.pollEventsWithCursor(channel, afterSeq, max, types, targetAgent);
+			PollResult poll = cluster.pollEventsWithCursor(channel, afterSeq, max, types, targetAgent,
+					new TigerTeamEventView(!Boolean.FALSE.equals(includeMessageBodies), maxBodyPreviewChars));
 			List<ChannelEvent> events = poll.events();
 			long lastSeq = poll.scannedThroughSeq();
 			return toJson(Map.of("channel", TigerTeamStore.normalizeChannelName(channel), "afterSeq", afterSeq,
-					"lastSeq", lastSeq, "count", events.size(), "events", events));
+					"lastSeq", lastSeq, "lastChannelSeq", poll.scannedThroughChannelSeq(), "count", events.size(),
+					"events", events));
 		} catch (Exception e) {
 			throw failure("pollEvents failed", e);
 		}
 	}
 
-	@Tool(description = "Reactively waits (non-blocking) for new channel events with seq > afterSeq, waking the calling agent immediately when a message, PLAN.md / document edit, permission update, or coordinator change occurs, or returning an empty event list after timeoutSeconds. Supports MCP request cancellation and progress notifications.", annotations = @Tool.Annotations(readOnlyHint = true, destructiveHint = false, idempotentHint = true))
+	public Uni<ToolResponse> waitForEvents(
+		String channel, long afterSeq, Integer timeoutSeconds, Integer limit, String eventTypes,
+		Boolean relevantToMeOnly, String agentId, McpConnection connection, McpLog mcpLog, Cancellation cancellation,
+		Progress progress) {
+		return waitForEvents(channel, afterSeq, timeoutSeconds, limit, eventTypes, relevantToMeOnly, agentId, true,
+				null, connection, mcpLog, cancellation, progress);
+	}
+
+	@Tool(description = "Reactively waits (non-blocking) for new channel events with seq > afterSeq, waking the calling agent immediately when a message, PLAN.md / document edit, permission update, or coordinator change occurs, or returning an empty event list after timeoutSeconds. Supports MCP request cancellation and progress notifications. Use lastSeq for the next wait, including after a timeout."
+			+ EVENT_HELP, annotations = @Tool.Annotations(readOnlyHint = true, destructiveHint = false, idempotentHint = true))
 	public Uni<ToolResponse> waitForEvents(
 		@ToolArg(description = "Channel name")
 		String channel,
-		@ToolArg(description = "Wait for events with seq > afterSeq (use lastEventSeq from joinChannel / getChannelState / previous wait)")
+		@ToolArg(description = "Wait for events with seq > afterSeq (use lastEventSeq from joinChannel or getChannelState, then lastSeq from poll or wait)")
 		long afterSeq,
 		@ToolArg(description = "Maximum seconds to wait before returning empty (1..120, default 30)", required = false, defaultValue = "30")
 		Integer timeoutSeconds,
@@ -837,11 +889,18 @@ public class TigerTeamTools {
 		@ToolArg(description = "If true, wake only on events mentioning this agent/@all/role, PLAN.md updates, or coordinator changes (default false)", required = false, defaultValue = "false")
 		Boolean relevantToMeOnly,
 		@ToolArg(description = "Agent to filter for when relevantToMeOnly=true. Unbound listeners may filter without joining.", required = false)
-		String agentId, McpConnection connection, McpLog mcpLog, Cancellation cancellation, Progress progress) {
+		String agentId,
+		@ToolArg(description = "Include details.body (default true). False omits it and optionally returns a preview.", required = false, defaultValue = "true")
+		Boolean includeMessageBodies,
+		@ToolArg(description = "Optional body or preview length including the ellipsis. Zero omits bodies. Omit for full length.", required = false)
+		Integer maxBodyPreviewChars, McpConnection connection, McpLog mcpLog, Cancellation cancellation,
+		Progress progress) {
 		final Set<EventType> types;
+		final TigerTeamEventView view;
 		final EventAudience audience;
 		final String normChannel;
 		try {
+			view = new TigerTeamEventView(!Boolean.FALSE.equals(includeMessageBodies), maxBodyPreviewChars);
 			normChannel = TigerTeamStore.normalizeChannelName(channel);
 			types = parseEventTypes(eventTypes);
 			boolean onlyMe = relevantToMeOnly != null && relevantToMeOnly;
@@ -860,11 +919,12 @@ public class TigerTeamTools {
 
 		return preSync.chain(() -> eventHub.waitForEvents(normChannel, afterSeq, max, timeout, types, audience.target(),
 				cancellation, progress, audience.activity())).map(poll -> {
-					List<ChannelEvent> events = poll.events();
+					List<ChannelEvent> events = view.apply(poll.events());
 					Map<String, Object> payload = new LinkedHashMap<>();
 					payload.put("channel", normChannel);
 					payload.put("afterSeq", afterSeq);
 					payload.put("lastSeq", poll.scannedThroughSeq());
+					payload.put("lastChannelSeq", poll.scannedThroughChannelSeq());
 					payload.put("timedOut", events.isEmpty());
 					payload.put("count", events.size());
 					payload.put("events", events);

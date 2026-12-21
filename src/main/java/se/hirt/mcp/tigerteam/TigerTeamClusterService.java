@@ -941,6 +941,16 @@ public class TigerTeamClusterService {
 		String arch, String worktree, String branch, String autoWorktree, String autoBranch, String requestedRole,
 		boolean createStatusDoc, String channelDescription, String ownerNodeId, boolean persistentSession,
 		String reconnectToken, String agentVersion, String mcpProtocolVersion) {
+		return joinChannel(channel, agentId, displayName, harness, model, effort, os, arch, worktree, branch,
+				autoWorktree, autoBranch, requestedRole, createStatusDoc, channelDescription, ownerNodeId,
+				persistentSession, reconnectToken, agentVersion, mcpProtocolVersion, 20);
+	}
+
+	public JoinResult joinChannel(
+		String channel, String agentId, String displayName, String harness, String model, String effort, String os,
+		String arch, String worktree, String branch, String autoWorktree, String autoBranch, String requestedRole,
+		boolean createStatusDoc, String channelDescription, String ownerNodeId, boolean persistentSession,
+		String reconnectToken, String agentVersion, String mcpProtocolVersion, int recentEventLimit) {
 		awaitBootstrappedForOperation();
 		String effectiveNodeId = (ownerNodeId != null && !ownerNodeId.isBlank()) ? ownerNodeId : nodeId;
 		String resolvedHarness = PlatformInfo.resolveHarness(harness);
@@ -956,7 +966,7 @@ public class TigerTeamClusterService {
 			JoinResult localJoin = store.joinChannel(channel, agentId, displayName, resolvedHarness, resolvedModel,
 					resolvedEffort, resolvedOs, resolvedArch, worktree, branch, autoWorktree, autoBranch, requestedRole,
 					createStatusDoc, channelDescription, effectiveNodeId, persistentSession, reconnectToken, null,
-					resolvedAgentVersion, resolvedMcpProto, myServerVersion, myProtoVersion);
+					resolvedAgentVersion, resolvedMcpProto, myServerVersion, myProtoVersion, recentEventLimit);
 			eventHub.rememberAgentToken(localJoin.member().channel(), localJoin.member().agentId(),
 					localJoin.reconnectToken());
 			return new JoinResult(localJoin.createdChannel(), localJoin.member(), localJoin.state(),
@@ -986,6 +996,7 @@ public class TigerTeamClusterService {
 		}
 		args.put("requestedRole", requestedRole);
 		args.put("createStatusDoc", createStatusDoc);
+		args.put("recentEventLimit", recentEventLimit);
 		args.put("channelDescription", channelDescription);
 		args.put("ownerNodeId", effectiveNodeId);
 		args.put("persistentSession", persistentSession);
@@ -1003,11 +1014,12 @@ public class TigerTeamClusterService {
 		}, () -> store.joinChannel(channel, agentId, displayName, resolvedHarness, resolvedModel, resolvedEffort,
 				resolvedOs, resolvedArch, worktree, branch, autoWorktree, autoBranch, requestedRole, createStatusDoc,
 				channelDescription, effectiveNodeId, persistentSession, hasProvidedToken ? reconnectToken.trim() : null,
-				proposedTokenHash, resolvedAgentVersion, resolvedMcpProto, myServerVersion, myProtoVersion)));
+				proposedTokenHash, resolvedAgentVersion, resolvedMcpProto, myServerVersion, myProtoVersion,
+				recentEventLimit)));
 		String finalToken = (res.reconnectToken() != null && !res.reconnectToken().isBlank()) ? res.reconnectToken()
 				: (hasProvidedToken ? reconnectToken.trim() : spokeMintedToken);
-		JoinResult finalRes = new JoinResult(res.createdChannel(), res.member(), res.state(), finalToken,
-				workerLoopHint());
+		JoinResult finalRes = new JoinResult(res.createdChannel(), res.member(),
+				TigerTeamEventView.FULL.apply(res.state(), recentEventLimit), finalToken, workerLoopHint());
 		eventHub.rememberAgentToken(finalRes.member().channel(), finalRes.member().agentId(), finalToken);
 		syncSnapshotFromActiveHubAsync();
 		return finalRes;
@@ -1109,17 +1121,23 @@ public class TigerTeamClusterService {
 	}
 
 	public ChannelState getChannelState(String channel, String viewerId, int recentEventLimit) {
+		return getChannelState(channel, viewerId, recentEventLimit, TigerTeamEventView.FULL);
+	}
+
+	ChannelState getChannelState(String channel, String viewerId, int recentEventLimit, TigerTeamEventView view) {
 		awaitBootstrappedForOperation();
 		if (mode == ClusterMode.HUB) {
-			return store.getChannelState(channel, viewerId, recentEventLimit);
+			return view.apply(store.getChannelState(channel, viewerId, recentEventLimit), recentEventLimit);
 		}
 		Map<String, Object> args = new LinkedHashMap<>();
 		args.put("channel", channel);
 		args.put("viewerId", viewerId);
 		args.put("recentEventLimit", recentEventLimit);
 		attachAgentToken(args, channel, viewerId);
-		return callHubRpc("getChannelState", args, new TypeReference<>() {
+		view.addArguments(args);
+		ChannelState state = callHubRpc("getChannelState", args, new TypeReference<>() {
 		}, id -> store.getChannelState(channel, viewerId, recentEventLimit));
+		return view.apply(state, recentEventLimit);
 	}
 
 	public List<DocumentSummary> listDocuments(String channel, String viewerId) {
@@ -1135,9 +1153,15 @@ public class TigerTeamClusterService {
 	}
 
 	public DocumentSnapshot readDocument(String channel, String docName, String viewerId, Long version) {
+		return readDocument(channel, docName, viewerId, version, null, null);
+	}
+
+	public DocumentSnapshot readDocument(
+		String channel, String docName, String viewerId, Long version, Integer startLine, Integer endLine) {
+		TigerTeamStore.validateLineWindow(startLine, endLine);
 		awaitBootstrappedForOperation();
 		if (mode == ClusterMode.HUB) {
-			return store.readDocument(channel, docName, viewerId, version);
+			return store.readDocument(channel, docName, viewerId, version, startLine, endLine);
 		}
 		Map<String, Object> args = new LinkedHashMap<>();
 		args.put("channel", channel);
@@ -1145,8 +1169,11 @@ public class TigerTeamClusterService {
 		args.put("viewerId", viewerId);
 		args.put("version", version);
 		attachAgentToken(args, channel, viewerId);
-		return callHubRpc("readDocument", args, new TypeReference<>() {
-		}, id -> store.readDocument(channel, docName, viewerId, version));
+		args.put("startLine", startLine);
+		args.put("endLine", endLine);
+		DocumentSnapshot result = callHubRpc("readDocument", args, new TypeReference<>() {
+		}, id -> store.readDocument(channel, docName, viewerId, version, startLine, endLine));
+		return TigerTeamStore.applyLineWindow(result, startLine, endLine);
 	}
 
 	public DocumentSummary writeDocument(
@@ -1263,9 +1290,16 @@ public class TigerTeamClusterService {
 
 	public PollResult pollEventsWithCursor(
 		String channel, long afterSeq, int limit, Set<EventType> typeFilter, String mentionTargetAgentId) {
+		return pollEventsWithCursor(channel, afterSeq, limit, typeFilter, mentionTargetAgentId,
+				TigerTeamEventView.FULL);
+	}
+
+	PollResult pollEventsWithCursor(
+		String channel, long afterSeq, int limit, Set<EventType> typeFilter, String mentionTargetAgentId,
+		TigerTeamEventView view) {
 		awaitBootstrappedForOperation();
 		if (mode == ClusterMode.HUB) {
-			return store.pollEventsWithCursor(channel, afterSeq, limit, typeFilter, mentionTargetAgentId);
+			return view.apply(store.pollEventsWithCursor(channel, afterSeq, limit, typeFilter, mentionTargetAgentId));
 		}
 		Map<String, Object> args = new LinkedHashMap<>();
 		args.put("channel", channel);
@@ -1277,12 +1311,13 @@ public class TigerTeamClusterService {
 		args.put("mentionTargetAgentId", mentionTargetAgentId);
 		// A mention filter narrows a public event stream. It never needs a member credential.
 		try {
-			return callHubRpc("pollEventsWithCursor", args, POLL_RESULT_TYPE,
-					id -> store.pollEventsWithCursor(channel, afterSeq, limit, typeFilter, mentionTargetAgentId));
+			view.addArguments(args);
+			return view.apply(callHubRpc("pollEventsWithCursor", args, POLL_RESULT_TYPE,
+					id -> store.pollEventsWithCursor(channel, afterSeq, limit, typeFilter, mentionTargetAgentId)));
 		} catch (LegacyHubUnsupportedException e) {
 			// A protocol 1 Hub cannot parse a lock event type in a filter. It emits no lock events either, so
 			// the local replica gives the same answer the Hub would have given without those types.
-			return store.pollEventsWithCursor(channel, afterSeq, limit, typeFilter, mentionTargetAgentId);
+			return view.apply(store.pollEventsWithCursor(channel, afterSeq, limit, typeFilter, mentionTargetAgentId));
 		}
 	}
 
@@ -2871,7 +2906,8 @@ public class TigerTeamClusterService {
 				bool(a.get("createStatusDoc"), true), str(a.get("channelDescription")), str(a.get("ownerNodeId")),
 				bool(a.get("persistentSession"), false), str(a.get("reconnectToken")), str(a.get("proposedTokenHash")),
 				str(a.get("agentVersion")), str(a.get("mcpProtocolVersion")),
-				nonBlankOrEmpty(str(a.get("serverVersion"))), intVal(a.get("protocolVersion"), 1));
+				nonBlankOrEmpty(str(a.get("serverVersion"))), intVal(a.get("protocolVersion"), 1),
+				intVal(a.get("recentEventLimit"), 20));
 		case "leaveChannel" -> {
 			String ch = str(a.get("channel"));
 			String agent = rpcRequiredNonOperatorAgent(a.get("agentId"));
@@ -2908,7 +2944,8 @@ public class TigerTeamClusterService {
 			if (viewer != null) {
 				store.verifyRpcAgentAuthority(ch, viewer, agentToken, true);
 			}
-			yield store.getChannelState(ch, viewer, intVal(a.get("recentEventLimit"), 25));
+			int recentEventLimit = intVal(a.get("recentEventLimit"), 25);
+			yield eventView(a).apply(store.getChannelState(ch, viewer, recentEventLimit), recentEventLimit);
 		}
 		case "listDocuments" -> {
 			String ch = str(a.get("channel"));
@@ -2924,7 +2961,8 @@ public class TigerTeamClusterService {
 			if (viewer != null) {
 				store.verifyRpcAgentAuthority(ch, viewer, agentToken, true);
 			}
-			yield store.readDocument(ch, str(a.get("docName")), viewer, longObj(a.get("version")));
+			yield store.readDocument(ch, str(a.get("docName")), viewer, longObj(a.get("version")),
+					intObj(a.get("startLine")), intObj(a.get("endLine")));
 		}
 		case "writeDocument" -> {
 			String ch = str(a.get("channel"));
@@ -2970,13 +3008,13 @@ public class TigerTeamClusterService {
 		}
 		case "pollEvents" -> {
 			Set<EventType> types = parseEventTypesList(a.get("typeFilter"));
-			yield store.pollEvents(str(a.get("channel")), longVal(a.get("afterSeq"), 0L), intVal(a.get("limit"), 50),
-					types, rpcOptionalNonOperatorAgent(a.get("mentionTargetAgentId")));
+			yield eventView(a).apply(store.pollEvents(str(a.get("channel")), longVal(a.get("afterSeq"), 0L),
+					intVal(a.get("limit"), 50), types, rpcOptionalNonOperatorAgent(a.get("mentionTargetAgentId"))));
 		}
 		case "pollEventsWithCursor" -> {
 			Set<EventType> types = parseEventTypesList(a.get("typeFilter"));
-			yield store.pollEventsWithCursor(str(a.get("channel")), longVal(a.get("afterSeq"), 0L),
-					intVal(a.get("limit"), 50), types, rpcOptionalNonOperatorAgent(a.get("mentionTargetAgentId")));
+			yield eventView(a).apply(store.pollEventsWithCursor(str(a.get("channel")), longVal(a.get("afterSeq"), 0L),
+					intVal(a.get("limit"), 50), types, rpcOptionalNonOperatorAgent(a.get("mentionTargetAgentId"))));
 		}
 		case "acquireLock" -> {
 			String ch = str(a.get("channel"));
@@ -3597,6 +3635,11 @@ public class TigerTeamClusterService {
 			return n.longValue();
 		}
 		return o != null ? Long.parseLong(o.toString()) : fallback;
+	}
+
+	private static TigerTeamEventView eventView(Map<String, Object> args) {
+		return new TigerTeamEventView(bool(args.get("includeMessageBodies"), true),
+				intObj(args.get("maxBodyPreviewChars")));
 	}
 
 	private static Integer intObj(Object o) {

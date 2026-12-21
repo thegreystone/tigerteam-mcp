@@ -577,11 +577,12 @@ public class TigerTeamStore {
 	}
 
 	private ChannelEvent findEventBySeqInTx(Connection conn, long seq) throws SQLException {
-		try (PreparedStatement ps = conn.prepareStatement("""
-				SELECT seq, channel, event_type, actor_id, target_id, summary, details_json, mentions_json, created_at
-				FROM channel_events
-				WHERE seq = ?
-				""")) {
+		try (PreparedStatement ps = conn.prepareStatement(
+				"""
+						SELECT seq, channel, event_type, actor_id, target_id, summary, details_json, mentions_json, created_at, channel_seq
+						FROM channel_events
+						WHERE seq = ?
+						""")) {
 			ps.setLong(1, seq);
 			try (ResultSet rs = ps.executeQuery()) {
 				if (rs.next()) {
@@ -922,6 +923,7 @@ public class TigerTeamStore {
 				st.execute("""
 						CREATE TABLE IF NOT EXISTS channel_events (
 							seq INTEGER PRIMARY KEY AUTOINCREMENT,
+							channel_seq INTEGER NOT NULL DEFAULT 0,
 							channel TEXT NOT NULL,
 							event_type TEXT NOT NULL,
 							actor_id TEXT NOT NULL,
@@ -957,6 +959,101 @@ public class TigerTeamStore {
 							FOREIGN KEY (channel) REFERENCES channels(name) ON DELETE CASCADE
 						)
 						""");
+				migrateChannelSequences(conn);
+			}
+		}
+	}
+
+	// Protocol 1 can still write the same file. Its inserts omit channel_seq, so multiple zeroes
+	// must be legal until the next startup or append. Keep the index non-unique.
+	private static void migrateChannelSequences(Connection conn) throws SQLException {
+		conn.setAutoCommit(false);
+		try (Statement st = conn.createStatement()) {
+			ensureColumn(conn, "channel_events", "channel_seq", "INTEGER NOT NULL DEFAULT 0");
+			st.execute(
+					"CREATE INDEX IF NOT EXISTS idx_channel_events_channel_cseq ON channel_events(channel, channel_seq)");
+			List<String> channels = new ArrayList<>();
+			try (ResultSet rs = st.executeQuery("SELECT DISTINCT channel FROM channel_events WHERE channel_seq <= 0")) {
+				while (rs.next()) {
+					channels.add(rs.getString(1));
+				}
+			}
+			for (String channel : channels) {
+				backfillChannelSeqInTx(conn, channel);
+			}
+			conn.commit();
+		} catch (SQLException e) {
+			conn.rollback();
+			throw e;
+		}
+	}
+
+	// Usually only the tail is missing. An older writer may also have replaced an entire
+	// snapshot. If any hole precedes an assigned ordinal, repair in global sequence order.
+	private static void backfillChannelSeqInTx(Connection conn, String channel) throws SQLException {
+		long lastAssigned;
+		long ordinal;
+		try (PreparedStatement ps = conn.prepareStatement("""
+				SELECT COALESCE(MAX(seq), 0), COALESCE(MAX(channel_seq), 0)
+				FROM channel_events WHERE channel = ? AND channel_seq > 0
+				""")) {
+			ps.setString(1, channel);
+			try (ResultSet rs = ps.executeQuery()) {
+				rs.next();
+				lastAssigned = rs.getLong(1);
+				ordinal = rs.getLong(2);
+			}
+		}
+		boolean repair;
+		try (PreparedStatement ps = conn.prepareStatement("""
+				SELECT 1 FROM channel_events WHERE channel = ? AND channel_seq <= 0 AND seq < ? LIMIT 1
+				""")) {
+			ps.setString(1, channel);
+			ps.setLong(2, lastAssigned);
+			try (ResultSet rs = ps.executeQuery()) {
+				repair = rs.next();
+			}
+		}
+		if (repair) {
+			ordinal = 0;
+		}
+		try (PreparedStatement read = conn.prepareStatement(
+				"SELECT seq, channel_seq FROM channel_events WHERE channel = ? AND seq > ? ORDER BY seq");
+				PreparedStatement write = conn
+						.prepareStatement("UPDATE channel_events SET channel_seq = ? WHERE seq = ?")) {
+			read.setString(1, channel);
+			read.setLong(2, repair ? 0L : lastAssigned);
+			try (ResultSet rs = read.executeQuery()) {
+				while (rs.next()) {
+					if (++ordinal != rs.getLong(2)) {
+						write.setLong(1, ordinal);
+						write.setLong(2, rs.getLong(1));
+						write.addBatch();
+					}
+				}
+			}
+			write.executeBatch();
+		}
+	}
+
+	private static long nextChannelSeqInTx(Connection conn, String channel) throws SQLException {
+		boolean needsRepair;
+		try (PreparedStatement ps = conn
+				.prepareStatement("SELECT 1 FROM channel_events WHERE channel = ? AND channel_seq <= 0 LIMIT 1")) {
+			ps.setString(1, channel);
+			try (ResultSet rs = ps.executeQuery()) {
+				needsRepair = rs.next();
+			}
+		}
+		if (needsRepair) {
+			backfillChannelSeqInTx(conn, channel);
+		}
+		try (PreparedStatement ps = conn
+				.prepareStatement("SELECT COALESCE(MAX(channel_seq), 0) + 1 FROM channel_events WHERE channel = ?")) {
+			ps.setString(1, channel);
+			try (ResultSet rs = ps.executeQuery()) {
+				rs.next();
+				return rs.getLong(1);
 			}
 		}
 	}
@@ -1056,14 +1153,18 @@ public class TigerTeamStore {
 	// ── Channel & Membership Operations ────────────────────────────────────
 
 	public List<ChannelSummary> listChannels() {
-		try (Connection conn = openConnection(); PreparedStatement ps = conn.prepareStatement("""
-				SELECT c.name, c.description, c.coordinator_id, c.created_at, c.updated_at,
-				       (SELECT COUNT(*) FROM channel_members m WHERE m.channel = c.name) AS member_count,
-				       (SELECT COUNT(*) FROM channel_documents d WHERE d.channel = c.name) AS doc_count,
-				       COALESCE((SELECT MAX(e.seq) FROM channel_events e WHERE e.channel = c.name), 0) AS last_seq
-				FROM channels c
-				ORDER BY c.updated_at DESC, c.name ASC
-				"""); ResultSet rs = ps.executeQuery()) {
+		try (Connection conn = openConnection();
+				PreparedStatement ps = conn.prepareStatement(
+						"""
+								SELECT c.name, c.description, c.coordinator_id, c.created_at, c.updated_at,
+								       (SELECT COUNT(*) FROM channel_members m WHERE m.channel = c.name) AS member_count,
+								       (SELECT COUNT(*) FROM channel_documents d WHERE d.channel = c.name) AS doc_count,
+								       COALESCE((SELECT MAX(e.seq) FROM channel_events e WHERE e.channel = c.name), 0) AS last_seq,
+								       COALESCE((SELECT e.channel_seq FROM channel_events e WHERE e.channel = c.name ORDER BY e.seq DESC LIMIT 1), 0) AS last_channel_seq
+								FROM channels c
+								ORDER BY c.updated_at DESC, c.name ASC
+								""");
+				ResultSet rs = ps.executeQuery()) {
 			List<ChannelSummary> out = new ArrayList<>();
 			while (rs.next()) {
 				out.add(readChannelSummary(rs));
@@ -1188,6 +1289,18 @@ public class TigerTeamStore {
 		String rawRequestedRole, boolean createStatusDoc, String initialChannelDescription, String ownerNodeId,
 		boolean persistentSession, String reconnectToken, String proposedTokenHash, String rawAgentVersion,
 		String rawMcpProtocolVersion, String rawServerVersion, int rawProtocolVersion) {
+		return joinChannel(rawChannel, rawAgentId, displayName, rawHarness, rawModel, rawEffort, rawOs, rawArch,
+				worktree, branch, autoWorktree, autoBranch, rawRequestedRole, createStatusDoc,
+				initialChannelDescription, ownerNodeId, persistentSession, reconnectToken, proposedTokenHash,
+				rawAgentVersion, rawMcpProtocolVersion, rawServerVersion, rawProtocolVersion, 20);
+	}
+
+	public JoinResult joinChannel(
+		String rawChannel, String rawAgentId, String displayName, String rawHarness, String rawModel, String rawEffort,
+		String rawOs, String rawArch, String worktree, String branch, String autoWorktree, String autoBranch,
+		String rawRequestedRole, boolean createStatusDoc, String initialChannelDescription, String ownerNodeId,
+		boolean persistentSession, String reconnectToken, String proposedTokenHash, String rawAgentVersion,
+		String rawMcpProtocolVersion, String rawServerVersion, int rawProtocolVersion, int recentEventLimit) {
 		String channel = normalizeChannelName(rawChannel);
 		String agentId = validateAgentId(rawAgentId, false);
 		ChannelRole requestedRole = ChannelRole.parse(rawRequestedRole, null);
@@ -1229,7 +1342,7 @@ public class TigerTeamStore {
 											"Invalid reconnectToken on joinChannel replay for '" + agentId + "'");
 								}
 							}
-							ChannelState prevState = buildChannelState(conn, channel, agentId, 20);
+							ChannelState prevState = buildChannelState(conn, channel, agentId, recentEventLimit);
 							conn.rollback();
 							return new JoinResult(dup.resultVersion() == 1L, prevMember, prevState,
 									normProposedHash != null ? null : reconnectToken);
@@ -1487,7 +1600,7 @@ public class TigerTeamStore {
 					}
 
 					member = findMember(conn, channel, agentId);
-					state = buildChannelState(conn, channel, agentId, 20);
+					state = buildChannelState(conn, channel, agentId, recentEventLimit);
 					recordProcessedRequestInTx(conn, "joinChannel", channel, agentId, createdChannel ? 1L : 0L, nowMs);
 					conn.commit();
 				} catch (Exception e) {
@@ -1930,7 +2043,7 @@ public class TigerTeamStore {
 		String viewerId = (rawViewerId == null || rawViewerId.isBlank()) ? null : validateAgentId(rawViewerId, true);
 		try (Connection conn = openConnection()) {
 			requireChannelSummary(conn, channel);
-			return buildChannelState(conn, channel, viewerId, Math.max(1, Math.min(200, recentEventLimit)));
+			return buildChannelState(conn, channel, viewerId, recentEventLimit);
 		} catch (SQLException e) {
 			throw new IllegalStateException("Failed to load state for channel " + channel, e);
 		}
@@ -1949,8 +2062,47 @@ public class TigerTeamStore {
 		}
 	}
 
+	static void validateLineWindow(Integer startLine, Integer endLine) {
+		if ((startLine != null && startLine < 1) || (endLine != null && endLine < 1)) {
+			throw new IllegalArgumentException("startLine and endLine must be at least 1");
+		}
+		if (startLine != null && endLine != null && endLine < startLine) {
+			throw new IllegalArgumentException("endLine must be at least startLine");
+		}
+	}
+
+	// Summary metadata belongs to the full, ACL-checked revision, including on an older Hub.
+	static DocumentSnapshot applyLineWindow(DocumentSnapshot doc, Integer startLine, Integer endLine) {
+		validateLineWindow(startLine, endLine);
+		if (doc.totalLines() != null) {
+			return doc;
+		}
+		String content = doc.content();
+		if (startLine == null && endLine == null) {
+			int count = Math.toIntExact(content.lines().count());
+			return new DocumentSnapshot(doc.summary(), content, count, count, count == 0 ? null : 1,
+					count == 0 ? null : count, false, false);
+		}
+		List<String> lines = content.lines().toList();
+		int count = lines.size();
+		int first = startLine == null ? 1 : startLine;
+		int last = endLine == null ? count : Math.min(count, endLine);
+		if (first > count) {
+			return new DocumentSnapshot(doc.summary(), "", count, 0, null, null, count > 0, false);
+		}
+		String slice = String.join("\n", lines.subList(first - 1, last));
+		return new DocumentSnapshot(doc.summary(), slice, count, last - first + 1, first, last,
+				first > 1 || last < count, last < count);
+	}
+
 	public DocumentSnapshot readDocument(
 		String rawChannel, String rawDocName, String rawViewerId, Long specificVersion) {
+		return readDocument(rawChannel, rawDocName, rawViewerId, specificVersion, null, null);
+	}
+
+	public DocumentSnapshot readDocument(
+		String rawChannel, String rawDocName, String rawViewerId, Long specificVersion, Integer startLine,
+		Integer endLine) {
 		String channel = normalizeChannelName(rawChannel);
 		String docName = normalizeDocName(rawDocName);
 		String viewerId = (rawViewerId == null || rawViewerId.isBlank()) ? null : validateAgentId(rawViewerId, true);
@@ -2005,7 +2157,7 @@ public class TigerTeamStore {
 			DocumentSummary summary = new DocumentSummary(channel, docName, doc.mimeType, version, sizeBytes, sha256,
 					doc.createdBy, updatedBy, updatedAt, access,
 					new DocumentAcl(doc.coordinatorAccess, doc.collaboratorAccess, overrides));
-			return new DocumentSnapshot(summary, content);
+			return applyLineWindow(new DocumentSnapshot(summary, content), startLine, endLine);
 		} catch (SQLException e) {
 			throw new IllegalStateException("Failed to read document " + docName + " in " + channel, e);
 		}
@@ -2436,10 +2588,11 @@ public class TigerTeamStore {
 
 				List<ChannelEvent> out = new ArrayList<>();
 				long scannedThroughSeq = floorSeq;
+				long scannedThroughChannelSeq = 0L;
 				boolean hitLimit = false;
 				try (PreparedStatement ps = conn.prepareStatement(
 						"""
-								SELECT seq, channel, event_type, actor_id, target_id, summary, details_json, mentions_json, created_at
+								SELECT seq, channel, event_type, actor_id, target_id, summary, details_json, mentions_json, created_at, channel_seq
 								FROM channel_events
 								WHERE channel = ? AND seq > ?
 								ORDER BY seq ASC
@@ -2450,6 +2603,8 @@ public class TigerTeamStore {
 						while (rs.next()) {
 							ChannelEvent ev = readEvent(rs);
 							scannedThroughSeq = ev.seq();
+							// A legacy writer can append an unnumbered event after a numbered one.
+							scannedThroughChannelSeq = ev.channelSeq();
 							if (typeFilter != null && !typeFilter.isEmpty() && !typeFilter.contains(ev.type())) {
 								continue;
 							}
@@ -2466,9 +2621,10 @@ public class TigerTeamStore {
 				}
 				if (!hitLimit) {
 					scannedThroughSeq = Math.max(scannedThroughSeq, summary.lastEventSeq());
+					scannedThroughChannelSeq = summary.lastChannelSeq();
 				}
 				conn.rollback();
-				return new PollResult(out, scannedThroughSeq);
+				return new PollResult(out, scannedThroughSeq, scannedThroughChannelSeq);
 			} catch (Exception e) {
 				conn.rollback();
 				throw e;
@@ -3630,22 +3786,25 @@ public class TigerTeamStore {
 		List<DocumentSummary> docs = listDocumentsInternal(conn, channel, viewerId);
 
 		List<ChannelEvent> events = new ArrayList<>();
-		try (PreparedStatement ps = conn.prepareStatement("""
-				SELECT seq, channel, event_type, actor_id, target_id, summary, details_json, mentions_json, created_at
-				FROM channel_events
-				WHERE channel = ?
-				ORDER BY seq DESC
-				LIMIT ?
-				""")) {
-			ps.setString(1, channel);
-			ps.setInt(2, recentEvents);
-			try (ResultSet rs = ps.executeQuery()) {
-				while (rs.next()) {
-					events.add(readEvent(rs));
+		if (recentEvents > 0) {
+			try (PreparedStatement ps = conn.prepareStatement(
+					"""
+							SELECT seq, channel, event_type, actor_id, target_id, summary, details_json, mentions_json, created_at, channel_seq
+							FROM channel_events
+							WHERE channel = ?
+							ORDER BY seq DESC
+							LIMIT ?
+							""")) {
+				ps.setString(1, channel);
+				ps.setInt(2, Math.min(200, recentEvents));
+				try (ResultSet rs = ps.executeQuery()) {
+					while (rs.next()) {
+						events.add(readEvent(rs));
+					}
 				}
 			}
+			Collections.reverse(events);
 		}
-		Collections.reverse(events);
 		return new ChannelState(summary, caller, members, docs, events,
 				listActiveLocksInTx(conn, channel, null, null, System.currentTimeMillis()), true);
 	}
@@ -3711,14 +3870,16 @@ public class TigerTeamStore {
 	}
 
 	private ChannelSummary findChannelSummary(Connection conn, String channel) throws SQLException {
-		try (PreparedStatement ps = conn.prepareStatement("""
-				SELECT c.name, c.description, c.coordinator_id, c.created_at, c.updated_at,
-				       (SELECT COUNT(*) FROM channel_members m WHERE m.channel = c.name) AS member_count,
-				       (SELECT COUNT(*) FROM channel_documents d WHERE d.channel = c.name) AS doc_count,
-				       COALESCE((SELECT MAX(e.seq) FROM channel_events e WHERE e.channel = c.name), 0) AS last_seq
-				FROM channels c
-				WHERE c.name = ?
-				""")) {
+		try (PreparedStatement ps = conn.prepareStatement(
+				"""
+						SELECT c.name, c.description, c.coordinator_id, c.created_at, c.updated_at,
+						       (SELECT COUNT(*) FROM channel_members m WHERE m.channel = c.name) AS member_count,
+						       (SELECT COUNT(*) FROM channel_documents d WHERE d.channel = c.name) AS doc_count,
+						       COALESCE((SELECT MAX(e.seq) FROM channel_events e WHERE e.channel = c.name), 0) AS last_seq,
+						       COALESCE((SELECT e.channel_seq FROM channel_events e WHERE e.channel = c.name ORDER BY e.seq DESC LIMIT 1), 0) AS last_channel_seq
+						FROM channels c
+						WHERE c.name = ?
+						""")) {
 			ps.setString(1, channel);
 			try (ResultSet rs = ps.executeQuery()) {
 				return rs.next() ? readChannelSummary(rs) : null;
@@ -3836,11 +3997,14 @@ public class TigerTeamStore {
 		String detailsJson = toJson(details != null ? details : Map.of());
 		String mentionsJson = toJson(mentions != null ? mentions : List.of());
 		long seq;
-		try (PreparedStatement ps = conn.prepareStatement("""
-				INSERT INTO channel_events (
-					channel, event_type, actor_id, target_id, summary, details_json, mentions_json, created_at
-				) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-				""", Statement.RETURN_GENERATED_KEYS)) {
+		long channelSeq = nextChannelSeqInTx(conn, channel);
+		try (PreparedStatement ps = conn.prepareStatement(
+				"""
+						INSERT INTO channel_events (
+							channel, event_type, actor_id, target_id, summary, details_json, mentions_json, created_at, channel_seq
+						) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+						""",
+				Statement.RETURN_GENERATED_KEYS)) {
 			ps.setString(1, channel);
 			ps.setString(2, type.storageName());
 			ps.setString(3, actorId);
@@ -3849,6 +4013,7 @@ public class TigerTeamStore {
 			ps.setString(6, detailsJson);
 			ps.setString(7, mentionsJson);
 			ps.setString(8, now);
+			ps.setLong(9, channelSeq);
 			ps.executeUpdate();
 			try (ResultSet keys = ps.getGeneratedKeys()) {
 				seq = keys.next() ? keys.getLong(1) : 0L;
@@ -3856,7 +4021,7 @@ public class TigerTeamStore {
 		}
 		return new ChannelEvent(seq, channel, type, actorId, targetId, summary,
 				details != null ? Collections.unmodifiableMap(new LinkedHashMap<>(details)) : Map.of(),
-				mentions != null ? List.copyOf(mentions) : List.of(), now);
+				mentions != null ? List.copyOf(mentions) : List.of(), now, channelSeq);
 	}
 
 	private void mirrorDocumentToDisk(String channel, String docName, byte[] utf8) {
@@ -3921,7 +4086,7 @@ public class TigerTeamStore {
 	private static ChannelSummary readChannelSummary(ResultSet rs) throws SQLException {
 		return new ChannelSummary(rs.getString("name"), rs.getString("description"), rs.getString("coordinator_id"),
 				rs.getInt("member_count"), rs.getInt("doc_count"), rs.getLong("last_seq"), rs.getString("created_at"),
-				rs.getString("updated_at"));
+				rs.getString("updated_at"), rs.getLong("last_channel_seq"));
 	}
 
 	private ChannelMember readMember(ResultSet rs) throws SQLException {
@@ -3992,7 +4157,7 @@ public class TigerTeamStore {
 		}
 		return new ChannelEvent(rs.getLong("seq"), rs.getString("channel"),
 				EventType.valueOf(rs.getString("event_type")), rs.getString("actor_id"), rs.getString("target_id"),
-				rs.getString("summary"), details, mentions, rs.getString("created_at"));
+				rs.getString("summary"), details, mentions, rs.getString("created_at"), rs.getLong("channel_seq"));
 	}
 
 	private String toJson(Object value) {
@@ -4998,7 +5163,7 @@ public class TigerTeamStore {
 				List<ChannelEvent> events = new ArrayList<>();
 				try (PreparedStatement ps = conn.prepareStatement(
 						"""
-								SELECT seq, channel, event_type, actor_id, target_id, summary, details_json, mentions_json, created_at
+								SELECT seq, channel, event_type, actor_id, target_id, summary, details_json, mentions_json, created_at, channel_seq
 								FROM channel_events
 								ORDER BY seq ASC
 								""");
@@ -5360,13 +5525,20 @@ public class TigerTeamStore {
 						mirrorDocumentToDisk(safeCh, safeDoc, doc.content().getBytes(StandardCharsets.UTF_8));
 					}
 
-					for (ChannelEvent ev : snapshot.events()) {
+					// Snapshots carry complete history. Even a protocol 1 snapshot can be numbered
+					// deterministically, including when a sender supplies rows out of order.
+					List<ChannelEvent> ordered = new ArrayList<>(snapshot.events());
+					ordered.sort(java.util.Comparator.comparingLong(ChannelEvent::seq));
+					Map<String, Long> channelSequences = new LinkedHashMap<>();
+					for (ChannelEvent ev : ordered) {
 						String safeCh = normalizeChannelName(ev.channel());
+						// Number the entire history. Filling only zeroes could turn [0, 1] into [1, 1].
+						long channelSeq = channelSequences.merge(safeCh, 1L, Long::sum);
 						try (PreparedStatement ps = conn.prepareStatement(
 								"""
 										INSERT INTO channel_events (
-											seq, channel, event_type, actor_id, target_id, summary, details_json, mentions_json, created_at
-										) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+											seq, channel, event_type, actor_id, target_id, summary, details_json, mentions_json, created_at, channel_seq
+										) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 										""")) {
 							ps.setLong(1, ev.seq());
 							ps.setString(2, safeCh);
@@ -5377,6 +5549,7 @@ public class TigerTeamStore {
 							ps.setString(7, toJson(ev.details()));
 							ps.setString(8, toJson(ev.mentions()));
 							ps.setString(9, ev.createdAt());
+							ps.setLong(10, channelSeq);
 							ps.executeUpdate();
 						}
 					}
