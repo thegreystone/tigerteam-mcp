@@ -2422,12 +2422,19 @@ public class TigerTeamClusterService {
 			}
 			LOG.infof("RPC '%s' (requestId=%s) to HUB %s failed (%s) — reconciling Hub and retrying idempotently", op,
 					requestId, targetUrl, transportFailure.getMessage());
-			HubHealth stillAlive = probeHubHealth(targetUrl);
+			HubHealth stillAlive = probeHubHealthShort(targetUrl, Duration.ofMillis(700));
 			if (stillAlive == null || stillAlive.mode() != ClusterMode.HUB) {
+				this.lastUnreachableHubUrl = targetUrl;
+				this.lastHubUnreachableAtMs = System.currentTimeMillis();
 				triggerFailoverElection();
 			}
 			if (mode == ClusterMode.HUB) {
 				return postFailoverLocalFallback.apply(requestId);
+			}
+			if (stillAlive == null && Objects.equals(this.activeHubUrl, targetUrl)) {
+				throw new IllegalStateException("Cluster operation '" + op
+						+ "' refused (fail-closed): active Hub is unreachable and exclusive write quorum could not be established",
+						transportFailure);
 			}
 			try {
 				RemoteRpcOutcome<T> retry = executeRemoteRpcOnce(this.activeHubUrl, this.activeHubNodeId,

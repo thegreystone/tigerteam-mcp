@@ -112,7 +112,7 @@ if (-not (Test-Path $runnerExe)) {
 # ── 4. Run Failsafe Native Sanity Integration Test ───────────────────────────
 if (-not $SkipVerify) {
     Write-Host "=== Verifying native executable via NativeImageSanityIT ==="
-    & mvn -B test-compile failsafe:integration-test failsafe:verify "-Dnative.image.path=$runnerExe"
+    & mvn -B test-compile failsafe:integration-test failsafe:verify -Dit.test=NativeImageSanityIT "-Dnative.image.path=$runnerExe"
     if ($LASTEXITCODE -ne 0) {
         Write-Host "Native binary sanity verification failed (exit $LASTEXITCODE)" -ForegroundColor Red
         exit $LASTEXITCODE

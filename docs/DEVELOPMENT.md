@@ -36,7 +36,7 @@ Produces `target/tigerteam-mcp-server-<version>-runner.jar`.
 
 ```bash
 mvn -B package -Dnative -DskipTests
-mvn -B test-compile failsafe:integration-test failsafe:verify -Dnative.image.path=target/tigerteam-mcp-server-0.1.0-SNAPSHOT-runner
+mvn -B test-compile failsafe:integration-test failsafe:verify -Dit.test=NativeImageSanityIT -Dnative.image.path=target/tigerteam-mcp-server-0.1.0-SNAPSHOT-runner
 ```
 
 ## Signing the macOS Binary (CI)

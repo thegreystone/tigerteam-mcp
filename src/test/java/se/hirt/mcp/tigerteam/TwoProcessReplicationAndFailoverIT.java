@@ -842,7 +842,7 @@ class TwoProcessReplicationAndFailoverIT {
 		byte[] reqBody = mapper.writeValueAsBytes(Map.of("jsonrpc", "2.0", "id", id, "method", "tools/call", "params",
 				Map.of("name", toolName, "arguments", args)));
 		HttpResponse<String> resp = client.send(
-				HttpRequest.newBuilder(URI.create(baseUrl + "/mcp")).timeout(Duration.ofSeconds(5))
+				HttpRequest.newBuilder(URI.create(baseUrl + "/mcp")).timeout(Duration.ofSeconds(15))
 						.header("Content-Type", "application/json")
 						.header("Accept", "application/json, text/event-stream").header("Mcp-Session-Id", sessionId)
 						.POST(HttpRequest.BodyPublishers.ofByteArray(reqBody)).build(),

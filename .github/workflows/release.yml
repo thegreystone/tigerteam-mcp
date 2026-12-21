@@ -164,14 +164,14 @@ jobs:
         if: runner.os != 'Windows'
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
-          mvn -B -ntp test-compile failsafe:integration-test failsafe:verify -Dnative.image.path=target/tigerteam-mcp-server-${VERSION}-runner
+          mvn -B -ntp test-compile failsafe:integration-test failsafe:verify -Dit.test=NativeImageSanityIT -Dnative.image.path=target/tigerteam-mcp-server-${VERSION}-runner
 
       - name: Sanity test native binary (Windows)
         if: runner.os == 'Windows'
         shell: bash
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
-          mvn -B -ntp test-compile failsafe:integration-test failsafe:verify -Dnative.image.path=target/tigerteam-mcp-server-${VERSION}-runner.exe
+          mvn -B -ntp test-compile failsafe:integration-test failsafe:verify -Dit.test=NativeImageSanityIT -Dnative.image.path=target/tigerteam-mcp-server-${VERSION}-runner.exe
 
       - name: Rename binary (Unix)
         if: runner.os != 'Windows'

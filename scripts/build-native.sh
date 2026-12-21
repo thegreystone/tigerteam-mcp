@@ -67,7 +67,7 @@ fi
 
 if [ "$SKIP_VERIFY" = false ]; then
 	echo "=== Verifying native executable via NativeImageSanityIT ==="
-	mvn -B test-compile failsafe:integration-test failsafe:verify -Dnative.image.path="$RUNNER"
+	mvn -B test-compile failsafe:integration-test failsafe:verify -Dit.test=NativeImageSanityIT -Dnative.image.path="$RUNNER"
 fi
 
 OS_RAW="$(uname -s)"
