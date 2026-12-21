@@ -87,10 +87,10 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Set up GraalVM 25
+      - name: Set up GraalVM Community 25
         uses: graalvm/setup-graalvm@v1
         with:
-          java-version: '25'
+          version: '25i-latest'
           distribution: 'graalvm-community'
           github-token: ${{ secrets.GITHUB_TOKEN }}
 

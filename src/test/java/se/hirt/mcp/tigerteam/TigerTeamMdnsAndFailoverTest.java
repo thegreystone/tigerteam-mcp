@@ -192,8 +192,17 @@ class TigerTeamMdnsAndFailoverTest {
 
 		// Coordinator queries by OS/arch, by harness ('agy'), and by model substring ('Opus')
 		JsonNode linuxOnly = mapper.readTree(tools.listAgents("agents-ch1", null, "linux", "x86_64", null, null));
-		assertEquals(1, linuxOnly.get("count").asInt());
-		assertEquals("worker-linux", linuxOnly.get("agents").get(0).get("agentId").asString());
+		boolean hostIsLinuxX64 = "Linux".equals(PlatformInfo.localOs()) && "x86_64".equals(PlatformInfo.localArch());
+		assertEquals(hostIsLinuxX64 ? 2 : 1, linuxOnly.get("count").asInt());
+		boolean sawWorkerLinux = false;
+		for (JsonNode agent : linuxOnly.get("agents")) {
+			assertEquals("Linux", agent.get("os").asString());
+			assertEquals("x86_64", agent.get("arch").asString());
+			if ("worker-linux".equals(agent.get("agentId").asString())) {
+				sawWorkerLinux = true;
+			}
+		}
+		assertTrue(sawWorkerLinux, "Expected worker-linux in Linux/x86_64 query: " + linuxOnly);
 
 		JsonNode agyOnly = mapper.readTree(tools.listAgents("agents-ch1", null, null, null, "antigravity", null));
 		assertEquals(1, agyOnly.get("count").asInt());
