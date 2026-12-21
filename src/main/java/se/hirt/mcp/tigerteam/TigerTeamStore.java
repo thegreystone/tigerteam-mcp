@@ -64,6 +64,8 @@ import se.hirt.mcp.tigerteam.TigerTeamModel.ProcessedRequestRecord;
 import se.hirt.mcp.tigerteam.TigerTeamModel.ReplicatedChannelDump;
 import se.hirt.mcp.tigerteam.TigerTeamModel.ReplicatedDocumentDump;
 import se.hirt.mcp.tigerteam.TigerTeamModel.ReplicatedRevisionDump;
+import se.hirt.mcp.tigerteam.TigerTeamModel.ThreadSummary;
+import se.hirt.mcp.tigerteam.TigerTeamModel.ThreadView;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -86,6 +88,7 @@ import java.time.format.DateTimeParseException;
 import java.util.function.BiFunction;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.Deque;
 import java.util.HashMap;
@@ -2570,11 +2573,24 @@ public class TigerTeamStore {
 	public ChannelEvent postMessage(
 		String rawChannel, String rawActorId, String rawKind, String subject, String body,
 		List<String> explicitMentions) {
+		return postMessage(rawChannel, rawActorId, rawKind, subject, body, explicitMentions, null, false);
+	}
+
+	public ChannelEvent postMessage(
+		String rawChannel, String rawActorId, String rawKind, String subject, String body,
+		List<String> explicitMentions, Long replyToSeq, Boolean broadcast) {
 		String channel = normalizeChannelName(rawChannel);
 		String actorId = validateAgentId(rawActorId, true);
 		MessageKind kind = MessageKind.parse(rawKind);
 		if (body == null || body.isBlank()) {
 			throw new IllegalArgumentException("Message body cannot be empty");
+		}
+		boolean effectiveBroadcast = Boolean.TRUE.equals(broadcast);
+		if (replyToSeq == null && effectiveBroadcast) {
+			throw new IllegalArgumentException("broadcast=true is only valid when replyToSeq is specified");
+		}
+		if (replyToSeq != null && replyToSeq <= 0L) {
+			throw new IllegalArgumentException("replyToSeq must be positive");
 		}
 		// Pre-parse Markdown code spans and candidate @mentions in O(N) outside writeLock.
 		ParsedMarkdownMentions parsedMentions = parseMarkdownMentionCandidates(body);
@@ -2593,7 +2609,7 @@ public class TigerTeamStore {
 							return prev;
 						}
 					}
-					requireChannelSummary(conn, channel);
+					ChannelSummary summary = requireChannelSummary(conn, channel);
 					if (!TigerTeamModel.OPERATOR_ACTOR.equals(actorId)) {
 						ChannelMember member = findMember(conn, channel, actorId);
 						if (member == null) {
@@ -2601,9 +2617,61 @@ public class TigerTeamStore {
 									+ "' before posting messages");
 						}
 					}
+
+					ChannelEvent parent = null;
+					ChannelEvent rootEvent = null;
+					long rootSeq = 0L;
+					if (replyToSeq != null) {
+						parent = findEventBySeqInTx(conn, replyToSeq);
+						if (parent == null || !channel.equals(parent.channel())) {
+							throw new IllegalArgumentException(
+									"replyToSeq " + replyToSeq + " does not exist in channel '" + channel + "'");
+						}
+						if (parent.type() != EventType.MESSAGE_POSTED) {
+							throw new IllegalArgumentException("Can only reply to a MESSAGE_POSTED event (seq "
+									+ replyToSeq + " is " + parent.type() + ")");
+						}
+						rootSeq = parent.threadSeq() > 0L ? parent.threadSeq() : parent.seq();
+						rootEvent = (rootSeq == parent.seq()) ? parent : findEventBySeqInTx(conn, rootSeq);
+						if (rootEvent == null || !channel.equals(rootEvent.channel())
+								|| rootEvent.type() != EventType.MESSAGE_POSTED) {
+							throw new IllegalArgumentException("Canonical thread root " + rootSeq
+									+ " is missing or not a MESSAGE_POSTED event in channel '" + channel + "'");
+						}
+					}
+
 					String now = Instant.now().toString();
 					Set<String> channelMembers = listChannelMemberIds(conn, channel);
-					Set<String> mentions = resolveExtractedMentions(parsedMentions, explicitMentions, channelMembers);
+					Set<String> mentions = new LinkedHashSet<>(
+							resolveExtractedMentions(parsedMentions, explicitMentions, channelMembers));
+					List<String> autoMentions = new ArrayList<>();
+
+					if (replyToSeq != null) {
+						if (!TigerTeamModel.OPERATOR_ACTOR.equals(actorId)) {
+							addAutoMention(mentions, autoMentions, actorId, channelMembers, rootEvent.actorId());
+							if (parent.seq() != rootEvent.seq()) {
+								addAutoMention(mentions, autoMentions, actorId, channelMembers, parent.actorId());
+							}
+						} else {
+							List<String> priorReplyActors = listThreadReplyActorIdsInTx(conn, channel, rootSeq);
+							List<String> operatorAuto = computeOperatorReplyAutoMentions(summary, rootEvent,
+									priorReplyActors, channelMembers, mentions);
+							for (String target : operatorAuto) {
+								mentions.add(target);
+								autoMentions.add(target);
+							}
+						}
+					}
+
+					if (kind == MessageKind.PERMISSION_REQUEST && !TigerTeamModel.OPERATOR_ACTOR.equals(actorId)) {
+						String coordId = summary.coordinatorId();
+						if (coordId != null && !coordId.isBlank() && !actorId.equalsIgnoreCase(coordId)
+								&& !containsIgnoreCase(mentions, "coordinator")
+								&& !containsIgnoreCase(mentions, coordId)) {
+							mentions.add("coordinator");
+							autoMentions.add("coordinator");
+						}
+					}
 
 					Map<String, Object> details = new LinkedHashMap<>();
 					details.put("kind", kind.name());
@@ -2611,9 +2679,24 @@ public class TigerTeamStore {
 						details.put("subject", subject.trim());
 					}
 					details.put("body", body);
+					if (replyToSeq != null) {
+						details.put("threadSeq", rootSeq);
+						if (replyToSeq.longValue() != rootSeq) {
+							details.put("replyToSeq", replyToSeq.longValue());
+						}
+						if (effectiveBroadcast) {
+							details.put("broadcast", true);
+						}
+					}
+					if (!autoMentions.isEmpty()) {
+						details.put("autoMentions", List.copyOf(autoMentions));
+					}
 
-					String preview = (subject != null && !subject.isBlank()) ? "[" + kind + "] " + subject.trim()
-							: "[" + kind + "] " + firstLinePreview(body, 110);
+					String tag = replyToSeq != null
+							? "[" + kind + (effectiveBroadcast ? " broadcast" : "") + " thread:" + rootSeq + "] "
+							: "[" + kind + "] ";
+					String preview = (subject != null && !subject.isBlank()) ? tag + subject.trim()
+							: tag + firstLinePreview(body, 110);
 					event = insertEvent(conn, channel, EventType.MESSAGE_POSTED, actorId, null,
 							actorId + ": " + preview, details, new ArrayList<>(mentions), now);
 					touchChannel(conn, channel, now);
@@ -2637,13 +2720,149 @@ public class TigerTeamStore {
 		return event;
 	}
 
+	private static boolean containsIgnoreCase(Collection<String> items, String candidate) {
+		if (items == null || candidate == null) {
+			return false;
+		}
+		for (String item : items) {
+			if (candidate.equalsIgnoreCase(item)) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	private static Map<String, String> canonicalMembersByLower(Set<String> channelMembers) {
+		Map<String, String> byLower = new HashMap<>();
+		if (channelMembers != null) {
+			for (String memberId : channelMembers) {
+				if (memberId != null && !memberId.isBlank()
+						&& !TigerTeamModel.OPERATOR_ACTOR.equalsIgnoreCase(memberId)) {
+					byLower.put(memberId.toLowerCase(Locale.ROOT), memberId);
+				}
+			}
+		}
+		return byLower;
+	}
+
+	private static void addAutoMention(
+		Set<String> mentions, List<String> autoMentions, String actorId, Set<String> channelMembers,
+		String rawCandidate) {
+		if (rawCandidate == null || rawCandidate.isBlank()
+				|| TigerTeamModel.OPERATOR_ACTOR.equalsIgnoreCase(rawCandidate)
+				|| rawCandidate.equalsIgnoreCase(actorId)) {
+			return;
+		}
+		String canonical = canonicalMembersByLower(channelMembers).get(rawCandidate.toLowerCase(Locale.ROOT));
+		if (canonical == null || containsIgnoreCase(mentions, canonical)) {
+			return;
+		}
+		mentions.add(canonical);
+		autoMentions.add(canonical);
+	}
+
+	private static List<String> computeOperatorReplyAutoMentions(
+		ChannelSummary summary, ChannelEvent rootEvent, Collection<String> priorReplyActorIds,
+		Set<String> channelMembers, Set<String> existingMentions) {
+		Map<String, String> memberByLower = canonicalMembersByLower(channelMembers);
+		List<String> result = new ArrayList<>();
+		Set<String> seenLower = new LinkedHashSet<>();
+		if (existingMentions != null) {
+			for (String existing : existingMentions) {
+				if (existing != null && !existing.isBlank()) {
+					seenLower.add(existing.toLowerCase(Locale.ROOT));
+				}
+			}
+		}
+
+		Consumer<String> tryAddMember = candidate -> {
+			if (candidate == null || candidate.isBlank() || TigerTeamModel.OPERATOR_ACTOR.equalsIgnoreCase(candidate)) {
+				return;
+			}
+			String canonical = memberByLower.get(candidate.toLowerCase(Locale.ROOT));
+			if (canonical != null && seenLower.add(canonical.toLowerCase(Locale.ROOT))) {
+				result.add(canonical);
+			}
+		};
+
+		tryAddMember.accept(rootEvent.actorId());
+		if (rootEvent.mentions() != null) {
+			for (String m : rootEvent.mentions()) {
+				if (m == null || m.isBlank() || "all".equalsIgnoreCase(m) || "collaborators".equalsIgnoreCase(m)) {
+					continue;
+				}
+				if ("coordinator".equalsIgnoreCase(m)) {
+					if (summary.coordinatorId() != null && !summary.coordinatorId().isBlank()) {
+						tryAddMember.accept(summary.coordinatorId());
+					}
+				} else {
+					tryAddMember.accept(m);
+				}
+			}
+		}
+		if (priorReplyActorIds != null) {
+			for (String replier : priorReplyActorIds) {
+				tryAddMember.accept(replier);
+			}
+		}
+
+		if ((existingMentions == null || existingMentions.isEmpty()) && result.isEmpty()
+				&& summary.coordinatorId() != null && !summary.coordinatorId().isBlank()) {
+			result.add("coordinator");
+		}
+		return List.copyOf(result);
+	}
+
+	private List<String> listThreadReplyActorIdsInTx(Connection conn, String channel, long rootSeq)
+			throws SQLException {
+		List<String> actors = new ArrayList<>();
+		try (PreparedStatement ps = conn.prepareStatement(
+				"""
+						SELECT seq, channel, event_type, actor_id, target_id, summary, details_json, mentions_json, created_at, channel_seq
+						FROM channel_events
+						WHERE channel = ? AND seq > ? AND event_type = 'MESSAGE_POSTED' AND details_json LIKE '%"threadSeq"%'
+						ORDER BY seq ASC
+						""")) {
+			ps.setString(1, channel);
+			ps.setLong(2, rootSeq);
+			try (ResultSet rs = ps.executeQuery()) {
+				while (rs.next()) {
+					ChannelEvent ev = readEvent(rs);
+					if (ev.threadSeq() == rootSeq) {
+						actors.add(ev.actorId());
+					}
+				}
+			}
+		}
+		return actors;
+	}
+
 	public List<ChannelEvent> pollEvents(
 		String rawChannel, long afterSeq, int limit, Set<EventType> typeFilter, String mentionTargetAgentId) {
-		return pollEventsWithCursor(rawChannel, afterSeq, limit, typeFilter, mentionTargetAgentId).events();
+		return pollEventsWithCursor(rawChannel, afterSeq, limit, typeFilter, mentionTargetAgentId, null, true).events();
+	}
+
+	public List<ChannelEvent> pollEvents(
+		String rawChannel, long afterSeq, int limit, Set<EventType> typeFilter, String mentionTargetAgentId,
+		Long threadSeq, boolean includeThreadReplies) {
+		return pollEventsWithCursor(rawChannel, afterSeq, limit, typeFilter, mentionTargetAgentId, threadSeq,
+				includeThreadReplies).events();
 	}
 
 	public PollResult pollEventsWithCursor(
 		String rawChannel, long afterSeq, int limit, Set<EventType> typeFilter, String mentionTargetAgentId) {
+		return pollEventsWithCursor(rawChannel, afterSeq, limit, typeFilter, mentionTargetAgentId, null, true);
+	}
+
+	public PollResult pollEventsWithCursor(
+		String rawChannel, long afterSeq, int limit, Set<EventType> typeFilter, String mentionTargetAgentId,
+		Long threadSeq, boolean includeThreadReplies) {
+		if (threadSeq != null && !includeThreadReplies) {
+			throw new IllegalArgumentException("Cannot combine threadSeq with includeThreadReplies=false");
+		}
+		if (threadSeq != null && threadSeq <= 0L) {
+			throw new IllegalArgumentException("threadSeq must be positive");
+		}
 		String channel = normalizeChannelName(rawChannel);
 		String mentionAgent = (mentionTargetAgentId == null || mentionTargetAgentId.isBlank()) ? null
 				: validateAgentId(mentionTargetAgentId, false);
@@ -2660,31 +2879,108 @@ public class TigerTeamStore {
 				long scannedThroughSeq = floorSeq;
 				long scannedThroughChannelSeq = 0L;
 				boolean hitLimit = false;
-				try (PreparedStatement ps = conn.prepareStatement(
-						"""
-								SELECT seq, channel, event_type, actor_id, target_id, summary, details_json, mentions_json, created_at, channel_seq
-								FROM channel_events
-								WHERE channel = ? AND seq > ?
-								ORDER BY seq ASC
-								""")) {
-					ps.setString(1, channel);
-					ps.setLong(2, floorSeq);
-					try (ResultSet rs = ps.executeQuery()) {
-						while (rs.next()) {
-							ChannelEvent ev = readEvent(rs);
-							scannedThroughSeq = ev.seq();
-							// A legacy writer can append an unnumbered event after a numbered one.
-							scannedThroughChannelSeq = ev.channelSeq();
-							if (typeFilter != null && !typeFilter.isEmpty() && !typeFilter.contains(ev.type())) {
-								continue;
-							}
-							if (mentionAgent != null && !matchesAgentAttention(ev, mentionAgent, targetIsCoordinator)) {
-								continue;
-							}
-							out.add(ev);
+
+				if (threadSeq != null) {
+					ChannelEvent target = findEventBySeqInTx(conn, threadSeq);
+					if (target == null || !channel.equals(target.channel())) {
+						throw new IllegalArgumentException(
+								"threadSeq " + threadSeq + " does not exist in channel '" + channel + "'");
+					}
+					if (target.type() != EventType.MESSAGE_POSTED) {
+						throw new IllegalArgumentException(
+								"threadSeq " + threadSeq + " is not a MESSAGE_POSTED event (" + target.type() + ")");
+					}
+					long canonicalRootSeq = target.threadSeq() > 0L ? target.threadSeq() : target.seq();
+					ChannelEvent rootEvent = (canonicalRootSeq == target.seq()) ? target
+							: findEventBySeqInTx(conn, canonicalRootSeq);
+					if (rootEvent == null || !channel.equals(rootEvent.channel())
+							|| rootEvent.type() != EventType.MESSAGE_POSTED) {
+						throw new IllegalArgumentException("Canonical thread root " + canonicalRootSeq
+								+ " is missing or not a MESSAGE_POSTED event in channel '" + channel + "'");
+					}
+
+					if (canonicalRootSeq > floorSeq) {
+						scannedThroughSeq = rootEvent.seq();
+						scannedThroughChannelSeq = rootEvent.channelSeq();
+						boolean matchesType = typeFilter == null || typeFilter.isEmpty()
+								|| typeFilter.contains(rootEvent.type());
+						boolean matchesMention = mentionAgent == null
+								|| matchesAgentAttention(rootEvent, mentionAgent, targetIsCoordinator);
+						if (matchesType && matchesMention) {
+							out.add(rootEvent);
 							if (out.size() >= fetchLimit) {
 								hitLimit = true;
-								break;
+							}
+						}
+					}
+
+					if (!hitLimit) {
+						long replyFloor = Math.max(floorSeq, canonicalRootSeq);
+						try (PreparedStatement ps = conn.prepareStatement(
+								"""
+										SELECT seq, channel, event_type, actor_id, target_id, summary, details_json, mentions_json, created_at, channel_seq
+										FROM channel_events
+										WHERE channel = ? AND seq > ? AND event_type = 'MESSAGE_POSTED' AND details_json LIKE '%"threadSeq"%'
+										ORDER BY seq ASC
+										""")) {
+							ps.setString(1, channel);
+							ps.setLong(2, replyFloor);
+							try (ResultSet rs = ps.executeQuery()) {
+								while (rs.next()) {
+									ChannelEvent ev = readEvent(rs);
+									scannedThroughSeq = ev.seq();
+									scannedThroughChannelSeq = ev.channelSeq();
+									if (ev.threadSeq() != canonicalRootSeq) {
+										continue;
+									}
+									if (typeFilter != null && !typeFilter.isEmpty()
+											&& !typeFilter.contains(ev.type())) {
+										continue;
+									}
+									if (mentionAgent != null
+											&& !matchesAgentAttention(ev, mentionAgent, targetIsCoordinator)) {
+										continue;
+									}
+									out.add(ev);
+									if (out.size() >= fetchLimit) {
+										hitLimit = true;
+										break;
+									}
+								}
+							}
+						}
+					}
+				} else {
+					try (PreparedStatement ps = conn.prepareStatement(
+							"""
+									SELECT seq, channel, event_type, actor_id, target_id, summary, details_json, mentions_json, created_at, channel_seq
+									FROM channel_events
+									WHERE channel = ? AND seq > ?
+									ORDER BY seq ASC
+									""")) {
+						ps.setString(1, channel);
+						ps.setLong(2, floorSeq);
+						try (ResultSet rs = ps.executeQuery()) {
+							while (rs.next()) {
+								ChannelEvent ev = readEvent(rs);
+								scannedThroughSeq = ev.seq();
+								// A legacy writer can append an unnumbered event after a numbered one.
+								scannedThroughChannelSeq = ev.channelSeq();
+								if (!includeThreadReplies && ev.threadSeq() > 0L && !ev.threadBroadcast()) {
+									continue;
+								}
+								if (typeFilter != null && !typeFilter.isEmpty() && !typeFilter.contains(ev.type())) {
+									continue;
+								}
+								if (mentionAgent != null
+										&& !matchesAgentAttention(ev, mentionAgent, targetIsCoordinator)) {
+									continue;
+								}
+								out.add(ev);
+								if (out.size() >= fetchLimit) {
+									hitLimit = true;
+									break;
+								}
 							}
 						}
 					}
@@ -2701,6 +2997,162 @@ public class TigerTeamStore {
 			}
 		} catch (SQLException e) {
 			throw new IllegalStateException("Failed to poll events on channel " + channel, e);
+		}
+	}
+
+	private static final class ThreadAccumulator {
+		int replyCount;
+		final Set<String> replyActors = new LinkedHashSet<>();
+		boolean hasOperatorAdvice;
+		long lastReplySeq;
+		String lastReplyAt = "";
+	}
+
+	public List<ThreadSummary> listThreadSummaries(String rawChannel) {
+		String channel = normalizeChannelName(rawChannel);
+		try (Connection conn = openConnection()) {
+			conn.setAutoCommit(false);
+			try {
+				requireChannelSummary(conn, channel);
+				Map<Long, ThreadAccumulator> byRoot = new LinkedHashMap<>();
+				try (PreparedStatement ps = conn.prepareStatement(
+						"""
+								SELECT seq, channel, event_type, actor_id, target_id, summary, details_json, mentions_json, created_at, channel_seq
+								FROM channel_events
+								WHERE channel = ? AND event_type = 'MESSAGE_POSTED' AND details_json LIKE '%"threadSeq"%'
+								ORDER BY seq ASC
+								""")) {
+					ps.setString(1, channel);
+					try (ResultSet rs = ps.executeQuery()) {
+						while (rs.next()) {
+							ChannelEvent ev = readEvent(rs);
+							long rootSeq = ev.threadSeq();
+							if (rootSeq <= 0L) {
+								continue;
+							}
+							ThreadAccumulator acc = byRoot.computeIfAbsent(rootSeq, k -> new ThreadAccumulator());
+							acc.replyCount++;
+							acc.replyActors.add(ev.actorId());
+							if (TigerTeamModel.OPERATOR_ACTOR.equals(ev.actorId())) {
+								acc.hasOperatorAdvice = true;
+							}
+							acc.lastReplySeq = ev.seq();
+							acc.lastReplyAt = ev.createdAt();
+						}
+					}
+				}
+				List<ThreadSummary> out = new ArrayList<>(byRoot.size());
+				for (Map.Entry<Long, ThreadAccumulator> entry : byRoot.entrySet()) {
+					long rootSeq = entry.getKey();
+					ChannelEvent root = findEventBySeqInTx(conn, rootSeq);
+					if (root == null || !channel.equals(root.channel()) || root.type() != EventType.MESSAGE_POSTED) {
+						continue;
+					}
+					ThreadAccumulator acc = entry.getValue();
+					Set<String> participants = new LinkedHashSet<>();
+					participants.add(root.actorId());
+					participants.addAll(acc.replyActors);
+					out.add(new ThreadSummary(rootSeq, root.channelSeq(), acc.replyCount, List.copyOf(participants),
+							acc.hasOperatorAdvice, acc.lastReplySeq, acc.lastReplyAt));
+				}
+				out.sort((a, b) -> Long.compare(b.lastReplySeq(), a.lastReplySeq()));
+				conn.rollback();
+				return out;
+			} catch (Exception e) {
+				conn.rollback();
+				throw e;
+			}
+		} catch (SQLException e) {
+			throw new IllegalStateException("Failed to list threads on channel " + channel, e);
+		}
+	}
+
+	public ThreadView getThread(String rawChannel, long threadSeq, long afterSeq, int limit) {
+		if (threadSeq <= 0L) {
+			throw new IllegalArgumentException("threadSeq must be positive");
+		}
+		if (afterSeq < 0L) {
+			throw new IllegalArgumentException("afterSeq cannot be negative");
+		}
+		String channel = normalizeChannelName(rawChannel);
+		int fetchLimit = Math.max(1, Math.min(500, limit));
+		try (Connection conn = openConnection()) {
+			conn.setAutoCommit(false);
+			try {
+				ChannelSummary summary = requireChannelSummary(conn, channel);
+				ChannelEvent target = findEventBySeqInTx(conn, threadSeq);
+				if (target == null || !channel.equals(target.channel())) {
+					throw new IllegalArgumentException(
+							"threadSeq " + threadSeq + " does not exist in channel '" + channel + "'");
+				}
+				if (target.type() != EventType.MESSAGE_POSTED) {
+					throw new IllegalArgumentException(
+							"threadSeq " + threadSeq + " is not a MESSAGE_POSTED event (" + target.type() + ")");
+				}
+				long canonicalRootSeq = target.threadSeq() > 0L ? target.threadSeq() : target.seq();
+				ChannelEvent root = (canonicalRootSeq == target.seq()) ? target
+						: findEventBySeqInTx(conn, canonicalRootSeq);
+				if (root == null || !channel.equals(root.channel()) || root.type() != EventType.MESSAGE_POSTED) {
+					throw new IllegalArgumentException("Canonical thread root " + canonicalRootSeq
+							+ " is missing or not a MESSAGE_POSTED event in channel '" + channel + "'");
+				}
+
+				int replyCount = 0;
+				Set<String> participants = new LinkedHashSet<>();
+				participants.add(root.actorId());
+				List<String> allReplyActorIds = new ArrayList<>();
+				boolean hasOperatorAdvice = false;
+				long lastReplySeq = 0L;
+				String lastReplyAt = "";
+				boolean hasMoreReplies = false;
+				List<ChannelEvent> replies = new ArrayList<>();
+
+				try (PreparedStatement ps = conn.prepareStatement(
+						"""
+								SELECT seq, channel, event_type, actor_id, target_id, summary, details_json, mentions_json, created_at, channel_seq
+								FROM channel_events
+								WHERE channel = ? AND seq > ? AND event_type = 'MESSAGE_POSTED' AND details_json LIKE '%"threadSeq"%'
+								ORDER BY seq ASC
+								""")) {
+					ps.setString(1, channel);
+					ps.setLong(2, canonicalRootSeq);
+					try (ResultSet rs = ps.executeQuery()) {
+						while (rs.next()) {
+							ChannelEvent ev = readEvent(rs);
+							if (ev.threadSeq() != canonicalRootSeq) {
+								continue;
+							}
+							replyCount++;
+							participants.add(ev.actorId());
+							allReplyActorIds.add(ev.actorId());
+							if (TigerTeamModel.OPERATOR_ACTOR.equals(ev.actorId())) {
+								hasOperatorAdvice = true;
+							}
+							lastReplySeq = ev.seq();
+							lastReplyAt = ev.createdAt();
+							if (ev.seq() > afterSeq) {
+								if (replies.size() < fetchLimit) {
+									replies.add(ev);
+								} else {
+									hasMoreReplies = true;
+								}
+							}
+						}
+					}
+				}
+
+				List<String> notifyOnOperatorReply = computeOperatorReplyAutoMentions(summary, root, allReplyActorIds,
+						listChannelMemberIds(conn, channel), Set.of());
+				conn.rollback();
+				return new ThreadView(channel, canonicalRootSeq, root.channelSeq(), root, replyCount,
+						List.copyOf(participants), notifyOnOperatorReply, hasOperatorAdvice, lastReplySeq, lastReplyAt,
+						hasMoreReplies, List.copyOf(replies));
+			} catch (Exception e) {
+				conn.rollback();
+				throw e;
+			}
+		} catch (SQLException e) {
+			throw new IllegalStateException("Failed to read thread " + threadSeq + " on channel " + channel, e);
 		}
 	}
 

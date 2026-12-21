@@ -81,6 +81,7 @@ import se.hirt.mcp.tigerteam.TigerTeamModel.JoinResult;
 import se.hirt.mcp.tigerteam.TigerTeamModel.LeaderAnnouncement;
 import se.hirt.mcp.tigerteam.TigerTeamModel.LockListing;
 import se.hirt.mcp.tigerteam.TigerTeamModel.LockResult;
+import se.hirt.mcp.tigerteam.TigerTeamModel.MessageKind;
 import se.hirt.mcp.tigerteam.TigerTeamModel.NodeHeartbeatRequest;
 import se.hirt.mcp.tigerteam.TigerTeamModel.PollResult;
 import se.hirt.mcp.tigerteam.TigerTeamModel.VoteRequest;
@@ -151,8 +152,8 @@ public class TigerTeamClusterService {
 
 	private static final Set<String> MUTATING_RPC_OPS = Set.of("createChannel", "joinChannel", "leaveChannel",
 			"resetMemberSessionToken", "setCoordinator", "updateMemberStatus", "writeDocument",
-			"setDocumentPermissions", "deleteDocument", "postMessage", "acquireLock", "renewLock", "releaseLock",
-			"forceReleaseLock");
+			"setDocumentPermissions", "deleteDocument", "postMessage", "postThreadedMessage", "acquireLock",
+			"renewLock", "releaseLock", "forceReleaseLock");
 
 	/**
 	 * Start of the error a Hub gives for an operation it does not know. Part of the protocol 1
@@ -197,12 +198,20 @@ public class TigerTeamClusterService {
 	private record RemoteRpcError(int statusCode, String errorType, String message, int hubProtocolVersion) {
 
 		/**
-		 * True only for the two refusals a protocol 1 Hub gives because it predates advisory locks:
-		 * an unknown operation, or an event-type filter naming a lock event. Every other error,
-		 * including any error from a protocol 2 Hub, stays an error.
+		 * True only for refusals from an older Hub that predates the requested feature: an unknown
+		 * operation or lock event-type filter on a protocol 1 Hub, or the two dedicated thread
+		 * operations ({@code postThreadedMessage} / {@code pollEventsThreaded}) on any Hub build
+		 * lacking message-thread support. Every other error stays an error.
 		 */
-		boolean isLegacyHubWithoutLocks() {
-			if (hubProtocolVersion >= 2 || !"IllegalArgumentException".equals(errorType) || message == null) {
+		boolean isLegacyHubUnsupportedOp() {
+			if (!"IllegalArgumentException".equals(errorType) || message == null) {
+				return false;
+			}
+			if ((UNKNOWN_RPC_OP_PREFIX + "postThreadedMessage").equals(message)
+					|| (UNKNOWN_RPC_OP_PREFIX + "pollEventsThreaded").equals(message)) {
+				return true;
+			}
+			if (hubProtocolVersion >= 2) {
 				return false;
 			}
 			return message.startsWith(UNKNOWN_RPC_OP_PREFIX)
@@ -1263,10 +1272,17 @@ public class TigerTeamClusterService {
 
 	public ChannelEvent postMessage(
 		String channel, String actorId, String kind, String subject, String body, List<String> explicitMentions) {
+		return postMessage(channel, actorId, kind, subject, body, explicitMentions, null, false);
+	}
+
+	public ChannelEvent postMessage(
+		String channel, String actorId, String kind, String subject, String body, List<String> explicitMentions,
+		Long replyToSeq, Boolean broadcast) {
 		awaitBootstrappedForOperation();
 		if (mode == ClusterMode.HUB) {
-			return store.postMessage(channel, actorId, kind, subject, body, explicitMentions);
+			return store.postMessage(channel, actorId, kind, subject, body, explicitMentions, replyToSeq, broadcast);
 		}
+		boolean needsV2Op = (replyToSeq != null) || Boolean.TRUE.equals(broadcast) || MessageKind.isV2Only(kind);
 		Map<String, Object> args = new LinkedHashMap<>();
 		args.put("channel", channel);
 		args.put("actorId", actorId);
@@ -1274,32 +1290,69 @@ public class TigerTeamClusterService {
 		args.put("subject", subject);
 		args.put("body", body);
 		args.put("explicitMentions", explicitMentions);
+		if (needsV2Op) {
+			if (replyToSeq != null) {
+				args.put("replyToSeq", replyToSeq);
+			}
+			if (Boolean.TRUE.equals(broadcast)) {
+				args.put("broadcast", true);
+			}
+		}
 		attachAgentToken(args, channel, actorId);
-		ChannelEvent res = callHubRpc("postMessage", args, new TypeReference<>() {
-		}, reqId -> runIdempotentLocal(reqId, "postMessage", new TypeReference<>() {
-		}, () -> store.postMessage(channel, actorId, kind, subject, body, explicitMentions)));
+		ChannelEvent res;
+		if (!needsV2Op) {
+			res = callHubRpc("postMessage", args, new TypeReference<>() {
+			}, reqId -> runIdempotentLocal(reqId, "postMessage", new TypeReference<>() {
+			}, () -> store.postMessage(channel, actorId, kind, subject, body, explicitMentions)));
+		} else {
+			try {
+				res = callHubRpc("postThreadedMessage", args, new TypeReference<>() {
+				}, reqId -> runIdempotentLocal(reqId, "postMessage", new TypeReference<>() {
+				}, () -> store.postMessage(channel, actorId, kind, subject, body, explicitMentions, replyToSeq,
+						broadcast)));
+			} catch (LegacyHubUnsupportedException e) {
+				throw new IllegalStateException(
+						"Message threads and COMMENT/SUGGESTION/ADVICE/PERMISSION_REQUEST kinds are not supported by the active Hub",
+						e);
+			}
+		}
 		syncSnapshotFromActiveHubAsync();
 		return res;
 	}
 
 	public List<ChannelEvent> pollEvents(
 		String channel, long afterSeq, int limit, Set<EventType> typeFilter, String mentionTargetAgentId) {
-		return pollEventsWithCursor(channel, afterSeq, limit, typeFilter, mentionTargetAgentId).events();
+		return pollEventsWithCursor(channel, afterSeq, limit, typeFilter, mentionTargetAgentId, null, true).events();
 	}
 
 	public PollResult pollEventsWithCursor(
 		String channel, long afterSeq, int limit, Set<EventType> typeFilter, String mentionTargetAgentId) {
-		return pollEventsWithCursor(channel, afterSeq, limit, typeFilter, mentionTargetAgentId,
+		return pollEventsWithCursor(channel, afterSeq, limit, typeFilter, mentionTargetAgentId, null, true,
 				TigerTeamEventView.FULL);
+	}
+
+	public PollResult pollEventsWithCursor(
+		String channel, long afterSeq, int limit, Set<EventType> typeFilter, String mentionTargetAgentId,
+		Long threadSeq, boolean includeThreadReplies) {
+		return pollEventsWithCursor(channel, afterSeq, limit, typeFilter, mentionTargetAgentId, threadSeq,
+				includeThreadReplies, TigerTeamEventView.FULL);
 	}
 
 	PollResult pollEventsWithCursor(
 		String channel, long afterSeq, int limit, Set<EventType> typeFilter, String mentionTargetAgentId,
 		TigerTeamEventView view) {
+		return pollEventsWithCursor(channel, afterSeq, limit, typeFilter, mentionTargetAgentId, null, true, view);
+	}
+
+	PollResult pollEventsWithCursor(
+		String channel, long afterSeq, int limit, Set<EventType> typeFilter, String mentionTargetAgentId,
+		Long threadSeq, boolean includeThreadReplies, TigerTeamEventView view) {
 		awaitBootstrappedForOperation();
 		if (mode == ClusterMode.HUB) {
-			return view.apply(store.pollEventsWithCursor(channel, afterSeq, limit, typeFilter, mentionTargetAgentId));
+			return view.apply(store.pollEventsWithCursor(channel, afterSeq, limit, typeFilter, mentionTargetAgentId,
+					threadSeq, includeThreadReplies));
 		}
+		boolean needsThreadedOp = (threadSeq != null) || !includeThreadReplies;
 		Map<String, Object> args = new LinkedHashMap<>();
 		args.put("channel", channel);
 		args.put("afterSeq", afterSeq);
@@ -1308,15 +1361,23 @@ public class TigerTeamClusterService {
 			args.put("typeFilter", typeFilter.stream().map(Enum::name).toList());
 		}
 		args.put("mentionTargetAgentId", mentionTargetAgentId);
+		if (needsThreadedOp) {
+			if (threadSeq != null) {
+				args.put("threadSeq", threadSeq);
+			}
+			args.put("includeThreadReplies", includeThreadReplies);
+		}
 		// A mention filter narrows a public event stream. It never needs a member credential.
 		try {
 			view.addArguments(args);
-			return view.apply(callHubRpc("pollEventsWithCursor", args, POLL_RESULT_TYPE,
-					id -> store.pollEventsWithCursor(channel, afterSeq, limit, typeFilter, mentionTargetAgentId)));
+			String opName = needsThreadedOp ? "pollEventsThreaded" : "pollEventsWithCursor";
+			return view.apply(callHubRpc(opName, args, POLL_RESULT_TYPE, id -> store.pollEventsWithCursor(channel,
+					afterSeq, limit, typeFilter, mentionTargetAgentId, threadSeq, includeThreadReplies)));
 		} catch (LegacyHubUnsupportedException e) {
-			// A protocol 1 Hub cannot parse a lock event type in a filter. It emits no lock events either, so
-			// the local replica gives the same answer the Hub would have given without those types.
-			return view.apply(store.pollEventsWithCursor(channel, afterSeq, limit, typeFilter, mentionTargetAgentId));
+			// An older Hub without locks or threads emits neither lock events nor thread replies, so
+			// the local replica gives the exact answer without advancing past unseen remote events.
+			return view.apply(store.pollEventsWithCursor(channel, afterSeq, limit, typeFilter, mentionTargetAgentId,
+					threadSeq, includeThreadReplies));
 		}
 	}
 
@@ -2859,7 +2920,7 @@ public class TigerTeamClusterService {
 	}
 
 	private static void rethrowRemoteBusinessError(RemoteRpcError err) {
-		if (err.isLegacyHubWithoutLocks()) {
+		if (err.isLegacyHubUnsupportedOp()) {
 			throw new LegacyHubUnsupportedException(err.message());
 		}
 		switch (err.errorType()) {
@@ -3012,6 +3073,15 @@ public class TigerTeamClusterService {
 					? list.stream().map(Object::toString).toList() : List.of();
 			yield store.postMessage(ch, actor, str(a.get("kind")), str(a.get("subject")), str(a.get("body")), mentions);
 		}
+		case "postThreadedMessage" -> {
+			String ch = str(a.get("channel"));
+			String actor = rpcRequiredNonOperatorAgent(a.get("actorId"));
+			store.verifyRpcAgentAuthority(ch, actor, agentToken, false);
+			List<String> mentions = a.get("explicitMentions") instanceof List<?> list
+					? list.stream().map(Object::toString).toList() : List.of();
+			yield store.postMessage(ch, actor, str(a.get("kind")), str(a.get("subject")), str(a.get("body")), mentions,
+					longObj(a.get("replyToSeq")), bool(a.get("broadcast"), false));
+		}
 		case "pollEvents" -> {
 			Set<EventType> types = parseEventTypesList(a.get("typeFilter"));
 			yield eventView(a).apply(store.pollEvents(str(a.get("channel")), longVal(a.get("afterSeq"), 0L),
@@ -3021,6 +3091,12 @@ public class TigerTeamClusterService {
 			Set<EventType> types = parseEventTypesList(a.get("typeFilter"));
 			yield eventView(a).apply(store.pollEventsWithCursor(str(a.get("channel")), longVal(a.get("afterSeq"), 0L),
 					intVal(a.get("limit"), 50), types, rpcOptionalNonOperatorAgent(a.get("mentionTargetAgentId"))));
+		}
+		case "pollEventsThreaded" -> {
+			Set<EventType> types = parseEventTypesList(a.get("typeFilter"));
+			yield eventView(a).apply(store.pollEventsWithCursor(str(a.get("channel")), longVal(a.get("afterSeq"), 0L),
+					intVal(a.get("limit"), 50), types, rpcOptionalNonOperatorAgent(a.get("mentionTargetAgentId")),
+					longObj(a.get("threadSeq")), bool(a.get("includeThreadReplies"), true)));
 		}
 		case "acquireLock" -> {
 			String ch = str(a.get("channel"));

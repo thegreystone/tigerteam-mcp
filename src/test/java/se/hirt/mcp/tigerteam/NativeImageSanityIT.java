@@ -181,8 +181,9 @@ class NativeImageSanityIT {
 							+ "\"channel\":\"native-smoke\",\"body\":\"Native smoke wave ready @all\"}}}");
 			String postResp = readResponse(stdout, 7, 10_000);
 			assertNotNull(postResp, "No response for postMessage");
-			assertFalse(mapper.readTree(postResp).path("result").path("isError").asBoolean(false),
-					"postMessage returned error: " + postResp);
+			JsonNode rootPosted = toolJson(postResp, "postMessage");
+			long rootMessageSeq = rootPosted.path("seq").asLong();
+			assertTrue(rootMessageSeq > 0L, "Expected positive seq on posted root message: " + rootPosted);
 
 			sendLine(stdin, "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{"
 					+ "\"name\":\"pollEvents\",\"arguments\":{\"channel\":\"native-smoke\",\"afterSeq\":0}}}");
@@ -215,6 +216,23 @@ class NativeImageSanityIT {
 				assertFalse(message.get("details").has("body"));
 				assertEquals("Nat\u2026", message.get("details").get("bodyPreview").asString());
 			}
+
+			// 6a. 1-level message threads & ThreadSummary/ThreadView native reflection
+			sendLine(stdin,
+					"{\"jsonrpc\":\"2.0\",\"id\":33,\"method\":\"tools/call\",\"params\":{"
+							+ "\"name\":\"postMessage\",\"arguments\":{\"channel\":\"native-smoke\","
+							+ "\"kind\":\"SUGGESTION\",\"replyToSeq\":" + rootMessageSeq
+							+ ",\"body\":\"Native thread suggestion\"}}}");
+			JsonNode replyPosted = toolJson(readResponse(stdout, 33, 10_000), "postMessage");
+			assertEquals(rootMessageSeq, replyPosted.path("details").path("threadSeq").asLong());
+			assertEquals("SUGGESTION", replyPosted.path("details").path("kind").asString(""));
+
+			sendLine(stdin,
+					"{\"jsonrpc\":\"2.0\",\"id\":34,\"method\":\"tools/call\",\"params\":{"
+							+ "\"name\":\"pollEvents\",\"arguments\":{\"channel\":\"native-smoke\","
+							+ "\"afterSeq\":0,\"threadSeq\":" + rootMessageSeq + "}}}");
+			JsonNode threadPoll = toolJson(readResponse(stdout, 34, 10_000), "pollEvents");
+			assertEquals(2, threadPoll.path("count").asInt(), "Expected root + 1 reply in thread poll: " + threadPoll);
 
 			// 6b. Advisory locks: lock records through native reflection, the lock table, typed lock events
 			sendLine(stdin,
@@ -314,6 +332,24 @@ class NativeImageSanityIT {
 			assertEquals(200, channelsResp.statusCode(), "GET /api/channels must return 200 in native mode");
 			assertTrue(channelsResp.body().contains("native-smoke"),
 					"Expected native-smoke channel in /api/channels: " + channelsResp.body());
+
+			HttpResponse<String> threadsResp = http
+					.send(HttpRequest.newBuilder(URI.create(loopbackBaseUrl + "/api/channels/native-smoke/threads"))
+							.timeout(Duration.ofSeconds(5)).GET().build(), HttpResponse.BodyHandlers.ofString());
+			assertEquals(200, threadsResp.statusCode(), "GET /threads must return 200 in native mode");
+			JsonNode threadsJson = mapper.readTree(threadsResp.body());
+			assertEquals(1, threadsJson.path("count").asInt(), "Expected 1 thread summary: " + threadsResp.body());
+			assertEquals(rootMessageSeq, threadsJson.path("threads").path(0).path("threadSeq").asLong());
+
+			HttpResponse<String> threadViewResp = http.send(HttpRequest
+					.newBuilder(URI.create(loopbackBaseUrl + "/api/channels/native-smoke/threads/" + rootMessageSeq))
+					.timeout(Duration.ofSeconds(5)).GET().build(), HttpResponse.BodyHandlers.ofString());
+			assertEquals(200, threadViewResp.statusCode(), "GET /threads/:seq must return 200 in native mode");
+			JsonNode threadViewJson = mapper.readTree(threadViewResp.body());
+			assertEquals(1, threadViewJson.path("replyCount").asInt(),
+					"Expected 1 thread reply in ThreadView: " + threadViewResp.body());
+			assertTrue(threadViewJson.path("notifyOnOperatorReply").toString().contains("gemini"),
+					"Expected gemini in notifyOnOperatorReply: " + threadViewResp.body());
 
 			HttpResponse<String> mcpHttpInit = http.send(HttpRequest.newBuilder(URI.create(loopbackBaseUrl + "/mcp"))
 					.timeout(Duration.ofSeconds(5)).header("Content-Type", "application/json")

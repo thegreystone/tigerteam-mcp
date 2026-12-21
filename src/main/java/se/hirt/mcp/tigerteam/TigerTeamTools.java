@@ -75,7 +75,7 @@ import java.util.Set;
  */
 @ApplicationScoped
 public class TigerTeamTools {
-	private static final String EVENT_HELP = " Only global seq is a cursor. A positive channelSeq or lastChannelSeq counts events in one channel. Zero means empty or unknown (for example on a legacy Hub). To fetch a full body, call pollEvents(channel, afterSeq=event.seq-1, limit=1) with default options.";
+	private static final String EVENT_HELP = " Only global seq is a cursor. A positive channelSeq or lastChannelSeq counts events in one channel. Zero means empty or unknown (for example on a legacy Hub). To fetch a full body, call pollEvents(channel, afterSeq=event.seq-1, limit=1) with default options. Threaded replies carry details.threadSeq; call pollEvents(channel, afterSeq=0, threadSeq=N) to read a full thread.";
 
 	@Inject
 	TigerTeamClusterService cluster;
@@ -689,25 +689,36 @@ public class TigerTeamTools {
 		}
 	}
 
-	@Tool(description = "Posts an immutable message, proposal, review request, review verdict, blocker, or decision to a channel. Automatically extracts prose @mentions (case-insensitively for channel members and @coordinator/@collaborators/@all, including standalone `@<member>` inline code spans and `@a/@b` chains, while ignoring fenced code blocks and general inline code / Java annotations) as well as explicit mentions, waking waiting agents immediately.", annotations = @Tool.Annotations(readOnlyHint = false, destructiveHint = false, idempotentHint = false))
+	public String postMessage(
+		String channel, String body, String kind, String subject, String mentions, String agentId,
+		McpConnection connection, McpLog mcpLog) {
+		return postMessage(channel, body, kind, subject, mentions, null, false, agentId, connection, mcpLog);
+	}
+
+	@Tool(description = "Posts an immutable message, proposal, review request, review verdict, blocker, decision, comment, suggestion, advice, or permission request to a channel (top-level or as a 1-level Slack-style thread reply via replyToSeq). Automatically extracts prose @mentions (case-insensitively for channel members and @coordinator/@collaborators/@all, including standalone `@<member>` inline code spans and `@a/@b` chains, while ignoring fenced code blocks and general inline code / Java annotations), explicit mentions, and thread-participant / PERMISSION_REQUEST wake-ups, waking waiting agents immediately.", annotations = @Tool.Annotations(readOnlyHint = false, destructiveHint = false, idempotentHint = false))
 	public String postMessage(
 		@ToolArg(description = "Channel name")
 		String channel,
 		@ToolArg(description = "Message body (Markdown supported; prose @mentions and standalone `@<member>` spans are extracted automatically while fenced code and `@Annotation(...)` tokens are ignored)")
 		String body,
-		@ToolArg(description = "Message category: 'CHAT', 'PROPOSAL', 'REVIEW_REQUEST', 'REVIEW_VERDICT', 'BLOCKER', 'DECISION', or 'DIRECTIVE' (default 'CHAT')", required = false, defaultValue = "CHAT")
+		@ToolArg(description = "Message category: 'CHAT', 'PROPOSAL', 'REVIEW_REQUEST', 'REVIEW_VERDICT', 'BLOCKER', 'DECISION', 'DIRECTIVE', 'COMMENT', 'SUGGESTION', 'ADVICE', or 'PERMISSION_REQUEST' (default 'CHAT')", required = false, defaultValue = "CHAT")
 		String kind,
 		@ToolArg(description = "Optional short subject line", required = false)
 		String subject,
 		@ToolArg(description = "Optional comma-separated explicit @mention targets (e.g. 'codex,coordinator')", required = false)
 		String mentions,
+		@ToolArg(description = "Optional global event seq of a MESSAGE_POSTED event in this channel to reply to in a 1-level thread (replies to replies normalize automatically to the canonical thread root while recording details.replyToSeq)", required = false)
+		Long replyToSeq,
+		@ToolArg(description = "When replying in a thread (replyToSeq set), true ('Also send to #channel') broadcasts the reply to top-level channel streams too (default false)", required = false, defaultValue = "false")
+		Boolean broadcast,
 		@ToolArg(description = "Sender agentId (optional if bound via joinChannel)", required = false)
 		String agentId, McpConnection connection, McpLog mcpLog) {
 		String actor = requireActor(agentId, connection, channel, "postMessage");
 		try {
 			eventHub.bindSession(connection, mcpLog, channel, actor);
 			List<String> mentionList = splitCsv(mentions);
-			ChannelEvent ev = cluster.postMessage(channel, actor, kind, subject, body, mentionList);
+			ChannelEvent ev = cluster.postMessage(channel, actor, kind, subject, body, mentionList, replyToSeq,
+					broadcast);
 			return toJson(ev);
 		} catch (Exception e) {
 			throw failure("postMessage failed", e);
@@ -826,7 +837,15 @@ public class TigerTeamTools {
 	public String pollEvents(
 		String channel, long afterSeq, Integer limit, String eventTypes, Boolean relevantToMeOnly, String agentId,
 		McpConnection connection) {
-		return pollEvents(channel, afterSeq, limit, eventTypes, relevantToMeOnly, agentId, true, null, connection);
+		return pollEvents(channel, afterSeq, limit, eventTypes, relevantToMeOnly, agentId, true, null, null, true,
+				connection);
+	}
+
+	public String pollEvents(
+		String channel, long afterSeq, Integer limit, String eventTypes, Boolean relevantToMeOnly, String agentId,
+		Boolean includeMessageBodies, Integer maxBodyPreviewChars, McpConnection connection) {
+		return pollEvents(channel, afterSeq, limit, eventTypes, relevantToMeOnly, agentId, includeMessageBodies,
+				maxBodyPreviewChars, null, true, connection);
 	}
 
 	@Tool(description = "Polls channel events strictly after 'afterSeq' without waiting. Returns events in ascending sequence order along with 'lastSeq' to pass into the next pollEvents or waitForEvents call."
@@ -847,13 +866,19 @@ public class TigerTeamTools {
 		@ToolArg(description = "Include details.body (default true). False omits it and optionally returns a preview.", required = false, defaultValue = "true")
 		Boolean includeMessageBodies,
 		@ToolArg(description = "Optional body or preview length including the ellipsis. Zero omits bodies. Omit for full length.", required = false)
-		Integer maxBodyPreviewChars, McpConnection connection) {
+		Integer maxBodyPreviewChars,
+		@ToolArg(description = "Optional global event seq of a thread root (or reply, normalized to its canonical root) to read only that thread's root and replies", required = false)
+		Long threadSeq,
+		@ToolArg(description = "Include non-broadcast thread replies in the channel stream (default true). When false, returns only top-level events and broadcast replies (note: combining includeThreadReplies=false with relevantToMeOnly=true skips non-broadcast thread replies mentioning the caller while advancing lastSeq past them; keep default true for agent listeners).", required = false, defaultValue = "true")
+		Boolean includeThreadReplies, McpConnection connection) {
 		try {
 			Set<EventType> types = parseEventTypes(eventTypes);
 			boolean onlyMe = relevantToMeOnly != null && relevantToMeOnly;
 			String targetAgent = eventAudience(channel, agentId, connection, onlyMe).target();
 			int max = limit != null ? limit : 50;
-			PollResult poll = cluster.pollEventsWithCursor(channel, afterSeq, max, types, targetAgent,
+			boolean withReplies = !Boolean.FALSE.equals(includeThreadReplies);
+			PollResult poll = cluster.pollEventsWithCursor(channel, afterSeq, max, types, targetAgent, threadSeq,
+					withReplies,
 					new TigerTeamEventView(!Boolean.FALSE.equals(includeMessageBodies), maxBodyPreviewChars));
 			List<ChannelEvent> events = poll.events();
 			long lastSeq = poll.scannedThroughSeq();

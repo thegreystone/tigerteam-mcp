@@ -43,9 +43,12 @@ import se.hirt.mcp.tigerteam.TigerTeamModel.ChannelState;
 import se.hirt.mcp.tigerteam.TigerTeamModel.ChannelSummary;
 import se.hirt.mcp.tigerteam.TigerTeamModel.DocumentSnapshot;
 import se.hirt.mcp.tigerteam.TigerTeamModel.DocumentSummary;
+import se.hirt.mcp.tigerteam.TigerTeamModel.ThreadSummary;
+import se.hirt.mcp.tigerteam.TigerTeamModel.ThreadView;
 
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.Base64;
 import java.util.List;
 import java.util.Locale;
@@ -242,10 +245,41 @@ public class OperatorWebConsole {
 				requireLocalHubForOperatorWrite();
 				String channel = ctx.pathParam("channel");
 				Map<String, Object> body = parseBody(ctx);
-				String kind = str(body.get("kind"));
-				ChannelEvent ev = store.postMessage(channel, TigerTeamModel.OPERATOR_ACTOR,
-						kind != null ? kind : "DIRECTIVE", str(body.get("subject")), str(body.get("body")), List.of());
+				Long replyToSeq = parseOptionalPositiveLongField(body.get("replyToSeq"), "replyToSeq");
+				Boolean broadcast = parseOptionalBooleanField(body.get("broadcast"), "broadcast");
+				List<String> mentions = parseOptionalMentionsField(body.get("mentions"));
+				String rawKind = str(body.get("kind"));
+				String effectiveKind = (rawKind != null && !rawKind.isBlank()) ? rawKind
+						: (replyToSeq != null ? "COMMENT" : "DIRECTIVE");
+				ChannelEvent ev = store.postMessage(channel, TigerTeamModel.OPERATOR_ACTOR, effectiveKind,
+						str(body.get("subject")), str(body.get("body")), mentions, replyToSeq, broadcast);
 				writeJson(ctx, 200, ev);
+			});
+		});
+
+		router.get("/api/channels/:channel/threads").handler(ctx -> {
+			if (!authorizeOperator(ctx, false)) {
+				return;
+			}
+			runBlocking(ctx, () -> {
+				String channel = ctx.pathParam("channel");
+				List<ThreadSummary> threads = store.listThreadSummaries(channel);
+				writeJson(ctx, 200, Map.of("channel", TigerTeamStore.normalizeChannelName(channel), "count",
+						threads.size(), "threads", threads));
+			});
+		});
+
+		router.get("/api/channels/:channel/threads/:threadSeq").handler(ctx -> {
+			if (!authorizeOperator(ctx, false)) {
+				return;
+			}
+			runBlocking(ctx, () -> {
+				String channel = ctx.pathParam("channel");
+				long threadSeq = parsePositiveLongParam(ctx.pathParam("threadSeq"), "threadSeq");
+				long afterSeq = parseNonNegativeLongParam(ctx.request().getParam("afterSeq"), "afterSeq", 0L);
+				int limit = parsePositiveBoundedIntParam(ctx.request().getParam("limit"), "limit", 200, 500);
+				ThreadView view = store.getThread(channel, threadSeq, afterSeq, limit);
+				writeJson(ctx, 200, view);
 			});
 		});
 
@@ -439,6 +473,121 @@ public class OperatorWebConsole {
 
 	private static String str(Object o) {
 		return o == null ? null : o.toString();
+	}
+
+	private static Long parseOptionalPositiveLongField(Object raw, String fieldName) {
+		if (raw == null) {
+			return null;
+		}
+		if (raw instanceof Number n) {
+			if (raw instanceof Double || raw instanceof Float) {
+				double d = n.doubleValue();
+				if (!Double.isFinite(d) || d != Math.rint(d)) {
+					throw new IllegalArgumentException(fieldName + " must be a positive integer");
+				}
+			}
+			long v = n.longValue();
+			if (v <= 0L) {
+				throw new IllegalArgumentException(fieldName + " must be positive");
+			}
+			return v;
+		}
+		String s = raw.toString().trim();
+		if (s.isEmpty()) {
+			return null;
+		}
+		return parsePositiveLongParam(s, fieldName);
+	}
+
+	private static Boolean parseOptionalBooleanField(Object raw, String fieldName) {
+		if (raw == null) {
+			return Boolean.FALSE;
+		}
+		if (raw instanceof Boolean b) {
+			return b;
+		}
+		String s = raw.toString().trim();
+		if (s.isEmpty()) {
+			return Boolean.FALSE;
+		}
+		if ("true".equalsIgnoreCase(s)) {
+			return Boolean.TRUE;
+		}
+		if ("false".equalsIgnoreCase(s)) {
+			return Boolean.FALSE;
+		}
+		throw new IllegalArgumentException(fieldName + " must be a boolean");
+	}
+
+	private static List<String> parseOptionalMentionsField(Object raw) {
+		if (raw == null) {
+			return List.of();
+		}
+		if (raw instanceof List<?> list) {
+			List<String> out = new ArrayList<>(list.size());
+			for (Object item : list) {
+				if (item != null && !item.toString().isBlank()) {
+					out.add(item.toString().trim());
+				}
+			}
+			return out;
+		}
+		String s = raw.toString().trim();
+		if (s.isEmpty()) {
+			return List.of();
+		}
+		List<String> out = new ArrayList<>();
+		for (String part : s.split(",")) {
+			if (!part.isBlank()) {
+				out.add(part.trim());
+			}
+		}
+		return out;
+	}
+
+	private static long parsePositiveLongParam(String raw, String paramName) {
+		if (raw == null || raw.isBlank()) {
+			throw new IllegalArgumentException(paramName + " is required");
+		}
+		try {
+			long v = Long.parseLong(raw.trim());
+			if (v <= 0L) {
+				throw new IllegalArgumentException(paramName + " must be positive");
+			}
+			return v;
+		} catch (NumberFormatException e) {
+			throw new IllegalArgumentException(paramName + " must be a valid integer");
+		}
+	}
+
+	private static long parseNonNegativeLongParam(String raw, String paramName, long defaultValue) {
+		if (raw == null || raw.isBlank()) {
+			return defaultValue;
+		}
+		try {
+			long v = Long.parseLong(raw.trim());
+			if (v < 0L) {
+				throw new IllegalArgumentException(paramName + " cannot be negative");
+			}
+			return v;
+		} catch (NumberFormatException e) {
+			throw new IllegalArgumentException(paramName + " must be a valid integer");
+		}
+	}
+
+	private static int parsePositiveBoundedIntParam(String raw, String paramName, int defaultValue, int maxValue) {
+		if (raw == null || raw.isBlank()) {
+			return defaultValue;
+		}
+		try {
+			int v = Integer.parseInt(raw.trim());
+			if (v <= 0) {
+				throw new IllegalArgumentException(paramName + " must be positive");
+			}
+			return Math.min(maxValue, v);
+		} catch (NumberFormatException e) {
+			throw new IllegalArgumentException(paramName + " must be a valid integer");
+		}
 	}
 
 	@FunctionalInterface

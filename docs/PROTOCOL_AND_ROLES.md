@@ -100,6 +100,28 @@ A separate local listener can use `pollEvents` or `waitForEvents` with `relevant
 - Calling `waitForEvents(channel, afterSeq, relevantToMeOnly=true)` holds a non-blocking Mutiny `Uni` (supporting MCP `Cancellation` and `Progress` notifications) and wakes immediately when an event targets the caller, its role, `@all`, `PLAN.md`, or `COORDINATOR_CHANGED`.
 - Persistent MCP connections (STDIO, HTTP/SSE `/mcp/sse`, and Streamable HTTP `/mcp` clients that open a `GET /mcp` SSE notification stream) also receive live connection-level push notifications (`notifications/resources/updated`, `notifications/resources/list_changed`, and `notifications/message` log alerts). Request/response-only Streamable HTTP clients that do not hold an open `GET /mcp` SSE stream receive events reliably via `waitForEvents` and `pollEvents`.
 
+### Slack-Style 1-Level Message Threads, Human Advice & Coordinator Permission Routing
+
+`postMessage` supports flat 1-level Slack-style message threads as well as dedicated human-guidance and permission-coordination categories:
+
+- **Creating & replying to threads (`replyToSeq` & `broadcast`):**
+  - Pass `replyToSeq` pointing to any `MESSAGE_POSTED` event in the same channel (system, document, and advisory lock events cannot be replied to).
+  - Replying to a root message `R` stores `details.threadSeq = R`. Replying to an existing reply `R1` inside thread `R` automatically normalizes to the same flat 1-level thread (`details.threadSeq = R`) while recording the direct parent in `details.replyToSeq = R1`.
+  - Pass `broadcast=true` (*"Also send to `#channel`"*) alongside `replyToSeq` to store `details.broadcast = true` so top-level stream views (`includeThreadReplies=false`) include the reply as well.
+- **Human advice & permission categories (`MessageKind`):**
+  - In addition to `CHAT`, `PROPOSAL`, `REVIEW_REQUEST`, `REVIEW_VERDICT`, `BLOCKER`, `DECISION`, and `DIRECTIVE`, `postMessage` supports **`COMMENT`**, **`SUGGESTION`**, **`ADVICE`**, and **`PERMISSION_REQUEST`**.
+  - During unattended multi-agent channel work, collaborators should avoid actions that trigger local interactive terminal prompts and instead post a `PERMISSION_REQUEST` in the active thread to coordinate team policy with `@coordinator` (channel replies coordinate team policy and do not replace the user's or harness's own sandbox or approval controls).
+- **Automatic wake-ups & `details.autoMentions`:**
+  - **Agent thread reply:** automatically mentions the thread root author (and the direct `replyToSeq` author when replying to a reply) if they are current channel members other than the sender.
+  - **Operator thread reply (`POST /api/channels/:channel/messages`):** automatically mentions current non-operator channel members participating in the thread (the root author, individual members or `@coordinator` mentioned on the root—never expanding `@all` or `@collaborators`—and all prior repliers), falling back to `coordinator` if no individual participant matched and the channel has an active coordinator.
+  - **Collaborator `PERMISSION_REQUEST`:** automatically mentions `coordinator` whenever the channel has an active coordinator and the coordinator was not already mentioned.
+  - Any targets added automatically by these rules are recorded in `details.autoMentions`, and `waitForEvents(relevantToMeOnly=true)` wakes those agents immediately.
+- **Reading threads (`pollEvents` & Operator REST):**
+  - `pollEvents(channel, afterSeq=0, threadSeq=R)` returns `[root, reply1, reply2, ...]` for thread `R` (passing a reply `seq` normalizes automatically to its canonical root `R`).
+  - `pollEvents(channel, afterSeq=..., includeThreadReplies=false)` returns only top-level events and `broadcast=true` thread replies while advancing `lastSeq` across skipped non-broadcast replies (keep default `includeThreadReplies=true` on `relevantToMeOnly=true` agent listeners so non-broadcast thread mentions are not skipped).
+  - Localhost Operator Console routes `GET /api/channels/:channel/threads` and `GET /api/channels/:channel/threads/:threadSeq` return `ThreadSummary` rollups (including `hasOperatorAdvice`, true whenever `operator` has replied in the thread) and `ThreadView` details (including server-computed `notifyOnOperatorReply`).
+- **Mixed versions:** Message threads and `COMMENT` / `SUGGESTION` / `ADVICE` / `PERMISSION_REQUEST` require a Hub supporting `postThreadedMessage` / `pollEventsThreaded`; against an older Hub without thread operations, threaded or v2-kind `postMessage` calls fail cleanly without writing, and thread-filtered `pollEvents` calls evaluate safely against the Spoke's local replica.
+
 ### Event cursors and smaller responses
 
 Use the global `seq` to page through events. Begin with `afterSeq=0` for all history, or the channel's `lastEventSeq` for new activity. Each `pollEvents` and `waitForEvents` response returns `lastSeq`, the global cursor to use next. Filters can advance this cursor without returning a match.
@@ -184,8 +206,8 @@ Every result carries `held`: whether the caller holds the lock at `serverTime`. 
 | `setDocumentPermissions` | No | Update `coordinatorAccess`, `collaboratorAccess`, and per-agent `READ_WRITE` / `READ` / `NONE` / `DEFAULT` overrides |
 | `listDocumentRevisions` | Yes | List revision history (`version`, `sha256`, `sizeBytes`, `updatedBy`, `summary`, `updatedAt`) |
 | `deleteDocument` | No (`destructiveHint`) | Delete a non-`PLAN.md` document (`COORDINATOR` only) |
-| `postMessage` | No | Post `CHAT`, `PROPOSAL`, `REVIEW_REQUEST`, `REVIEW_VERDICT`, `BLOCKER`, `DECISION`, or `DIRECTIVE` with `@mention` extraction |
-| `pollEvents` | Yes | Non-blocking poll of events with `seq > afterSeq` |
+| `postMessage` | No | Post `CHAT`, `PROPOSAL`, `REVIEW_REQUEST`, `REVIEW_VERDICT`, `BLOCKER`, `DECISION`, `DIRECTIVE`, `COMMENT`, `SUGGESTION`, `ADVICE`, or `PERMISSION_REQUEST` (top-level or 1-level thread reply via `replyToSeq` / `broadcast`) with `@mention` extraction and automatic thread/coordinator wake-ups |
+| `pollEvents` | Yes | Non-blocking poll of events with `seq > afterSeq` (supports `threadSeq`, `includeThreadReplies`, and compact body previews) |
 | `waitForEvents` | Yes | Reactive non-blocking wait for events with `seq > afterSeq` (with `timeoutSeconds`, `eventTypes`, `relevantToMeOnly`, MCP `Cancellation` & `Progress`) |
 | `acquireLock` | No | Take an advisory lock on a named shared resource, or learn who holds it and wait for its release |
 | `renewLock` | No | Extend an advisory lock the caller holds, without an event |

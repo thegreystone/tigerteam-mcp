@@ -28,6 +28,7 @@
  */
 package se.hirt.mcp.tigerteam;
 
+import com.fasterxml.jackson.annotation.JsonIgnore;
 import io.quarkus.runtime.annotations.RegisterForReflection;
 
 import java.util.List;
@@ -195,7 +196,32 @@ public final class TigerTeamModel {
 
 	@RegisterForReflection
 	public enum MessageKind {
-		CHAT, PROPOSAL, REVIEW_REQUEST, REVIEW_VERDICT, BLOCKER, DECISION, DIRECTIVE;
+		CHAT,
+		PROPOSAL,
+		REVIEW_REQUEST,
+		REVIEW_VERDICT,
+		BLOCKER,
+		DECISION,
+		DIRECTIVE,
+		COMMENT,
+		SUGGESTION,
+		ADVICE,
+		PERMISSION_REQUEST;
+
+		public boolean isV2Only() {
+			return this == COMMENT || this == SUGGESTION || this == ADVICE || this == PERMISSION_REQUEST;
+		}
+
+		public static boolean isV2Only(String raw) {
+			if (raw == null || raw.isBlank()) {
+				return false;
+			}
+			try {
+				return parse(raw).isV2Only();
+			} catch (IllegalArgumentException ignored) {
+				return false;
+			}
+		}
 
 		public static MessageKind parse(String raw) {
 			if (raw == null || raw.isBlank()) {
@@ -424,6 +450,65 @@ public final class TigerTeamModel {
 				}
 			}
 			channelSeq = channelSeq == null ? 0L : Math.max(0L, channelSeq);
+		}
+
+		@JsonIgnore
+		public long threadSeq() {
+			if (type != EventType.MESSAGE_POSTED || details == null) {
+				return 0L;
+			}
+			return detailPositiveLong(details.get("threadSeq"));
+		}
+
+		@JsonIgnore
+		public long replyToSeq() {
+			long root = threadSeq();
+			if (root <= 0L) {
+				return 0L;
+			}
+			long direct = detailPositiveLong(details.get("replyToSeq"));
+			return direct > 0L ? direct : root;
+		}
+
+		@JsonIgnore
+		public boolean threadBroadcast() {
+			return threadSeq() > 0L && details != null && Boolean.TRUE.equals(details.get("broadcast"));
+		}
+
+		private static long detailPositiveLong(Object raw) {
+			if (raw instanceof Number n) {
+				return Math.max(0L, n.longValue());
+			}
+			if (raw instanceof String s && !s.isBlank()) {
+				try {
+					return Math.max(0L, Long.parseLong(s.trim()));
+				} catch (NumberFormatException ignored) {
+				}
+			}
+			return 0L;
+		}
+	}
+
+	@RegisterForReflection
+	public record ThreadSummary(long threadSeq, long threadChannelSeq, int replyCount, List<String> participants,
+			boolean hasOperatorAdvice, long lastReplySeq, String lastReplyAt) {
+
+		public ThreadSummary {
+			participants = participants == null ? List.of() : List.copyOf(participants);
+			lastReplyAt = lastReplyAt == null ? "" : lastReplyAt;
+		}
+	}
+
+	@RegisterForReflection
+	public record ThreadView(String channel, long threadSeq, long threadChannelSeq, ChannelEvent root, int replyCount,
+			List<String> participants, List<String> notifyOnOperatorReply, boolean hasOperatorAdvice, long lastReplySeq,
+			String lastReplyAt, boolean hasMoreReplies, List<ChannelEvent> replies) {
+
+		public ThreadView {
+			participants = participants == null ? List.of() : List.copyOf(participants);
+			notifyOnOperatorReply = notifyOnOperatorReply == null ? List.of() : List.copyOf(notifyOnOperatorReply);
+			lastReplyAt = lastReplyAt == null ? "" : lastReplyAt;
+			replies = replies == null ? List.of() : List.copyOf(replies);
 		}
 	}
 
