@@ -90,3 +90,19 @@ Determining quickly when an agent or MCP server instance is no longer available 
 | Stateless HTTP POST caller between turns | Transient connection lease expires gently without disconnect signal | **`10 s`** | Presence shifts `ONLINE` → `IDLE` (no false `MEMBER_OFFLINE` alert) |
 
 When an active **`COORDINATOR`** goes `OFFLINE`, `MEMBER_OFFLINE` carries `wasCoordinator: true` and `@all` mentions so every waiting collaborator and the Operator Web Console are notified immediately while preserving the coordinator's role seat in case the shell reconnects moments later.
+
+---
+
+## 6. Protocol & SQLite Schema Versioning
+
+`tigerteam-mcp-server` versions all three durability and wire boundaries independently so additive releases roll out cleanly across mixed machines while breaking changes fail fast with actionable upgrade diagnostics:
+
+1. **MCP Client ↔ Server Transport (`quarkus.mcp.server.supported-protocol-versions`):**
+   - Pinned to stateful MCP protocol versions (`2025-11-25,2025-06-18,2025-03-26,2024-11-05`), excluding stateless `2026-07-28`, so STDIO and Streamable HTTP sessions preserve connection-bound `joinChannel` identity and live `notifications/message` push delivery.
+2. **Inter-Node Cluster Wire & Snapshot Protocol (`CLUSTER_PROTOCOL_VERSION`, `MIN_SUPPORTED_CLUSTER_PROTOCOL`):**
+   - Every node advertises its `(protocolVersion, minProtocolVersion)` window in `hub.json`, mDNS `TXT` (`pv`, `minpv`), `GET /api/cluster/hello`, `X-TigerTeam-Protocol-Version` / `X-TigerTeam-Min-Protocol-Version` HTTP headers on `/api/cluster/*`, and `ClusterSnapshot`.
+   - Compatibility requires mutual overlap (`peerProto >= localMinProto && localProto >= peerMinProto`), normalizing omitted legacy `0.1.0` version fields to `v1`.
+   - Additive protocol bumps (e.g. `(2, 1)`) interoperate seamlessly with `v1` peers during rolling upgrades; breaking bumps that raise `MIN_SUPPORTED_CLUSTER_PROTOCOL` (e.g. `(2, 2)`) skip incompatible Hubs during discovery and fence incompatible `/api/cluster/*` callers with **HTTP `426 Upgrade Required`**.
+3. **SQLite On-Disk Schema (`SQLITE_SCHEMA_VERSION`, `MIN_SUPPORTED_SQLITE_SCHEMA_VERSION`, `MIN_READER_SQLITE_SCHEMA_VERSION`):**
+   - Recorded in both `PRAGMA user_version` and `cluster_meta` (`schema_version`, `min_reader_schema_version`) and checked at startup *before* any DDL runs.
+   - Additive schema changes keep `min_reader_schema_version` unchanged so an older binary sharing or inspecting the directory can still open it without downgrading `schema_version`; breaking schema changes raise `min_reader_schema_version` (preventing older binaries from corrupting newer stores) or `MIN_SUPPORTED_SQLITE_SCHEMA_VERSION` (explicitly retiring legacy schema formats).

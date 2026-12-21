@@ -139,6 +139,9 @@ public class TigerTeamClusterService {
 
 	public static final String HEADER_TARGET_HUB = "X-TigerTeam-Target-Hub";
 	public static final String HEADER_TARGET_EPOCH = "X-TigerTeam-Target-Epoch";
+	public static final String HEADER_PROTOCOL_VERSION = "X-TigerTeam-Protocol-Version";
+	public static final String HEADER_MIN_PROTOCOL_VERSION = "X-TigerTeam-Min-Protocol-Version";
+	public static final int HTTP_UPGRADE_REQUIRED = 426;
 
 	private static final Map<Path, String> JVM_HUB_LOCK_OWNERS = new ConcurrentHashMap<>();
 
@@ -162,7 +165,18 @@ public class TigerTeamClusterService {
 	};
 
 	@RegisterForReflection
-	public record HubLeaseFile(String nodeId, long epoch, String url, long pid, String startedAt) {
+	public record HubLeaseFile(String nodeId, long epoch, String url, long pid, String startedAt, int protocolVersion,
+			int minProtocolVersion) {
+
+		public HubLeaseFile {
+			protocolVersion = TigerTeamModel.normalizeProtocolVersion(protocolVersion);
+			minProtocolVersion = TigerTeamModel.normalizeProtocolVersion(minProtocolVersion);
+		}
+
+		public HubLeaseFile(String nodeId, long epoch, String url, long pid, String startedAt) {
+			this(nodeId, epoch, url, pid, startedAt, TigerTeamModel.CLUSTER_PROTOCOL_VERSION,
+					TigerTeamModel.MIN_SUPPORTED_CLUSTER_PROTOCOL);
+		}
 	}
 
 	private record RemoteRpcError(int statusCode, String errorType, String message) {
@@ -185,6 +199,9 @@ public class TigerTeamClusterService {
 
 	@Inject
 	Instance<HttpServer> quarkusHttpServer;
+
+	@org.eclipse.microprofile.config.inject.ConfigProperty(name = "quarkus.application.version", defaultValue = "")
+	String applicationVersion;
 
 	private final String nodeId = buildNodeId();
 	private final String hostLabel = resolveHostLabel();
@@ -229,6 +246,8 @@ public class TigerTeamClusterService {
 	private volatile long lastVoteGrantedAtMs = 0L;
 	private volatile String lastUnreachableHubUrl = "";
 	private volatile boolean peerElectionRpcEnabled = true;
+	private volatile int localProtocolVersion = TigerTeamModel.CLUSTER_PROTOCOL_VERSION;
+	private volatile int localMinProtocolVersion = TigerTeamModel.MIN_SUPPORTED_CLUSTER_PROTOCOL;
 	private volatile Thread spokeSseThread;
 
 	void registerClusterRoutes(
@@ -252,7 +271,8 @@ public class TigerTeamClusterService {
 				String proof = TigerTeamTlsAndAuth.computeHelloServerProof(secretOpt.get(), binding, clientNonce);
 				ctx.response().putHeader(TigerTeamTlsAndAuth.HEADER_SERVER_PROOF, proof);
 			}
-			writeJson(ctx, 200, Map.of("ok", true, "protocol", "tigerteam-1", "tls", tlsServer));
+			writeJson(ctx, 200, Map.of("ok", true, "protocol", "tigerteam-" + localProtocolVersion, "protocolVersion",
+					localProtocolVersion, "minProtocolVersion", localMinProtocolVersion, "tls", tlsServer));
 		});
 
 		router.get("/api/cluster/health").handler(ctx -> {
@@ -288,6 +308,7 @@ public class TigerTeamClusterService {
 			resp.setChunked(true);
 			resp.putHeader("Content-Type", "text/event-stream; charset=utf-8");
 			resp.putHeader("Cache-Control", "no-cache");
+			putProtocolVersionHeaders(resp);
 
 			Runnable unsub = eventHub.subscribeSse(ev -> {
 				if (resp.closed() || mode != ClusterMode.HUB) {
@@ -628,6 +649,30 @@ public class TigerTeamClusterService {
 		this.peerElectionRpcEnabled = enabled;
 	}
 
+	void setProtocolVersionForTest(int protocolVersion, int minProtocolVersion) {
+		this.localProtocolVersion = TigerTeamModel.normalizeProtocolVersion(protocolVersion);
+		this.localMinProtocolVersion = TigerTeamModel.normalizeProtocolVersion(minProtocolVersion);
+		this.store.setProtocolVersionForTest(this.localProtocolVersion, this.localMinProtocolVersion);
+		this.verifiedChannelBindingByUrl.clear();
+		this.tlsPinRegistry.clear();
+		if (mode == ClusterMode.HUB) {
+			writeHubLeaseFile();
+			updateMdnsAdvertisement();
+		}
+	}
+
+	private boolean isLocalProtocolCompatibleWith(int peerProto, int peerMinProto) {
+		return TigerTeamModel.isClusterProtocolCompatible(localProtocolVersion, localMinProtocolVersion, peerProto,
+				peerMinProto);
+	}
+
+	private String formatProtocolIncompatibilityMessage(String peerLabel, int peerProto, int peerMinProto) {
+		return "Incompatible cluster protocol with " + peerLabel + " (peer "
+				+ TigerTeamModel.formatProtocolRange(peerProto, peerMinProto) + ", local "
+				+ TigerTeamModel.formatProtocolRange(localProtocolVersion, localMinProtocolVersion)
+				+ "); upgrade tigerteam-mcp-server";
+	}
+
 	private boolean isPeerElectionRpcEnabled() {
 		return peerElectionRpcEnabled && config.peerElectionRpcEnabled();
 	}
@@ -635,6 +680,9 @@ public class TigerTeamClusterService {
 	void disableMdnsAndEnsureHubForTest() {
 		this.testAuthTokenOverride = null;
 		this.peerElectionRpcEnabled = true;
+		this.localProtocolVersion = TigerTeamModel.CLUSTER_PROTOCOL_VERSION;
+		this.localMinProtocolVersion = TigerTeamModel.MIN_SUPPORTED_CLUSTER_PROTOCOL;
+		this.store.setProtocolVersionForTest(this.localProtocolVersion, this.localMinProtocolVersion);
 		this.verifiedChannelBindingByUrl.clear();
 		this.tlsPinRegistry.clear();
 		TigerTeamMdnsService existing = this.mdnsService;
@@ -682,7 +730,7 @@ public class TigerTeamClusterService {
 		ensureBootstrappedIfPortReady();
 		return new HubHealth(nodeId, mode, epoch, store.globalLastEventSeq(), localBaseUrl, activeHubUrl,
 				PlatformInfo.localOs(), PlatformInfo.localArch(), store.dataDirPath().toString(), startedAt,
-				store.clusterId(), store.storageInstanceId());
+				store.clusterId(), store.storageInstanceId(), localProtocolVersion, localMinProtocolVersion);
 	}
 
 	public ClusterStatus getClusterStatus() {
@@ -695,7 +743,8 @@ public class TigerTeamClusterService {
 		}
 		return new ClusterStatus(nodeId, mode, epoch, store.globalLastEventSeq(), localBaseUrl, localLanTlsUrl,
 				isLanModeEnabled(), activeHubNodeId, activeHubUrl, config.heartbeatIntervalSeconds(),
-				config.leaseTimeoutSeconds(), store.listNodes(nowMs), mdns != null, peers);
+				config.leaseTimeoutSeconds(), store.listNodes(nowMs), mdns != null, peers, localProtocolVersion,
+				localMinProtocolVersion);
 	}
 
 	// ── Hub-Routed Operations (Transparent Local-Hub vs Spoke-to-Hub Proxy with Failover) ──
@@ -781,10 +830,28 @@ public class TigerTeamClusterService {
 				requestedRole, createStatusDoc, channelDescription, ownerNodeId, persistentSession, null);
 	}
 
+	String localServerVersion() {
+		return PlatformInfo.normalizeVersion(applicationVersion);
+	}
+
+	int localProtocolVersion() {
+		return localProtocolVersion;
+	}
+
 	public JoinResult joinChannel(
 		String channel, String agentId, String displayName, String harness, String model, String effort, String os,
 		String arch, String worktree, String branch, String requestedRole, boolean createStatusDoc,
 		String channelDescription, String ownerNodeId, boolean persistentSession, String reconnectToken) {
+		return joinChannel(channel, agentId, displayName, harness, model, effort, os, arch, worktree, branch,
+				requestedRole, createStatusDoc, channelDescription, ownerNodeId, persistentSession, reconnectToken,
+				null, null);
+	}
+
+	public JoinResult joinChannel(
+		String channel, String agentId, String displayName, String harness, String model, String effort, String os,
+		String arch, String worktree, String branch, String requestedRole, boolean createStatusDoc,
+		String channelDescription, String ownerNodeId, boolean persistentSession, String reconnectToken,
+		String agentVersion, String mcpProtocolVersion) {
 		awaitBootstrappedForOperation();
 		String effectiveNodeId = (ownerNodeId != null && !ownerNodeId.isBlank()) ? ownerNodeId : nodeId;
 		String resolvedHarness = PlatformInfo.resolveHarness(harness);
@@ -792,10 +859,15 @@ public class TigerTeamClusterService {
 		String resolvedEffort = PlatformInfo.resolveEffort(effort);
 		String resolvedOs = PlatformInfo.resolveOs(os);
 		String resolvedArch = PlatformInfo.resolveArch(arch);
+		String resolvedAgentVersion = PlatformInfo.resolveAgentVersion(agentVersion);
+		String resolvedMcpProto = PlatformInfo.normalizeMcpProtocolVersion(mcpProtocolVersion);
+		String myServerVersion = localServerVersion();
+		int myProtoVersion = this.localProtocolVersion;
 		if (mode == ClusterMode.HUB) {
 			JoinResult localJoin = store.joinChannel(channel, agentId, displayName, resolvedHarness, resolvedModel,
 					resolvedEffort, resolvedOs, resolvedArch, worktree, branch, requestedRole, createStatusDoc,
-					channelDescription, effectiveNodeId, persistentSession, reconnectToken);
+					channelDescription, effectiveNodeId, persistentSession, reconnectToken, null, resolvedAgentVersion,
+					resolvedMcpProto, myServerVersion, myProtoVersion);
 			eventHub.rememberAgentToken(localJoin.member().channel(), localJoin.member().agentId(),
 					localJoin.reconnectToken());
 			return localJoin;
@@ -821,6 +893,10 @@ public class TigerTeamClusterService {
 		args.put("channelDescription", channelDescription);
 		args.put("ownerNodeId", effectiveNodeId);
 		args.put("persistentSession", persistentSession);
+		args.put("agentVersion", resolvedAgentVersion);
+		args.put("mcpProtocolVersion", resolvedMcpProto);
+		args.put("serverVersion", myServerVersion);
+		args.put("protocolVersion", myProtoVersion);
 		if (hasProvidedToken) {
 			args.put("reconnectToken", reconnectToken.trim());
 		} else {
@@ -830,8 +906,8 @@ public class TigerTeamClusterService {
 		}, reqId -> runIdempotentLocal(reqId, "joinChannel", new TypeReference<>() {
 		}, () -> store.joinChannel(channel, agentId, displayName, resolvedHarness, resolvedModel, resolvedEffort,
 				resolvedOs, resolvedArch, worktree, branch, requestedRole, createStatusDoc, channelDescription,
-				effectiveNodeId, persistentSession, hasProvidedToken ? reconnectToken.trim() : null,
-				proposedTokenHash)));
+				effectiveNodeId, persistentSession, hasProvidedToken ? reconnectToken.trim() : null, proposedTokenHash,
+				resolvedAgentVersion, resolvedMcpProto, myServerVersion, myProtoVersion)));
 		String finalToken = (res.reconnectToken() != null && !res.reconnectToken().isBlank()) ? res.reconnectToken()
 				: (hasProvidedToken ? reconnectToken.trim() : spokeMintedToken);
 		JoinResult finalRes = new JoinResult(res.createdChannel(), res.member(), res.state(), finalToken);
@@ -896,10 +972,20 @@ public class TigerTeamClusterService {
 	public ChannelMember updateMemberStatus(
 		String channel, String agentId, String status, String activeMilestone, String worktree, String branch,
 		String filesTouched, String model, String effort, String harness) {
+		return updateMemberStatus(channel, agentId, status, activeMilestone, worktree, branch, filesTouched, model,
+				effort, harness, null, null);
+	}
+
+	public ChannelMember updateMemberStatus(
+		String channel, String agentId, String status, String activeMilestone, String worktree, String branch,
+		String filesTouched, String model, String effort, String harness, String agentVersion,
+		String mcpProtocolVersion) {
 		awaitBootstrappedForOperation();
+		String myServerVersion = localServerVersion();
+		int myProtoVersion = this.localProtocolVersion;
 		if (mode == ClusterMode.HUB) {
 			return store.updateMemberStatus(channel, agentId, status, activeMilestone, worktree, branch, filesTouched,
-					model, effort, harness);
+					model, effort, harness, agentVersion, mcpProtocolVersion, myServerVersion, myProtoVersion);
 		}
 		Map<String, Object> args = new LinkedHashMap<>();
 		args.put("channel", channel);
@@ -912,11 +998,15 @@ public class TigerTeamClusterService {
 		args.put("model", model);
 		args.put("effort", effort);
 		args.put("harness", harness);
+		args.put("agentVersion", agentVersion);
+		args.put("mcpProtocolVersion", mcpProtocolVersion);
+		args.put("serverVersion", myServerVersion);
+		args.put("protocolVersion", myProtoVersion);
 		attachAgentToken(args, channel, agentId);
 		ChannelMember res = callHubRpc("updateMemberStatus", args, new TypeReference<>() {
 		}, reqId -> runIdempotentLocal(reqId, "updateMemberStatus", new TypeReference<>() {
 		}, () -> store.updateMemberStatus(channel, agentId, status, activeMilestone, worktree, branch, filesTouched,
-				model, effort, harness)));
+				model, effort, harness, agentVersion, mcpProtocolVersion, myServerVersion, myProtoVersion)));
 		syncSnapshotFromActiveHubAsync();
 		return res;
 	}
@@ -1218,10 +1308,16 @@ public class TigerTeamClusterService {
 		// 2. Local hub.json rendezvous file in shared dataDir
 		HubLeaseFile lease = readHubLeaseFile();
 		if (lease != null && !nodeId.equals(lease.nodeId())) {
-			HubHealth health = probeHubHealth(lease.url());
-			if (health != null && health.mode() == ClusterMode.HUB && !nodeId.equals(health.nodeId())
-					&& isCompatibleCluster(health.clusterId())) {
-				return transitionToSpokeLocked(health.nodeId(), lease.url(), health.epoch());
+			if (!isLocalProtocolCompatibleWith(lease.protocolVersion(), lease.minProtocolVersion())) {
+				LOG.warn(formatProtocolIncompatibilityMessage("local hub.json " + lease.nodeId(),
+						lease.protocolVersion(), lease.minProtocolVersion()));
+			} else {
+				HubHealth health = probeHubHealth(lease.url());
+				if (health != null && health.mode() == ClusterMode.HUB && !nodeId.equals(health.nodeId())
+						&& isCompatibleCluster(health.clusterId())
+						&& isLocalProtocolCompatibleWith(health.protocolVersion(), health.minProtocolVersion())) {
+					return transitionToSpokeLocked(health.nodeId(), lease.url(), health.epoch());
+				}
 			}
 		}
 
@@ -1432,14 +1528,29 @@ public class TigerTeamClusterService {
 			if (peer.goodbye() || nodeId.equals(peer.nodeId())) {
 				continue;
 			}
+			if (!isLocalProtocolCompatibleWith(peer.protocolVersion(), peer.minProtocolVersion())) {
+				LOG.warn(formatProtocolIncompatibilityMessage("mDNS Hub " + peer.nodeId() + " (" + peer.baseUrl() + ")",
+						peer.protocolVersion(), peer.minProtocolVersion()));
+				continue;
+			}
 			HubCandidate reachable = probePeerCandidates(mdns, peer);
 			if (reachable == null) {
 				continue;
 			}
 			HubHealth h = reachable.health();
+			if (!isLocalProtocolCompatibleWith(h.protocolVersion(), h.minProtocolVersion())) {
+				LOG.warn(formatProtocolIncompatibilityMessage("Hub " + h.nodeId() + " (" + reachable.url() + ")",
+						h.protocolVersion(), h.minProtocolVersion()));
+				continue;
+			}
 			if (!isCompatibleCluster(h.clusterId())) {
 				LOG.warnf("Ignoring discovered Hub %s (%s) with incompatible clusterId=%s (local clusterId=%s)",
 						h.nodeId(), reachable.url(), h.clusterId(), store.clusterId());
+				continue;
+			}
+			if (isSameClusterStaleEpoch(h)) {
+				LOG.debugf("Ignoring discovered same-cluster Hub %s (%s) with stale epoch=%d (localAuthoritative=%d)",
+						h.nodeId(), reachable.url(), h.epoch(), store.lastAuthoritativeEpoch());
 				continue;
 			}
 			if (best == null || outranks(h.epoch(), h.globalLastSeq(), h.nodeId(), best.health().epoch(),
@@ -1469,6 +1580,11 @@ public class TigerTeamClusterService {
 			return true;
 		}
 		return remoteClusterId.equals(store.clusterId());
+	}
+
+	private boolean isSameClusterStaleEpoch(HubHealth h) {
+		return h != null && h.clusterId() != null && !h.clusterId().isBlank() && h.clusterId().equals(store.clusterId())
+				&& h.epoch() < store.lastAuthoritativeEpoch();
 	}
 
 	private String advertisedClusterUrl() {
@@ -1588,6 +1704,11 @@ public class TigerTeamClusterService {
 		if (!"HUB".equalsIgnoreCase(peer.role())) {
 			return;
 		}
+		if (!isLocalProtocolCompatibleWith(peer.protocolVersion(), peer.minProtocolVersion())) {
+			LOG.debug(formatProtocolIncompatibilityMessage("mDNS peer " + peer.nodeId(), peer.protocolVersion(),
+					peer.minProtocolVersion()));
+			return;
+		}
 		if (mode == ClusterMode.HUB) {
 			long mySeq = store.globalLastEventSeq();
 			if (outranks(peer.epoch(), peer.lastSeq(), peer.nodeId(), this.epoch, mySeq, this.nodeId)) {
@@ -1663,7 +1784,7 @@ public class TigerTeamClusterService {
 		if (mode == ClusterMode.HUB) {
 			NodeHeartbeatRequest hb = new NodeHeartbeatRequest(nodeId, ClusterMode.HUB, epoch, localBaseUrl,
 					PlatformInfo.localOs(), PlatformInfo.localArch(), active, disconnected, store.storageInstanceId(),
-					advertisedClusterUrl());
+					advertisedClusterUrl(), localServerVersion(), localProtocolVersion);
 			store.recordNodeHeartbeat(hb, nowMs, leaseMs);
 			store.expireStaleLeases(nowMs, nodeId);
 			return;
@@ -1678,7 +1799,7 @@ public class TigerTeamClusterService {
 		}
 		NodeHeartbeatRequest hb = new NodeHeartbeatRequest(nodeId, ClusterMode.SPOKE, targetEpoch, localBaseUrl,
 				PlatformInfo.localOs(), PlatformInfo.localArch(), active, disconnected, store.storageInstanceId(),
-				advertisedClusterUrl());
+				advertisedClusterUrl(), localServerVersion(), localProtocolVersion);
 		try {
 			byte[] payload = mapper.writeValueAsBytes(hb);
 			HttpResponse<String> resp = sendClusterRequest(hubUrl, "POST", "/api/cluster/heartbeat", payload,
@@ -1741,7 +1862,7 @@ public class TigerTeamClusterService {
 	private void reconcileLeaderConflict() {
 		HubHealth h = (activeHubUrl == null || activeHubUrl.isBlank()) ? null
 				: probeHubHealthShort(activeHubUrl, Duration.ofMillis(900));
-		if (h != null && h.mode() == ClusterMode.HUB && !nodeId.equals(h.nodeId())) {
+		if (h != null && h.mode() == ClusterMode.HUB && !nodeId.equals(h.nodeId()) && !isSameClusterStaleEpoch(h)) {
 			becomeSpoke(h.nodeId(), activeHubUrl, h.epoch());
 		} else {
 			if (activeHubUrl != null && !activeHubUrl.isBlank()) {
@@ -1826,7 +1947,8 @@ public class TigerTeamClusterService {
 				}
 			}
 			if (candHealth.mode() != ClusterMode.HUB || nodeId.equals(candHealth.nodeId())
-					|| !isCompatibleCluster(candHealth.clusterId())) {
+					|| !isCompatibleCluster(candHealth.clusterId()) || isSameClusterStaleEpoch(candHealth)
+					|| !isLocalProtocolCompatibleWith(candHealth.protocolVersion(), candHealth.minProtocolVersion())) {
 				continue;
 			}
 			if (best == null || outranks(candHealth.epoch(), candHealth.globalLastSeq(), candHealth.nodeId(),
@@ -2145,11 +2267,14 @@ public class TigerTeamClusterService {
 
 			// 2. Check shared hub.json (using full outranks tie-break so equal-epoch races also converge!)
 			HubLeaseFile lease = readHubLeaseFile();
-			if (lease != null && !nodeId.equals(lease.nodeId())) {
+			if (lease != null && !nodeId.equals(lease.nodeId())
+					&& isLocalProtocolCompatibleWith(lease.protocolVersion(), lease.minProtocolVersion())) {
 				HubHealth h = probeHubHealth(lease.url());
 				if (h != null && h.mode() == ClusterMode.HUB && !nodeId.equals(h.nodeId())
-						&& isCompatibleCluster(h.clusterId()) && (!holdsLocalHubFileLock() || outranks(h.epoch(),
-								h.globalLastSeq(), h.nodeId(), this.epoch, store.globalLastEventSeq(), this.nodeId))) {
+						&& isCompatibleCluster(h.clusterId())
+						&& isLocalProtocolCompatibleWith(h.protocolVersion(), h.minProtocolVersion())
+						&& (!holdsLocalHubFileLock() || outranks(h.epoch(), h.globalLastSeq(), h.nodeId(), this.epoch,
+								store.globalLastEventSeq(), this.nodeId))) {
 					LOG.infof("Stepping down from HUB to SPOKE via hub.json lease (leader=%s, epoch=%d)", h.nodeId(),
 							h.epoch());
 					becomeSpoke(h.nodeId(), lease.url(), h.epoch());
@@ -2179,11 +2304,12 @@ public class TigerTeamClusterService {
 		}
 		if (localLanTlsPort > 0) {
 			mdns.setAdvertisedHub(new AdvertisedHub(nodeId, hostLabel, "https", localLanTlsPort, epoch,
-					store.globalLastEventSeq(), PlatformInfo.localOs(), PlatformInfo.localArch(), true));
+					store.globalLastEventSeq(), PlatformInfo.localOs(), PlatformInfo.localArch(), true,
+					localProtocolVersion, localMinProtocolVersion));
 		} else if (localHttpPort > 0) {
-			mdns.setAdvertisedHub(
-					new AdvertisedHub(nodeId, hostLabel, "http", localHttpPort, epoch, store.globalLastEventSeq(),
-							PlatformInfo.localOs(), PlatformInfo.localArch(), configuredAuthToken().isPresent()));
+			mdns.setAdvertisedHub(new AdvertisedHub(nodeId, hostLabel, "http", localHttpPort, epoch,
+					store.globalLastEventSeq(), PlatformInfo.localOs(), PlatformInfo.localArch(),
+					configuredAuthToken().isPresent(), localProtocolVersion, localMinProtocolVersion));
 		}
 	}
 
@@ -2246,11 +2372,13 @@ public class TigerTeamClusterService {
 						this.verifiedReplicaReady = false;
 						staleRejected = true;
 					} else {
+						String clusterIdBeforeImport = store.clusterId();
 						outcome = store.importClusterSnapshotWithOutcome(snap);
 						if (outcome == SnapshotImportOutcome.REJECTED_STALE) {
 							this.verifiedReplicaReady = false;
 							staleRejected = true;
 						} else {
+							boolean adoptedNewClusterId = !Objects.equals(clusterIdBeforeImport, store.clusterId());
 							long localSeqNow = store.globalLastEventSeq();
 							if (sharedStorageWithHub || localSeqNow == snap.globalLastSeq()) {
 								this.verifiedReplicaReady = true;
@@ -2260,7 +2388,8 @@ public class TigerTeamClusterService {
 								this.verifiedReplicaReady = false;
 							}
 							this.activeHubEpoch = Math.max(this.activeHubEpoch, snap.hubEpoch());
-							this.epoch = Math.max(this.epoch, snap.hubEpoch());
+							this.epoch = adoptedNewClusterId ? Math.max(store.currentPersistedEpoch(), snap.hubEpoch())
+									: Math.max(this.epoch, snap.hubEpoch());
 							store.recordLocalHubLeadership(this.activeHubEpoch);
 						}
 					}
@@ -2484,6 +2613,7 @@ public class TigerTeamClusterService {
 		switch (err.errorType()) {
 		case "IllegalArgumentException" -> throw new IllegalArgumentException(err.message());
 		case "SecurityException" -> throw new SecurityException(err.message());
+		case "ProtocolVersionMismatchException" -> throw new ProtocolVersionMismatchException(err.message());
 		default -> throw new IllegalStateException(err.message());
 		}
 	}
@@ -2528,7 +2658,8 @@ public class TigerTeamClusterService {
 				str(a.get("os")), str(a.get("arch")), str(a.get("worktree")), str(a.get("branch")),
 				str(a.get("requestedRole")), bool(a.get("createStatusDoc"), true), str(a.get("channelDescription")),
 				str(a.get("ownerNodeId")), bool(a.get("persistentSession"), false), str(a.get("reconnectToken")),
-				str(a.get("proposedTokenHash")));
+				str(a.get("proposedTokenHash")), str(a.get("agentVersion")), str(a.get("mcpProtocolVersion")),
+				nonBlankOrEmpty(str(a.get("serverVersion"))), intVal(a.get("protocolVersion"), 1));
 		case "leaveChannel" -> {
 			String ch = str(a.get("channel"));
 			String agent = rpcRequiredNonOperatorAgent(a.get("agentId"));
@@ -2555,7 +2686,9 @@ public class TigerTeamClusterService {
 			store.verifyRpcAgentAuthority(ch, agent, agentToken, false);
 			yield store.updateMemberStatus(ch, agent, str(a.get("status")), str(a.get("activeMilestone")),
 					str(a.get("worktree")), str(a.get("branch")), str(a.get("filesTouched")), str(a.get("model")),
-					str(a.get("effort")), str(a.get("harness")));
+					str(a.get("effort")), str(a.get("harness")), str(a.get("agentVersion")),
+					str(a.get("mcpProtocolVersion")), nonBlankOrEmpty(str(a.get("serverVersion"))),
+					intVal(a.get("protocolVersion"), 1));
 		}
 		case "getChannelState" -> {
 			String ch = str(a.get("channel"));
@@ -2692,11 +2825,20 @@ public class TigerTeamClusterService {
 		}
 		HttpResponse<String> resp = sendClusterRequest(stripTrailingSlash(baseUrl), "GET", "/api/cluster/health", null,
 				timeout, HttpResponse.BodyHandlers.ofString(), null, 0L, Map.of());
+		if (resp.statusCode() == HTTP_UPGRADE_REQUIRED) {
+			throw new ProtocolVersionMismatchException(
+					"Hub at " + baseUrl + " rejected cluster protocol version (HTTP 426): " + resp.body());
+		}
 		if (resp.statusCode() != 200) {
 			throw new SecurityException(
 					"Hub health probe to " + baseUrl + " failed with HTTP " + resp.statusCode() + ": " + resp.body());
 		}
-		return mapper.readValue(resp.body(), HubHealth.class);
+		HubHealth health = mapper.readValue(resp.body(), HubHealth.class);
+		if (!isLocalProtocolCompatibleWith(health.protocolVersion(), health.minProtocolVersion())) {
+			throw new ProtocolVersionMismatchException(formatProtocolIncompatibilityMessage(baseUrl,
+					health.protocolVersion(), health.minProtocolVersion()));
+		}
+		return health;
 	}
 
 	// ── Mutual Channel-Bound HMAC Client & Pinned TrustManager Transport ───
@@ -2764,6 +2906,8 @@ public class TigerTeamClusterService {
 
 		HttpRequest.Builder b = buildUnsignedRequest(baseUrl + pathAndQuery, method, bodyBytes, timeout, expectedHubId,
 				expectedEpoch, extraHeaders);
+		b.header(HEADER_PROTOCOL_VERSION, Integer.toString(localProtocolVersion));
+		b.header(HEADER_MIN_PROTOCOL_VERSION, Integer.toString(localMinProtocolVersion));
 		b.header(TigerTeamTlsAndAuth.HEADER_AUTH_TS, ts);
 		b.header(TigerTeamTlsAndAuth.HEADER_AUTH_NONCE, nonce);
 		b.header(TigerTeamTlsAndAuth.HEADER_AUTH_SIG, sig);
@@ -2779,8 +2923,14 @@ public class TigerTeamClusterService {
 				: Duration.ofSeconds(3);
 		String clientNonce = TigerTeamTlsAndAuth.randomHex(16);
 		HttpRequest helloReq = HttpRequest.newBuilder(URI.create(baseUrl + "/api/cluster/hello")).timeout(helloTimeout)
-				.header(TigerTeamTlsAndAuth.HEADER_HELLO_NONCE, clientNonce).GET().build();
+				.header(TigerTeamTlsAndAuth.HEADER_HELLO_NONCE, clientNonce)
+				.header(HEADER_PROTOCOL_VERSION, Integer.toString(localProtocolVersion))
+				.header(HEADER_MIN_PROTOCOL_VERSION, Integer.toString(localMinProtocolVersion)).GET().build();
 		HttpResponse<String> resp = helloHttpClient.send(helloReq, HttpResponse.BodyHandlers.ofString());
+		if (resp.statusCode() == HTTP_UPGRADE_REQUIRED) {
+			throw new ProtocolVersionMismatchException(
+					"Cluster peer at " + baseUrl + " requires a different protocol version (HTTP 426)");
+		}
 		if (resp.statusCode() != 200) {
 			throw new IOException("Cluster hello failed on " + baseUrl + " (HTTP " + resp.statusCode() + ")");
 		}
@@ -2799,6 +2949,12 @@ public class TigerTeamClusterService {
 		if (!TigerTeamTlsAndAuth.constantTimeEquals(expectedProof, serverProof)) {
 			throw new SecurityException(
 					"Peer at " + baseUrl + " failed mutual cluster secret proof (credentials withheld)");
+		}
+		int peerProto = parsePositiveHeaderOrBodyInt(resp, HEADER_PROTOCOL_VERSION, "protocolVersion", 1);
+		int peerMinProto = parsePositiveHeaderOrBodyInt(resp, HEADER_MIN_PROTOCOL_VERSION, "minProtocolVersion", 1);
+		if (!isLocalProtocolCompatibleWith(peerProto, peerMinProto)) {
+			throw new ProtocolVersionMismatchException(
+					formatProtocolIncompatibilityMessage(baseUrl, peerProto, peerMinProto));
 		}
 		if (isHttps) {
 			tlsPinRegistry.pinUri(baseUrl, peerBinding);
@@ -2938,7 +3094,57 @@ public class TigerTeamClusterService {
 			writeJson(ctx, 401, Map.of("ok", false, "error", "Rejected replayed or malformed cluster nonce"));
 			return false;
 		}
+		int peerProto = parsePositiveIntHeader(ctx.request().getHeader(HEADER_PROTOCOL_VERSION), 1);
+		int peerMinProto = parsePositiveIntHeader(ctx.request().getHeader(HEADER_MIN_PROTOCOL_VERSION), 1);
+		if (!isLocalProtocolCompatibleWith(peerProto, peerMinProto)) {
+			String msg = formatProtocolIncompatibilityMessage(
+					ctx.request().remoteAddress() != null ? ctx.request().remoteAddress().toString() : "peer",
+					peerProto, peerMinProto);
+			writeJson(ctx, HTTP_UPGRADE_REQUIRED,
+					Map.of("ok", false, "errorType", "ProtocolVersionMismatchException", "error", msg,
+							"protocolVersion", localProtocolVersion, "minProtocolVersion", localMinProtocolVersion));
+			return false;
+		}
 		return true;
+	}
+
+	private int parsePositiveHeaderOrBodyInt(
+		HttpResponse<String> resp, String headerName, String jsonField, int fallback) {
+		Optional<String> hdr = resp.headers().firstValue(headerName);
+		if (hdr.isPresent()) {
+			int parsed = parsePositiveIntHeader(hdr.get(), -1);
+			if (parsed > 0) {
+				return parsed;
+			}
+		}
+		String body = resp.body();
+		if (body != null && !body.isBlank()) {
+			try {
+				JsonNode node = mapper.readTree(body).get(jsonField);
+				if (node != null && node.isNumber() && node.asInt() > 0) {
+					return node.asInt();
+				}
+			} catch (Exception ignored) {
+			}
+		}
+		return fallback;
+	}
+
+	private static int parsePositiveIntHeader(String raw, int fallback) {
+		if (raw == null || raw.isBlank()) {
+			return fallback;
+		}
+		try {
+			int v = Integer.parseInt(raw.trim());
+			return v > 0 ? v : fallback;
+		} catch (NumberFormatException e) {
+			return fallback;
+		}
+	}
+
+	private void putProtocolVersionHeaders(HttpServerResponse resp) {
+		resp.putHeader(HEADER_PROTOCOL_VERSION, Integer.toString(localProtocolVersion));
+		resp.putHeader(HEADER_MIN_PROTOCOL_VERSION, Integer.toString(localMinProtocolVersion));
 	}
 
 	private Optional<String> serverClusterSecret(boolean tlsServer) {
@@ -3010,7 +3216,7 @@ public class TigerTeamClusterService {
 			Path dst = hubLeasePath();
 			Path tmp = dst.getParent().resolve(".tmp-hub-" + nodeId + ".json");
 			HubLeaseFile lease = new HubLeaseFile(nodeId, epoch, "http://127.0.0.1:" + boundPort,
-					ProcessHandle.current().pid(), startedAt);
+					ProcessHandle.current().pid(), startedAt, localProtocolVersion, localMinProtocolVersion);
 			Files.writeString(tmp, mapper.writerWithDefaultPrettyPrinter().writeValueAsString(lease),
 					StandardCharsets.UTF_8);
 			try {
@@ -3034,8 +3240,10 @@ public class TigerTeamClusterService {
 	}
 
 	private void writeError(RoutingContext ctx, Throwable err) {
-		int status = (err instanceof IllegalArgumentException) ? 400 : (err instanceof SecurityException) ? 403
-				: (err instanceof NotHubException || err instanceof IllegalStateException) ? 409 : 500;
+		int status = (err instanceof IllegalArgumentException) ? 400
+				: (err instanceof SecurityException) ? 403
+						: (err instanceof ProtocolVersionMismatchException) ? HTTP_UPGRADE_REQUIRED
+								: (err instanceof NotHubException || err instanceof IllegalStateException) ? 409 : 500;
 		writeJson(ctx, status, Map.of("ok", false, "errorType", err.getClass().getSimpleName(), "error",
 				err.getMessage() != null ? err.getMessage() : err.toString()));
 	}
@@ -3045,10 +3253,20 @@ public class TigerTeamClusterService {
 			return;
 		}
 		try {
-			ctx.response().setStatusCode(status).putHeader("Content-Type", "application/json; charset=utf-8")
-					.end(mapper.writeValueAsString(payload));
+			HttpServerResponse resp = ctx.response().setStatusCode(status).putHeader("Content-Type",
+					"application/json; charset=utf-8");
+			if (ctx.request().path() != null && ctx.request().path().startsWith("/api/cluster/")) {
+				putProtocolVersionHeaders(resp);
+			}
+			resp.end(mapper.writeValueAsString(payload));
 		} catch (Exception e) {
 			ctx.response().setStatusCode(500).end("{\"ok\":false,\"error\":\"serialization failed\"}");
+		}
+	}
+
+	static final class ProtocolVersionMismatchException extends IllegalStateException {
+		ProtocolVersionMismatchException(String message) {
+			super(message);
 		}
 	}
 
@@ -3104,6 +3322,10 @@ public class TigerTeamClusterService {
 
 	private static String str(Object o) {
 		return o == null ? null : o.toString();
+	}
+
+	private static String nonBlankOrEmpty(String s) {
+		return (s != null && !s.isBlank()) ? s.trim() : "";
 	}
 
 	private static boolean bool(Object o, boolean fallback) {

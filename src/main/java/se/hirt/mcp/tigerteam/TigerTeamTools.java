@@ -132,7 +132,7 @@ public class TigerTeamTools {
 		}
 	}
 
-	@Tool(description = "Lists participating agents (across a specific channel, or across all channels when 'channel' is omitted), including their COORDINATOR/COLLABORATOR role, ONLINE/IDLE/OFFLINE liveness, model/effort/harness (e.g. 'Gemini Carbon', 'high', 'agy'), OS and CPU architecture (e.g. 'Windows', 'x86_64'), hosting MCP nodeId, branch, worktree, status, active milestone, and touched files. Supports filtering by channel, role, OS, architecture, harness, and model.", annotations = @Tool.Annotations(readOnlyHint = true, destructiveHint = false, idempotentHint = true))
+	@Tool(description = "Lists participating agents (across a specific channel, or across all channels when 'channel' is omitted), including their COORDINATOR/COLLABORATOR role, ONLINE/IDLE/OFFLINE liveness, model/effort/harness (e.g. 'Gemini Carbon', 'high', 'agy'), harness/client agentVersion, negotiated mcpProtocolVersion (e.g. '2025-11-25'), hosting TigerTeam serverVersion (e.g. '0.1.0') and cluster protocolVersion (e.g. 1), OS and CPU architecture (e.g. 'Windows', 'x86_64'), hosting MCP nodeId, branch, worktree, status, active milestone, and touched files. Supports filtering by channel, role, OS, architecture, harness, and model.", annotations = @Tool.Annotations(readOnlyHint = true, destructiveHint = false, idempotentHint = true))
 	public String listAgents(
 		@ToolArg(description = "Optional channel filter (e.g. 'diskspace'); omit to list agents across all channels", required = false)
 		String channel,
@@ -217,10 +217,18 @@ public class TigerTeamTools {
 		String worktree, String branch, String requestedRole, Boolean createStatusDoc, String channelDescription,
 		String os, String arch, McpConnection connection, McpLog mcpLog) {
 		return joinChannel(channel, agentId, displayName, harness, model, effort, worktree, branch, requestedRole,
-				createStatusDoc, channelDescription, os, arch, null, connection, mcpLog);
+				createStatusDoc, channelDescription, os, arch, null, null, connection, mcpLog);
 	}
 
-	@Tool(description = "Joins (or reconnects to) a named channel as an agent. Creates the channel automatically if absent, assigns COORDINATOR to the initial founder (or COLLABORATOR when a coordinator already exists), records the agent's model, effort, harness (e.g. 'Gemini Carbon', 'high', 'agy') and OS/CPU architecture (auto-detected locally when omitted, e.g. 'Windows', 'x86_64'), optionally provisions a single-writer status/<agentId>.md document, binds live MCP push notifications to this connection, and returns full channel state, latest eventSeq, and a secret reconnectToken for resuming the identity from future sessions.", annotations = @Tool.Annotations(readOnlyHint = false, destructiveHint = false, idempotentHint = true))
+	ToolResponse joinChannel(
+		String channel, String agentId, String displayName, String harness, String model, String effort,
+		String worktree, String branch, String requestedRole, Boolean createStatusDoc, String channelDescription,
+		String os, String arch, String reconnectToken, McpConnection connection, McpLog mcpLog) {
+		return joinChannel(channel, agentId, displayName, harness, model, effort, worktree, branch, requestedRole,
+				createStatusDoc, channelDescription, os, arch, reconnectToken, null, connection, mcpLog);
+	}
+
+	@Tool(description = "Joins (or reconnects to) a named channel as an agent. Creates the channel automatically if absent, assigns COORDINATOR to the initial founder (or COLLABORATOR when a coordinator already exists), records the agent's model, effort, harness, agentVersion, mcpProtocolVersion, hosting TigerTeam serverVersion and cluster protocolVersion, and OS/CPU architecture (auto-detected locally when omitted), optionally provisions a single-writer status/<agentId>.md document, binds live MCP push notifications to this connection, and returns full channel state, latest eventSeq, and a secret reconnectToken for resuming the identity from future sessions.", annotations = @Tool.Annotations(readOnlyHint = false, destructiveHint = false, idempotentHint = true))
 	public ToolResponse joinChannel(
 		@ToolArg(description = "Channel name to join (e.g. 'diskspace')")
 		String channel,
@@ -228,7 +236,7 @@ public class TigerTeamTools {
 		String agentId,
 		@ToolArg(description = "Human-readable agent label (e.g. 'Claude Code - Windows Scanning')", required = false)
 		String displayName,
-		@ToolArg(description = "Agent harness (e.g. 'agy', 'claude-code', 'codex'); auto-detected from environment when omitted", required = false)
+		@ToolArg(description = "Agent harness (e.g. 'agy', 'claude-code', 'codex'); auto-detected from MCP clientInfo or environment when omitted", required = false)
 		String harness,
 		@ToolArg(description = "Active LLM model name (e.g. 'Gemini Carbon', 'Claude Opus 4.6', 'GPT-5.3-Codex')", required = false)
 		String model,
@@ -249,15 +257,23 @@ public class TigerTeamTools {
 		@ToolArg(description = "Agent CPU architecture (e.g. 'x86_64', 'aarch64'); auto-detected from this MCP instance when omitted", required = false)
 		String arch,
 		@ToolArg(description = "Secret reconnectToken returned on initial join (required when resuming an existing agentId from a new MCP session; auto-supplied when re-calling on the same session)", required = false)
-		String reconnectToken, McpConnection connection, McpLog mcpLog) {
+		String reconnectToken,
+		@ToolArg(description = "Agent/harness version (e.g. '1.19.0', '0.118.0'); auto-detected from MCP initialize clientInfo.version or environment when omitted", required = false)
+		String agentVersion, McpConnection connection, McpLog mcpLog) {
 		try {
 			boolean makeStatus = createStatusDoc == null || createStatusDoc;
 			boolean persistentSession = connection != null && connection.id() != null && !connection.isTransient();
 			String effectiveToken = (reconnectToken != null && !reconnectToken.isBlank()) ? reconnectToken.trim()
 					: eventHub.boundReconnectToken(connection, channel, agentId);
-			JoinResult res = cluster.joinChannel(channel, agentId, displayName, harness, model, effort, os, arch,
-					worktree, branch, requestedRole, makeStatus, channelDescription, cluster.nodeId(),
-					persistentSession, effectiveToken);
+			String effectiveHarness = PlatformInfo.resolveHarness(harness, extractMcpClientName(connection),
+					System.getenv());
+			String effectiveAgentVersion = PlatformInfo.resolveAgentVersion(agentVersion,
+					extractMcpClientVersion(connection), System.getenv());
+			String effectiveMcpProtocol = PlatformInfo
+					.normalizeMcpProtocolVersion(extractMcpProtocolVersion(connection));
+			JoinResult res = cluster.joinChannel(channel, agentId, displayName, effectiveHarness, model, effort, os,
+					arch, worktree, branch, requestedRole, makeStatus, channelDescription, cluster.nodeId(),
+					persistentSession, effectiveToken, effectiveAgentVersion, effectiveMcpProtocol);
 			eventHub.bindSession(connection, mcpLog, res.member().channel(), res.member().agentId(),
 					res.reconnectToken());
 
@@ -331,7 +347,14 @@ public class TigerTeamTools {
 		}
 	}
 
-	@Tool(description = "Updates the calling agent's live status, active milestone, branch/worktree, touched files, and optional model/effort/harness on the channel roster, broadcasting a MEMBER_STATUS_UPDATED event.", annotations = @Tool.Annotations(readOnlyHint = false, destructiveHint = false, idempotentHint = true))
+	String updateStatus(
+		String channel, String status, String activeMilestone, String filesTouched, String worktree, String branch,
+		String model, String effort, String harness, String agentId, McpConnection connection, McpLog mcpLog) {
+		return updateStatus(channel, status, activeMilestone, filesTouched, worktree, branch, model, effort, harness,
+				null, agentId, connection, mcpLog);
+	}
+
+	@Tool(description = "Updates the calling agent's live status, active milestone, branch/worktree, touched files, and optional model/effort/harness/agentVersion on the channel roster, broadcasting a MEMBER_STATUS_UPDATED event.", annotations = @Tool.Annotations(readOnlyHint = false, destructiveHint = false, idempotentHint = true))
 	public String updateStatus(
 		@ToolArg(description = "Channel name")
 		String channel,
@@ -351,16 +374,59 @@ public class TigerTeamTools {
 		String effort,
 		@ToolArg(description = "Updated harness name (e.g. 'agy', 'claude-code', 'codex')", required = false)
 		String harness,
+		@ToolArg(description = "Updated agent/harness version (optional)", required = false)
+		String agentVersion,
 		@ToolArg(description = "Agent ID (optional if bound via joinChannel)", required = false)
 		String agentId, McpConnection connection, McpLog mcpLog) {
 		String actor = requireActor(agentId, connection, channel, "updateStatus");
 		try {
 			eventHub.bindSession(connection, mcpLog, channel, actor);
+			String effectiveAgentVersion = (agentVersion != null && !agentVersion.isBlank())
+					? PlatformInfo.normalizeVersion(agentVersion)
+					: PlatformInfo.normalizeVersion(extractMcpClientVersion(connection));
+			String effectiveMcpProtocol = PlatformInfo
+					.normalizeMcpProtocolVersion(extractMcpProtocolVersion(connection));
 			ChannelMember updated = cluster.updateMemberStatus(channel, actor, status, activeMilestone, worktree,
-					branch, filesTouched, model, effort, harness);
+					branch, filesTouched, model, effort, harness, effectiveAgentVersion, effectiveMcpProtocol);
 			return toJson(updated);
 		} catch (Exception e) {
 			throw failure("updateStatus failed", e);
+		}
+	}
+
+	private static String extractMcpClientName(McpConnection connection) {
+		if (connection == null) {
+			return null;
+		}
+		try {
+			var init = connection.initialRequest();
+			return (init != null && init.implementation() != null) ? init.implementation().name() : null;
+		} catch (Exception ignored) {
+			return null;
+		}
+	}
+
+	private static String extractMcpClientVersion(McpConnection connection) {
+		if (connection == null) {
+			return null;
+		}
+		try {
+			var init = connection.initialRequest();
+			return (init != null && init.implementation() != null) ? init.implementation().version() : null;
+		} catch (Exception ignored) {
+			return null;
+		}
+	}
+
+	private static String extractMcpProtocolVersion(McpConnection connection) {
+		if (connection == null) {
+			return null;
+		}
+		try {
+			var init = connection.initialRequest();
+			return (init != null && init.protocolVersion() != null) ? init.protocolVersion().version() : null;
+		} catch (Exception ignored) {
+			return null;
 		}
 	}
 

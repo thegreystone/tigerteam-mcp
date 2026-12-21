@@ -690,11 +690,16 @@ public class OperatorWebConsole {
 			  const presClass = (pres === 'ONLINE' || pres === 'IDLE' || pres === 'OFFLINE') ? pres : 'ONLINE';
 			  left.appendChild(makeEl('span', 'badge ' + presClass, pres));
 
-			  const runtime = [m.model, m.effort, m.harness].filter(Boolean).join(', ');
+			  const harnessLabel = [m.harness, m.agentVersion].filter(Boolean).join(' ');
+			  const runtime = [m.model, m.effort, harnessLabel].filter(Boolean).join(', ');
 			  const plat = [m.os, m.arch].filter(Boolean).join(', ');
+			  const protoParts = ['proto v' + (m.protocolVersion || 1)];
+			  if (m.serverVersion) protoParts.unshift('tt ' + m.serverVersion);
+			  if (m.mcpProtocolVersion) protoParts.push('mcp ' + m.mcpProtocolVersion);
 			  const infoParts = [];
 			  if (runtime) infoParts.push(runtime);
 			  if (plat) infoParts.push('[' + plat + ']');
+			  infoParts.push('(' + protoParts.join(', ') + ')');
 			  if (m.ownerNodeId) infoParts.push('@ ' + m.ownerNodeId);
 			  if (infoParts.length) {
 			    const metaSpan = makeEl('span', 'muted', ' ' + infoParts.join(' '));

@@ -304,6 +304,16 @@ class TwoProcessReplicationAndFailoverIT {
 				}
 			}
 			assertEquals(1L, finalMsgCopies, "Exactly one copy of the replayed message must exist after failover");
+			JsonNode agentsViaSpoke = callMcpTool(
+					"HUB".equals(failoverRoles[0]) ? spokeBLoopbackUrl : spokeALoopbackUrl,
+					"HUB".equals(failoverRoles[0]) ? sessionB : sessionA, 22, "listAgents",
+					Map.of("channel", "live-failover"));
+			assertEquals(1, agentsViaSpoke.get("count").asInt());
+			JsonNode liveAgent = agentsViaSpoke.get("agents").get(0);
+			assertEquals("1.0", liveAgent.get("agentVersion").asString());
+			assertEquals("2025-06-18", liveAgent.get("mcpProtocolVersion").asString());
+			assertFalse(liveAgent.get("serverVersion").asString().isBlank());
+			assertEquals(TigerTeamModel.CLUSTER_PROTOCOL_VERSION, liveAgent.get("protocolVersion").asInt());
 		} finally {
 			if (spokeB != null) {
 				spokeB.close();

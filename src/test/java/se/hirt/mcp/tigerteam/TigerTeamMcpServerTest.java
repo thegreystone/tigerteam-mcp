@@ -377,6 +377,74 @@ class TigerTeamMcpServerTest {
 		}
 	}
 
+	@Test
+	void serverDiscoverExcludesStateless2026AndStatefulSessionAcceptsRootsListChangedWithoutError() throws Exception {
+		// 1. server/discover probing stateless 2026-07-28 must reject 2026-07-28 so clients negotiate stateful MCP
+		Map<String, Object> discoverReq = Map.of("jsonrpc", "2.0", "id", 1, "method", "server/discover", "params",
+				Map.of("_meta", Map.of("io.modelcontextprotocol/protocolVersion", "2026-07-28",
+						"io.modelcontextprotocol/clientCapabilities", Map.of())));
+		Response discoverResp = RestAssured.given().header("Content-Type", "application/json")
+				.header("Accept", "application/json, text/event-stream").header("Mcp-Protocol-Version", "2026-07-28")
+				.body(mapper.writeValueAsString(discoverReq)).post("/mcp");
+		assertEquals(400, discoverResp.statusCode());
+		JsonNode discoverJson = parseJsonOrSseData(discoverResp.asString());
+		assertEquals(-32022, discoverJson.path("error").path("code").asInt(),
+				"Stateless 2026-07-28 must not be enabled: " + discoverJson);
+		String supportedList = discoverJson.path("error").path("data").path("supported").toString();
+		assertTrue(supportedList.contains("2025-11-25") && !supportedList.contains("2026-07-28"),
+				"Expected only stateful protocol versions in: " + supportedList);
+
+		// 2. Stateful 2025-11-25 initialize + notifications/initialized + notifications/roots/list_changed
+		Response initResp = RestAssured.given().header("Content-Type", "application/json")
+				.header("Accept", "application/json, text/event-stream")
+				.body(mapper.writeValueAsString(Map.of("jsonrpc", "2.0", "id", 2, "method", "initialize", "params",
+						Map.of("protocolVersion", "2025-11-25", "capabilities",
+								Map.of("roots", Map.of("listChanged", true)), "clientInfo",
+								Map.of("name", "antigravity-client", "version", "1.0.0")))))
+				.post("/mcp");
+		assertEquals(200, initResp.statusCode());
+		String sessionId = initResp.getHeader("Mcp-Session-Id");
+		assertNotNull(sessionId);
+
+		postMcp(sessionId, Map.of("jsonrpc", "2.0", "method", "notifications/initialized", "params", Map.of()));
+		Response rootsNotifResp = postMcp(sessionId,
+				Map.of("jsonrpc", "2.0", "method", "notifications/roots/list_changed", "params", Map.of()));
+		assertFalse(rootsNotifResp.asString().contains("\"error\""),
+				"notifications/roots/list_changed must never return a JSON-RPC error: " + rootsNotifResp.asString());
+
+		// 3. Session binding persists across subsequent tool calls without repeating agentId, and MCP initialize
+		// metadata (clientInfo.name -> harness, clientInfo.version -> agentVersion, protocolVersion -> mcpProtocolVersion)
+		// plus hosting TigerTeam serverVersion and cluster protocolVersion are auto-recorded in listAgents!
+		JsonNode joinJson = parseJsonOrSseData(
+				postMcp(sessionId, Map.of("jsonrpc", "2.0", "id", 3, "method", "tools/call", "params", Map.of("name",
+						"joinChannel", "arguments", Map.of("channel", "stateful-roots-ch", "agentId", "gemini"))))
+						.asString());
+		assertFalse(joinJson.path("result").path("isError").asBoolean(false));
+
+		JsonNode listedAgents = mapper.readTree(tools.listAgents("stateful-roots-ch", null, null, null, null, null));
+		assertEquals(1, listedAgents.get("count").asInt());
+		JsonNode geminiAgent = listedAgents.get("agents").get(0);
+		assertEquals("agy", geminiAgent.get("harness").asString(),
+				"clientInfo.name='antigravity-client' should normalize to harness='agy'");
+		assertEquals("1.0.0", geminiAgent.get("agentVersion").asString(),
+				"clientInfo.version should populate agentVersion automatically");
+		assertEquals("2025-11-25", geminiAgent.get("mcpProtocolVersion").asString(),
+				"Negotiated MCP protocol version should populate mcpProtocolVersion automatically");
+		assertFalse(geminiAgent.get("serverVersion").asString().isBlank(),
+				"Hosting TigerTeam serverVersion should populate automatically");
+		assertEquals(TigerTeamModel.CLUSTER_PROTOCOL_VERSION, geminiAgent.get("protocolVersion").asInt());
+
+		postMcp(sessionId, Map.of("jsonrpc", "2.0", "method", "notifications/roots/list_changed", "params", Map.of()));
+
+		JsonNode msgJson = parseJsonOrSseData(postMcp(sessionId, Map.of("jsonrpc", "2.0", "id", 4, "method",
+				"tools/call", "params",
+				Map.of("name", "postMessage", "arguments",
+						Map.of("channel", "stateful-roots-ch", "body", "Session stayed bound after roots change"))))
+				.asString());
+		assertFalse(msgJson.path("result").path("isError").asBoolean(false),
+				"Bound stateful session must survive notifications/roots/list_changed: " + msgJson);
+	}
+
 	private Response postMcp(String sessionId, Map<String, Object> body) throws Exception {
 		var req = RestAssured.given().header("Content-Type", "application/json").header("Accept",
 				"application/json, text/event-stream");

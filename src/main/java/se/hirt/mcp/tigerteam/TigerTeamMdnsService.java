@@ -41,6 +41,7 @@ import java.net.InetSocketAddress;
 import java.net.MulticastSocket;
 import java.net.NetworkInterface;
 import java.net.StandardSocketOptions;
+import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -87,7 +88,20 @@ public final class TigerTeamMdnsService implements AutoCloseable {
 
 	@RegisterForReflection
 	public record DiscoveredPeer(String nodeId, String role, long epoch, long lastSeq, String host, int port,
-			String baseUrl, String os, String arch, int ttlSeconds, boolean goodbye, Instant seenAt) {
+			String baseUrl, String os, String arch, int ttlSeconds, boolean goodbye, Instant seenAt,
+			int protocolVersion, int minProtocolVersion) {
+
+		public DiscoveredPeer {
+			protocolVersion = TigerTeamModel.normalizeProtocolVersion(protocolVersion);
+			minProtocolVersion = TigerTeamModel.normalizeProtocolVersion(minProtocolVersion);
+		}
+
+		public DiscoveredPeer(String nodeId, String role, long epoch, long lastSeq, String host, int port,
+				String baseUrl, String os, String arch, int ttlSeconds, boolean goodbye, Instant seenAt) {
+			this(nodeId, role, epoch, lastSeq, host, port, baseUrl, os, arch, ttlSeconds, goodbye, seenAt,
+					TigerTeamModel.CLUSTER_PROTOCOL_VERSION, TigerTeamModel.MIN_SUPPORTED_CLUSTER_PROTOCOL);
+		}
+
 		public boolean isExpired(Instant now) {
 			return goodbye || now.isAfter(seenAt.plusSeconds(Math.max(5, ttlSeconds)));
 		}
@@ -95,11 +109,23 @@ public final class TigerTeamMdnsService implements AutoCloseable {
 
 	@RegisterForReflection
 	public record AdvertisedHub(String nodeId, String hostLabel, String scheme, int httpPort, long epoch, long lastSeq,
-			String os, String arch, boolean authRequired) {
+			String os, String arch, boolean authRequired, int protocolVersion, int minProtocolVersion) {
+
+		public AdvertisedHub {
+			protocolVersion = TigerTeamModel.normalizeProtocolVersion(protocolVersion);
+			minProtocolVersion = TigerTeamModel.normalizeProtocolVersion(minProtocolVersion);
+		}
+
+		public AdvertisedHub(String nodeId, String hostLabel, String scheme, int httpPort, long epoch, long lastSeq,
+				String os, String arch, boolean authRequired) {
+			this(nodeId, hostLabel, scheme, httpPort, epoch, lastSeq, os, arch, authRequired,
+					TigerTeamModel.CLUSTER_PROTOCOL_VERSION, TigerTeamModel.MIN_SUPPORTED_CLUSTER_PROTOCOL);
+		}
 
 		public AdvertisedHub(String nodeId, String hostLabel, int httpPort, long epoch, long lastSeq, String os,
 				String arch, boolean authRequired) {
-			this(nodeId, hostLabel, "http", httpPort, epoch, lastSeq, os, arch, authRequired);
+			this(nodeId, hostLabel, "http", httpPort, epoch, lastSeq, os, arch, authRequired,
+					TigerTeamModel.CLUSTER_PROTOCOL_VERSION, TigerTeamModel.MIN_SUPPORTED_CLUSTER_PROTOCOL);
 		}
 	}
 
@@ -302,7 +328,8 @@ public final class TigerTeamMdnsService implements AutoCloseable {
 		}
 		if (parsed.queriesTigerTeamService()) {
 			AdvertisedHub hub = this.advertisedHub;
-			if (hub != null && running) {
+			if (hub != null && running
+					&& !(bound.ipv4().isLoopbackAddress() && isRemoteNonLoopbackSender(senderAddress))) {
 				try {
 					byte[] resp = encodeAnnouncementPacket(hub, bound.ipv4(), DEFAULT_TTL_SECONDS);
 					bound.socket().send(new DatagramPacket(resp, resp.length, multicastGroup, port));
@@ -400,7 +427,8 @@ public final class TigerTeamMdnsService implements AutoCloseable {
 			List<String> txtPairs = List.of("nodeId=" + hub.nodeId(), "role=HUB", "epoch=" + hub.epoch(),
 					"seq=" + hub.lastSeq(), "port=" + hub.httpPort(), "url=" + baseUrl,
 					"tls=" + "https".equalsIgnoreCase(scheme), "os=" + PlatformInfo.resolveOs(hub.os()),
-					"arch=" + PlatformInfo.resolveArch(hub.arch()), "mcp=/mcp", "auth=" + hub.authRequired());
+					"arch=" + PlatformInfo.resolveArch(hub.arch()), "mcp=/mcp", "auth=" + hub.authRequired(),
+					"pv=" + hub.protocolVersion(), "minpv=" + hub.minProtocolVersion());
 			ByteArrayOutputStream txtBaos = new ByteArrayOutputStream(256);
 			for (String kv : txtPairs) {
 				byte[] utf8 = kv.getBytes(StandardCharsets.UTF_8);
@@ -516,11 +544,17 @@ public final class TigerTeamMdnsService implements AutoCloseable {
 			}
 			SrvData srv = srvByInstance.get(inst);
 			int httpPort = srv != null ? srv.port() : parseIntOrDefault(txt.get("port"), 0);
-			String hostIp = (srv != null && ipv4ByHost.containsKey(srv.targetHost())) ? ipv4ByHost.get(srv.targetHost())
+			String rawHostIp = (srv != null && ipv4ByHost.containsKey(srv.targetHost()))
+					? ipv4ByHost.get(srv.targetHost())
 					: (senderAddress != null ? senderAddress.getHostAddress() : "127.0.0.1");
+			String rawUrl = txt.get("url");
+			boolean remoteSender = (TigerTeamTlsAndAuth.isLoopbackHost(rawHostIp) || urlHasLoopbackHost(rawUrl))
+					&& isRemoteNonLoopbackSender(senderAddress);
+			String hostIp = (remoteSender && TigerTeamTlsAndAuth.isLoopbackHost(rawHostIp))
+					? senderAddress.getHostAddress() : rawHostIp;
 			String scheme = "true".equalsIgnoreCase(txt.get("tls")) ? "https" : "http";
-			String url = txt.get("url");
-			if (url == null || url.isBlank()) {
+			String url = rawUrl;
+			if (url == null || url.isBlank() || (remoteSender && urlHasLoopbackHost(url))) {
 				url = scheme + "://" + hostIp + ":" + httpPort;
 			}
 			long epoch = parseLongOrDefault(txt.get("epoch"), 0L);
@@ -530,9 +564,11 @@ public final class TigerTeamMdnsService implements AutoCloseable {
 			String arch = PlatformInfo.normalizeArch(txt.get("arch"));
 			int effectiveTtl = minTtlByInstance.getOrDefault(inst, DEFAULT_TTL_SECONDS);
 			boolean goodbye = effectiveTtl == 0;
+			int protocolVersion = TigerTeamModel.normalizeProtocolVersion(parseIntOrDefault(txt.get("pv"), 1));
+			int minProtocolVersion = TigerTeamModel.normalizeProtocolVersion(parseIntOrDefault(txt.get("minpv"), 1));
 			if (httpPort > 0 || goodbye) {
 				peers.add(new DiscoveredPeer(nodeId, role, epoch, seq, hostIp, httpPort, url, os, arch, effectiveTtl,
-						goodbye, now));
+						goodbye, now, protocolVersion, minProtocolVersion));
 			}
 		}
 		return new DecodedMdnsPacket(queriesTigerTeam, peers);
@@ -706,7 +742,7 @@ public final class TigerTeamMdnsService implements AutoCloseable {
 				for (InetAddress addr : Collections.list(nif.getInetAddresses())) {
 					if (addr instanceof Inet4Address ipv4) {
 						if (isLoop || ipv4.isLoopbackAddress()) {
-							loopback.add(new NicAddress(nif, ipv4, 0));
+							loopback.add(new NicAddress(nif, ipv4, 3));
 						} else if (looksVirtual) {
 							virtualLan.add(new NicAddress(nif, ipv4, 2));
 						} else {
@@ -726,6 +762,28 @@ public final class TigerTeamMdnsService implements AutoCloseable {
 			ordered.addAll(loopback);
 		}
 		return ordered;
+	}
+
+	private static boolean urlHasLoopbackHost(String rawUrl) {
+		if (rawUrl == null || rawUrl.isBlank()) {
+			return false;
+		}
+		try {
+			return TigerTeamTlsAndAuth.isLoopbackHost(URI.create(rawUrl.trim()).getHost());
+		} catch (Exception e) {
+			return false;
+		}
+	}
+
+	private static boolean isRemoteNonLoopbackSender(InetAddress senderAddress) {
+		if (senderAddress == null || senderAddress.isLoopbackAddress() || senderAddress.isAnyLocalAddress()) {
+			return false;
+		}
+		try {
+			return NetworkInterface.getByInetAddress(senderAddress) == null;
+		} catch (IOException e) {
+			return true;
+		}
 	}
 
 	private record NicAddress(NetworkInterface networkInterface, Inet4Address ipv4, int priority) {

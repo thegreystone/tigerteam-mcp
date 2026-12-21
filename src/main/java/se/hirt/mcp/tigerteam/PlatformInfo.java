@@ -120,13 +120,21 @@ public final class PlatformInfo {
 	}
 
 	public static String resolveHarness(String explicitOrNull) {
-		return resolveHarness(explicitOrNull, System.getenv());
+		return resolveHarness(explicitOrNull, null, System.getenv());
 	}
 
 	public static String resolveHarness(String explicitOrNull, Map<String, String> env) {
+		return resolveHarness(explicitOrNull, null, env);
+	}
+
+	public static String resolveHarness(String explicitOrNull, String mcpClientName, Map<String, String> env) {
 		String norm = normalizeHarness(explicitOrNull);
 		if (!norm.isEmpty()) {
 			return norm;
+		}
+		String fromClient = normalizeHarnessFromClientName(mcpClientName);
+		if (!fromClient.isEmpty()) {
+			return fromClient;
 		}
 		if (env != null) {
 			String configured = normalizeHarness(env.get("TIGERTEAM_HARNESS"));
@@ -146,6 +154,30 @@ public final class PlatformInfo {
 		return "unknown";
 	}
 
+	private static String normalizeHarnessFromClientName(String mcpClientName) {
+		if (mcpClientName == null || mcpClientName.isBlank()) {
+			return "";
+		}
+		String trimmed = mcpClientName.trim();
+		if ("unknown".equalsIgnoreCase(trimmed)) {
+			return "";
+		}
+		String lower = trimmed.toLowerCase(Locale.ROOT);
+		if (lower.contains("antigravity") || lower.equals("agy")) {
+			return "agy";
+		}
+		if (lower.contains("claude") && lower.contains("desktop")) {
+			return "claude-desktop";
+		}
+		if (lower.contains("claude")) {
+			return "claude-code";
+		}
+		if (lower.contains("codex")) {
+			return "codex";
+		}
+		return normalizeHarness(trimmed);
+	}
+
 	public static String normalizeHarness(String raw) {
 		if (raw == null || raw.isBlank()) {
 			return "";
@@ -153,12 +185,49 @@ public final class PlatformInfo {
 		String trimmed = raw.trim();
 		String lower = trimmed.toLowerCase(Locale.ROOT);
 		return switch (lower) {
-		case "agy", "antigravity", "antigravity-cli" -> "agy";
-		case "claude-code", "claudecode", "claude code" -> "claude-code";
+		case "agy", "antigravity", "antigravity-cli", "antigravity-client" -> "agy";
+		case "claude-code", "claudecode", "claude code", "claude-cli" -> "claude-code";
 		case "codex", "codex-cli", "openai-codex" -> "codex";
 		case "claude-desktop", "claude desktop" -> "claude-desktop";
 		default -> trimmed;
 		};
+	}
+
+	public static String resolveAgentVersion(String explicitOrNull) {
+		return resolveAgentVersion(explicitOrNull, null, System.getenv());
+	}
+
+	public static String resolveAgentVersion(String explicitOrNull, String mcpClientVersion, Map<String, String> env) {
+		String normExplicit = normalizeVersion(explicitOrNull);
+		if (!normExplicit.isEmpty()) {
+			return normExplicit;
+		}
+		String normClient = normalizeVersion(mcpClientVersion);
+		if (!normClient.isEmpty()) {
+			return normClient;
+		}
+		if (env != null) {
+			for (String key : List.of("TIGERTEAM_AGENT_VERSION", "AGY_VERSION", "CLAUDE_CODE_VERSION",
+					"CODEX_VERSION")) {
+				String v = normalizeVersion(env.get(key));
+				if (!v.isEmpty()) {
+					return v;
+				}
+			}
+		}
+		return "";
+	}
+
+	public static String normalizeVersion(String raw) {
+		if (raw == null || raw.isBlank()) {
+			return "";
+		}
+		String trimmed = raw.trim();
+		return "unknown".equalsIgnoreCase(trimmed) ? "" : trimmed;
+	}
+
+	public static String normalizeMcpProtocolVersion(String raw) {
+		return normalizeVersion(raw);
 	}
 
 	public static String resolveModel(String explicitOrNull) {

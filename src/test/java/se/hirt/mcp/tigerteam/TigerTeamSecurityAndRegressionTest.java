@@ -913,6 +913,32 @@ class TigerTeamSecurityAndRegressionTest {
 				"Restarted store must reload persisted local_hub_epoch from SQLite");
 		assertEquals(6L, secondBoot.allocateNextHubEpoch(1L),
 				"Epoch allocation after restart must strictly exceed previous persisted epoch");
+
+		// 4. Empty local store with higher prior standalone epoch (e.g. local_hub_epoch=3, 0 channels) adopts an
+		// existing remote LAN Hub snapshot at lower epoch (e.g. hubEpoch=2) cleanly while still rejecting stale
+		// lower-epoch snapshots within the same adopted cluster afterwards
+		Path emptyLocalDir = tempRoot.resolve("empty-local-joining-lan");
+		TigerTeamStore emptyLocal = newIsolatedStore(emptyLocalDir, false);
+		assertEquals(1L, emptyLocal.allocateNextHubEpoch(1L));
+		assertEquals(2L, emptyLocal.allocateNextHubEpoch(1L));
+		assertEquals(3L, emptyLocal.allocateNextHubEpoch(1L));
+		String priorStandaloneClusterId = emptyLocal.clusterId();
+
+		String adoptedClusterId = "lan-macmini-cluster-uuid";
+		ClusterSnapshot lanHubSnap = new ClusterSnapshot("macmini-cd6e82a6", 2L, 0L, "/Users/marcus/.tigerteam-mcp",
+				adoptedClusterId, "macmini-storage-uuid", List.of(), List.of(), Map.of(), List.of(), List.of());
+		assertEquals(SnapshotImportOutcome.APPLIED, emptyLocal.importClusterSnapshotWithOutcome(lanHubSnap),
+				"Empty standalone local DB must adopt lower-epoch existing LAN cluster snapshot");
+		assertEquals(adoptedClusterId, emptyLocal.clusterId());
+		assertFalse(priorStandaloneClusterId.equals(emptyLocal.clusterId()));
+		assertEquals(2L, emptyLocal.currentPersistedEpoch());
+		assertEquals(2L, emptyLocal.lastAuthoritativeEpoch());
+
+		// Once adopted into 'lan-macmini-cluster-uuid' at epoch=2, a stale epoch=1 snapshot of THAT cluster is rejected!
+		ClusterSnapshot staleSameCluster = new ClusterSnapshot("old-macmini", 1L, 0L, "/Users/marcus/.tigerteam-mcp",
+				adoptedClusterId, "macmini-storage-uuid", List.of(), List.of(), Map.of(), List.of(), List.of());
+		assertEquals(SnapshotImportOutcome.REJECTED_STALE,
+				emptyLocal.importClusterSnapshotWithOutcome(staleSameCluster));
 	}
 
 	@Test
@@ -1066,6 +1092,154 @@ class TigerTeamSecurityAndRegressionTest {
 		}
 	}
 
+	@Test
+	void clusterProtocolAndSqliteSchemaVersioningEnforceCompatibilityAndUpgradeRequired(
+		@TempDir
+		Path tempRoot) throws Exception {
+		// 1. Mutual (protocolVersion, minProtocolVersion) compatibility matrix
+		assertTrue(TigerTeamModel.isClusterProtocolCompatible(1, 1, 1, 1));
+		assertTrue(TigerTeamModel.isClusterProtocolCompatible(1, 1, 0, 0),
+				"Legacy 0.1.0 peers omitting protocol version must normalize to v1");
+		assertTrue(TigerTeamModel.isClusterProtocolCompatible(2, 1, 1, 1),
+				"Additive v2 (min v1) must interoperate with v1");
+		assertTrue(TigerTeamModel.isClusterProtocolCompatible(1, 1, 2, 1),
+				"v1 must interoperate with additive v2 (min v1)");
+		assertFalse(TigerTeamModel.isClusterProtocolCompatible(2, 2, 1, 1), "Breaking v2 (min v2) must reject v1 peer");
+		assertFalse(TigerTeamModel.isClusterProtocolCompatible(1, 1, 2, 2), "v1 must reject breaking v2 (min v2) peer");
+		assertTrue(TigerTeamModel.isClusterProtocolCompatible(3, 2, 2, 1));
+		assertFalse(TigerTeamModel.isClusterProtocolCompatible(3, 3, 2, 1));
+
+		// 2. Live HTTP /api/cluster/* protocol negotiation & HTTP 426 Upgrade Required fencing
+		String localSecret = cluster.effectiveLoopbackClusterSecret();
+		try {
+			// Additive v2 (min v1): accepts both legacy/omitted-header v1 callers and explicit v1 callers
+			cluster.setProtocolVersionForTest(2, 1);
+			Response additiveHello = RestAssured.get("/api/cluster/hello");
+			assertEquals(200, additiveHello.statusCode());
+			assertEquals("2", additiveHello.getHeader(TigerTeamClusterService.HEADER_PROTOCOL_VERSION));
+			assertEquals("1", additiveHello.getHeader(TigerTeamClusterService.HEADER_MIN_PROTOCOL_VERSION));
+			JsonNode additiveHelloJson = mapper.readTree(additiveHello.asString());
+			assertEquals(2, additiveHelloJson.get("protocolVersion").asInt());
+			assertEquals(1, additiveHelloJson.get("minProtocolVersion").asInt());
+
+			assertEquals(200, signedLoopbackGetWithProto(localSecret, "/api/cluster/health", null, null).statusCode(),
+					"Additive v2 (min v1) server must accept 0.1.0 caller omitting version headers");
+			assertEquals(200,
+					signedLoopbackRpcWithProto(localSecret, Map.of("op", "listChannels", "args", Map.of()), 1, 1)
+							.statusCode(),
+					"Additive v2 (min v1) server must accept v1 RPC caller");
+
+			// Breaking v2 (min v2): fences omitted-header and v1 callers with HTTP 426 Upgrade Required
+			cluster.setProtocolVersionForTest(2, 2);
+			Response breakingHello = RestAssured.get("/api/cluster/hello");
+			assertEquals(200, breakingHello.statusCode());
+			assertEquals("2", breakingHello.getHeader(TigerTeamClusterService.HEADER_PROTOCOL_VERSION));
+			assertEquals("2", breakingHello.getHeader(TigerTeamClusterService.HEADER_MIN_PROTOCOL_VERSION));
+
+			JsonNode leaseJson = mapper
+					.readTree(Files.readString(store.dataDirPath().resolve("hub.json"), StandardCharsets.UTF_8));
+			assertEquals(2, leaseJson.get("protocolVersion").asInt());
+			assertEquals(2, leaseJson.get("minProtocolVersion").asInt());
+
+			Response legacyHealthResp = signedLoopbackGetWithProto(localSecret, "/api/cluster/health", null, null);
+			assertEquals(TigerTeamClusterService.HTTP_UPGRADE_REQUIRED, legacyHealthResp.statusCode());
+			assertEquals("ProtocolVersionMismatchException",
+					mapper.readTree(legacyHealthResp.asString()).path("errorType").asString());
+
+			Response v1RpcResp = signedLoopbackRpcWithProto(localSecret, Map.of("op", "listChannels", "args", Map.of()),
+					1, 1);
+			assertEquals(TigerTeamClusterService.HTTP_UPGRADE_REQUIRED, v1RpcResp.statusCode());
+			assertEquals("2", v1RpcResp.getHeader(TigerTeamClusterService.HEADER_PROTOCOL_VERSION));
+			assertEquals("2", v1RpcResp.getHeader(TigerTeamClusterService.HEADER_MIN_PROTOCOL_VERSION));
+
+			Response v2RpcResp = signedLoopbackRpcWithProto(localSecret, Map.of("op", "listChannels", "args", Map.of()),
+					2, 2);
+			assertEquals(200, v2RpcResp.statusCode(), "Matching v2 peer must succeed against breaking v2 server");
+		} finally {
+			cluster.disableMdnsAndEnsureHubForTest();
+		}
+
+		// 3. ClusterSnapshot protocol compatibility check in TigerTeamStore
+		TigerTeamStore v1Store = newIsolatedStore(tempRoot.resolve("proto-v1-store"));
+		String adoptedClusterId = v1Store.clusterId();
+		ClusterSnapshot additiveV2Snap = new ClusterSnapshot("hub-v2-add", 2L, 0L, "/remote", adoptedClusterId,
+				"remote-storage-v2-add", List.of(), List.of(), Map.of(), List.of(), List.of(), List.of(), List.of(), 2,
+				1);
+		assertEquals(SnapshotImportOutcome.APPLIED, v1Store.importClusterSnapshotWithOutcome(additiveV2Snap));
+
+		ClusterSnapshot breakingV2Snap = new ClusterSnapshot("hub-v2-break", 3L, 0L, "/remote", adoptedClusterId,
+				"remote-storage-v2-break", List.of(), List.of(), Map.of(), List.of(), List.of(), List.of(), List.of(),
+				2, 2);
+		IllegalStateException snapErr = assertThrows(IllegalStateException.class,
+				() -> v1Store.importClusterSnapshotWithOutcome(breakingV2Snap));
+		assertTrue(snapErr.getMessage().contains("Incompatible cluster snapshot protocol"), snapErr.getMessage());
+
+		// 4. SQLite schema version guard (PRAGMA user_version + cluster_meta.schema_version / min_reader_schema_version)
+		Path breakingDbDir = tempRoot.resolve("sqlite-breaking-v2");
+		TigerTeamStore breakingV2Writer = newIsolatedStoreWithSchemaBounds(breakingDbDir, 2, 1, 2);
+		breakingV2Writer.joinChannel("v2-only-ch", "coord", "Coord", "agy", null, null, "COORDINATOR", false, null);
+
+		IllegalStateException olderBinaryErr = assertThrows(IllegalStateException.class,
+				() -> newIsolatedStoreWithSchemaBounds(breakingDbDir, 1, 1, 1));
+		assertTrue(olderBinaryErr.getMessage().contains("requires TigerTeam schema v2+"), olderBinaryErr.getMessage());
+
+		// Additive schema v2 (min_reader_schema_version = 1) remains safely readable by v1 without downgrading v2 metadata
+		Path additiveDbDir = tempRoot.resolve("sqlite-additive-v2");
+		TigerTeamStore additiveV2Writer = newIsolatedStoreWithSchemaBounds(additiveDbDir, 2, 1, 1);
+		additiveV2Writer.joinChannel("additive-ch", "coord", "Coord", "agy", null, null, "COORDINATOR", false, null);
+
+		TigerTeamStore v1ReaderOnAdditiveDb = newIsolatedStoreWithSchemaBounds(additiveDbDir, 1, 1, 1);
+		assertEquals(1, v1ReaderOnAdditiveDb.listChannels().size());
+		assertEquals("additive-ch", v1ReaderOnAdditiveDb.listChannels().get(0).name());
+
+		TigerTeamStore strictV2Reopen = newIsolatedStoreWithSchemaBounds(additiveDbDir, 2, 2, 1);
+		assertEquals(1, strictV2Reopen.listChannels().size(),
+				"Opening an additive v2 DB with a v1 binary must not downgrade persisted schema_version=2");
+
+		// Retiring legacy schema v1 in a future v3 (minSupportedSchema = 2) binary fails cleanly with an explicit message
+		Path legacyV1DbDir = tempRoot.resolve("sqlite-legacy-v1");
+		newIsolatedStoreWithSchemaBounds(legacyV1DbDir, 1, 1, 1);
+		IllegalStateException retiredSchemaErr = assertThrows(IllegalStateException.class,
+				() -> newIsolatedStoreWithSchemaBounds(legacyV1DbDir, 3, 2, 2));
+		assertTrue(retiredSchemaErr.getMessage().contains("uses retired TigerTeam schema v1"),
+				retiredSchemaErr.getMessage());
+	}
+
+	private Response signedLoopbackGetWithProto(String secret, String path, Integer proto, Integer minProto) {
+		String ts = Long.toString(Instant.now().getEpochSecond());
+		String nonce = TigerTeamTlsAndAuth.randomHex(16);
+		String sig = TigerTeamTlsAndAuth.computeRequestSignature(secret, TigerTeamTlsAndAuth.LOOPBACK_CHANNEL_BINDING,
+				"GET", path, ts, nonce, TigerTeamTlsAndAuth.sha256Hex(new byte[0]));
+		var spec = RestAssured.given().header(TigerTeamTlsAndAuth.HEADER_AUTH_TS, ts)
+				.header(TigerTeamTlsAndAuth.HEADER_AUTH_NONCE, nonce).header(TigerTeamTlsAndAuth.HEADER_AUTH_SIG, sig);
+		if (proto != null) {
+			spec.header(TigerTeamClusterService.HEADER_PROTOCOL_VERSION, Integer.toString(proto));
+		}
+		if (minProto != null) {
+			spec.header(TigerTeamClusterService.HEADER_MIN_PROTOCOL_VERSION, Integer.toString(minProto));
+		}
+		return spec.get(path);
+	}
+
+	private Response signedLoopbackRpcWithProto(
+		String secret, Map<String, Object> rpcPayload, Integer proto, Integer minProto) {
+		byte[] bodyBytes = mapper.writeValueAsBytes(rpcPayload);
+		String ts = Long.toString(Instant.now().getEpochSecond());
+		String nonce = TigerTeamTlsAndAuth.randomHex(16);
+		String sig = TigerTeamTlsAndAuth.computeRequestSignature(secret, TigerTeamTlsAndAuth.LOOPBACK_CHANNEL_BINDING,
+				"POST", "/api/cluster/rpc", ts, nonce, TigerTeamTlsAndAuth.sha256Hex(bodyBytes));
+		var spec = RestAssured.given().header("Content-Type", "application/json")
+				.header(TigerTeamTlsAndAuth.HEADER_AUTH_TS, ts).header(TigerTeamTlsAndAuth.HEADER_AUTH_NONCE, nonce)
+				.header(TigerTeamTlsAndAuth.HEADER_AUTH_SIG, sig);
+		if (proto != null) {
+			spec.header(TigerTeamClusterService.HEADER_PROTOCOL_VERSION, Integer.toString(proto));
+		}
+		if (minProto != null) {
+			spec.header(TigerTeamClusterService.HEADER_MIN_PROTOCOL_VERSION, Integer.toString(minProto));
+		}
+		return spec.body(bodyBytes).post("/api/cluster/rpc");
+	}
+
 	private Response signedLoopbackRpc(String secret, Map<String, Object> rpcPayload) {
 		byte[] bodyBytes = mapper.writeValueAsBytes(rpcPayload);
 		String ts = Long.toString(Instant.now().getEpochSecond());
@@ -1082,8 +1256,20 @@ class TigerTeamSecurityAndRegressionTest {
 	}
 
 	private TigerTeamStore newIsolatedStore(Path dir, boolean enableMirror) {
+		return newIsolatedStore(dir, enableMirror, TigerTeamModel.SQLITE_SCHEMA_VERSION,
+				TigerTeamModel.MIN_SUPPORTED_SQLITE_SCHEMA_VERSION, TigerTeamModel.MIN_READER_SQLITE_SCHEMA_VERSION);
+	}
+
+	private TigerTeamStore newIsolatedStoreWithSchemaBounds(
+		Path dir, int schemaVersion, int minSupportedSchema, int minReaderSchema) {
+		return newIsolatedStore(dir, false, schemaVersion, minSupportedSchema, minReaderSchema);
+	}
+
+	private TigerTeamStore newIsolatedStore(
+		Path dir, boolean enableMirror, int schemaVersion, int minSupportedSchema, int minReaderSchema) {
 		TigerTeamStore s = new TigerTeamStore();
 		s.mapper = this.mapper;
+		s.setSchemaVersionBoundsForTest(schemaVersion, minSupportedSchema, minReaderSchema);
 		s.config = new TigerTeamConfig() {
 			@Override
 			public String dataDir() {

@@ -130,9 +130,25 @@ class TigerTeamMdnsAndFailoverTest {
 		assertEquals("Linux", peer.os());
 		assertEquals("x86_64", peer.arch());
 		assertEquals(120, peer.ttlSeconds());
+		assertEquals(1, peer.protocolVersion());
+		assertEquals(1, peer.minProtocolVersion());
 		assertFalse(peer.goodbye());
 		assertFalse(peer.isExpired(Instant.now()));
 		assertTrue(peer.isExpired(Instant.now().plusSeconds(125)));
+
+		// Explicit future protocol range (pv=2, minpv=2) round-trips through mDNS TXT, while legacy <=0 normalizes to v1
+		AdvertisedHub v2Hub = new AdvertisedHub("v2-hub-node", "linux-box", "https", 9443, 7L, 12L, "Linux", "x86_64",
+				true, 2, 2);
+		byte[] v2Announce = TigerTeamMdnsService.encodeAnnouncementPacket(v2Hub, sender, 120);
+		DecodedMdnsPacket decodedV2 = TigerTeamMdnsService.decodePacket(v2Announce, 0, v2Announce.length, sender);
+		assertNotNull(decodedV2);
+		assertEquals(1, decodedV2.discoveredPeers().size());
+		assertEquals(2, decodedV2.discoveredPeers().get(0).protocolVersion());
+		assertEquals(2, decodedV2.discoveredPeers().get(0).minProtocolVersion());
+		DiscoveredPeer legacyPeer = new DiscoveredPeer("legacy-010", "HUB", 1L, 0L, "192.168.1.10", 8089,
+				"http://192.168.1.10:8089", "Linux", "x86_64", 120, false, Instant.now(), 0, 0);
+		assertEquals(1, legacyPeer.protocolVersion());
+		assertEquals(1, legacyPeer.minProtocolVersion());
 
 		byte[] goodbye = TigerTeamMdnsService.encodeAnnouncementPacket(hub, sender, 0);
 		DecodedMdnsPacket decodedGoodbye = TigerTeamMdnsService.decodePacket(goodbye, 0, goodbye.length, sender);
@@ -141,6 +157,20 @@ class TigerTeamMdnsAndFailoverTest {
 		assertEquals(0, decodedGoodbye.discoveredPeers().get(0).ttlSeconds());
 		assertTrue(decodedGoodbye.discoveredPeers().get(0).goodbye());
 		assertTrue(decodedGoodbye.discoveredPeers().get(0).isExpired(Instant.now()));
+
+		// Remote LAN peer leaking 127.0.0.1 in A / TXT url= must resolve to the remote UDP sender IP, never 127.0.0.1
+		Inet4Address loopbackIp = (Inet4Address) InetAddress.getByName("127.0.0.1");
+		Inet4Address remoteMacSender = (Inet4Address) InetAddress.getByName("198.51.100.72");
+		AdvertisedHub tlsHub = new AdvertisedHub("macmini-cd6e82a6", "macmini", "https", 51377, 2L, 0L, "macOS",
+				"aarch64", true);
+		byte[] leakedLoopbackPkt = TigerTeamMdnsService.encodeAnnouncementPacket(tlsHub, loopbackIp, 120);
+		DecodedMdnsPacket decodedRemote = TigerTeamMdnsService.decodePacket(leakedLoopbackPkt, 0,
+				leakedLoopbackPkt.length, remoteMacSender);
+		assertNotNull(decodedRemote);
+		assertEquals(1, decodedRemote.discoveredPeers().size());
+		DiscoveredPeer remotePeer = decodedRemote.discoveredPeers().get(0);
+		assertEquals("198.51.100.72", remotePeer.host());
+		assertEquals("https://198.51.100.72:51377", remotePeer.baseUrl());
 	}
 
 	@Test
@@ -148,12 +178,13 @@ class TigerTeamMdnsAndFailoverTest {
 		// 1. Default zero-arg os/arch auto-detects host OS & CPU arch, while reporting model="Gemini Carbon", effort="high", harness="agy"
 		tools.joinChannel("agents-ch1", "coord-one", "Coordinator One", "antigravity", "Gemini Carbon", "HIGH",
 				"/repo/main", "main", "COORDINATOR", true, null, null, null, null, null);
-		// 2. Explicit OS/arch + model/effort/harness values from remote Linux & macOS machines normalize cleanly
+		// 2. Explicit OS/arch + model/effort/harness + agentVersion values from remote Linux & macOS machines normalize cleanly
 		tools.joinChannel("agents-ch1", "worker-linux", "Linux Native Verifier", "claude-code", "Claude Opus 4.6",
 				"high", "/home/marcus/diskspace", "linux-improvements", null, false, null, "Linux", "amd64", null,
-				null);
+				"2.1.14", null, null);
 		tools.joinChannel("agents-ch2", "worker-mac", "macOS APFS Verifier", "codex", "GPT-5.3-Codex", "x-high",
-				"/Users/marcus/diskspace", "feat", "COORDINATOR", false, null, "Mac OS X", "arm64", null, null);
+				"/Users/marcus/diskspace", "feat", "COORDINATOR", false, null, "Mac OS X", "arm64", null, "0.118.0",
+				null, null);
 
 		JsonNode allAgents = mapper.readTree(tools.listAgents(null, null, null, null, null, null));
 		assertTrue(allAgents.get("count").asInt() >= 3);
@@ -167,10 +198,16 @@ class TigerTeamMdnsAndFailoverTest {
 		assertEquals("high", ch1All.get("agents").get(0).get("effort").asString());
 		assertEquals(PlatformInfo.localOs(), ch1All.get("agents").get(0).get("os").asString());
 		assertEquals(PlatformInfo.localArch(), ch1All.get("agents").get(0).get("arch").asString());
+		assertFalse(ch1All.get("agents").get(0).get("serverVersion").asString().isBlank());
+		assertEquals(TigerTeamModel.CLUSTER_PROTOCOL_VERSION,
+				ch1All.get("agents").get(0).get("protocolVersion").asInt());
 
 		assertEquals("worker-linux", ch1All.get("agents").get(1).get("agentId").asString());
 		assertEquals("COLLABORATOR", ch1All.get("agents").get(1).get("role").asString());
 		assertEquals("claude-code", ch1All.get("agents").get(1).get("harness").asString());
+		assertEquals("2.1.14", ch1All.get("agents").get(1).get("agentVersion").asString());
+		assertEquals(TigerTeamModel.CLUSTER_PROTOCOL_VERSION,
+				ch1All.get("agents").get(1).get("protocolVersion").asInt());
 		assertEquals("Claude Opus 4.6", ch1All.get("agents").get(1).get("model").asString());
 		assertEquals("high", ch1All.get("agents").get(1).get("effort").asString());
 		assertEquals("Linux", ch1All.get("agents").get(1).get("os").asString());
@@ -184,11 +221,13 @@ class TigerTeamMdnsAndFailoverTest {
 		assertTrue(coordStatus.content()
 				.contains(PlatformInfo.formatLabel(PlatformInfo.localOs(), PlatformInfo.localArch())));
 
-		// Mid-session model/effort update via updateStatus
+		// Mid-session model/effort/agentVersion update via updateStatus
 		JsonNode upgraded = mapper.readTree(tools.updateStatus("agents-ch1", "IN_PROGRESS", "LI-3", null, null, null,
-				"Gemini Neon", "xhigh", null, "coord-one", null, null));
+				"Gemini Neon", "xhigh", null, "1.20.0", "coord-one", null, null));
 		assertEquals("Gemini Neon", upgraded.get("model").asString());
 		assertEquals("xhigh", upgraded.get("effort").asString());
+		assertEquals("1.20.0", upgraded.get("agentVersion").asString());
+		assertEquals(TigerTeamModel.CLUSTER_PROTOCOL_VERSION, upgraded.get("protocolVersion").asInt());
 
 		// Coordinator queries by OS/arch, by harness ('agy'), and by model substring ('Opus')
 		JsonNode linuxOnly = mapper.readTree(tools.listAgents("agents-ch1", null, "linux", "x86_64", null, null));
@@ -248,7 +287,8 @@ class TigerTeamMdnsAndFailoverTest {
 						new ChannelMember("failover-diskspace", "linux-verifier", "Linux Box Agent",
 								ChannelRole.COLLABORATOR, AgentPresence.ONLINE, "linux-spoke-02", "claude-code",
 								"Claude Opus 4.6", "high", "Linux", "x86_64", "/home/marcus/diskspace",
-								"linux-improvements", "READY", "LI-2 native test", "", now, now)),
+								"linux-improvements", "READY", "LI-2 native test", "", now, now, "2.1.14", "2025-11-25",
+								"0.1.0", 1)),
 				List.of(new ReplicatedDocumentDump("failover-diskspace", "PLAN.md", "text/markdown",
 						"# DiskSpace Plan v2 (Replicated from Primary Hub)\n", 2L, 50, "abc123", AccessLevel.READ_WRITE,
 						AccessLevel.READ, "gemini", "gemini", now, now, Map.of(),
@@ -343,6 +383,10 @@ class TigerTeamMdnsAndFailoverTest {
 			assertEquals("linux-verifier", survivingLinux.get("agents").get(0).get("agentId").asString());
 			assertEquals("Claude Opus 4.6", survivingLinux.get("agents").get(0).get("model").asString());
 			assertEquals("high", survivingLinux.get("agents").get(0).get("effort").asString());
+			assertEquals("2.1.14", survivingLinux.get("agents").get(0).get("agentVersion").asString());
+			assertEquals("2025-11-25", survivingLinux.get("agents").get(0).get("mcpProtocolVersion").asString());
+			assertEquals("0.1.0", survivingLinux.get("agents").get(0).get("serverVersion").asString());
+			assertEquals(1, survivingLinux.get("agents").get(0).get("protocolVersion").asInt());
 			assertEquals(3, store.listDocumentRevisions("failover-diskspace", "PLAN.md", "gemini", 10).size());
 		} finally {
 			try {

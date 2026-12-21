@@ -43,6 +43,54 @@ public final class TigerTeamModel {
 	public static final String PLAN_DOC = "PLAN.md";
 	public static final String OPERATOR_ACTOR = "operator";
 
+	/** Current inter-node cluster wire &amp; snapshot protocol version. */
+	public static final int CLUSTER_PROTOCOL_VERSION = 1;
+	/**
+	 * Minimum peer cluster protocol version accepted by this binary (raise when dropping older
+	 * versions).
+	 */
+	public static final int MIN_SUPPORTED_CLUSTER_PROTOCOL = 1;
+
+	/**
+	 * Current SQLite schema format version recorded in {@code PRAGMA user_version} and
+	 * {@code cluster_meta}.
+	 */
+	public static final int SQLITE_SCHEMA_VERSION = 1;
+	/**
+	 * Minimum SQLite schema version this binary can open/migrate (raise when retiring legacy DB
+	 * schemas).
+	 */
+	public static final int MIN_SUPPORTED_SQLITE_SCHEMA_VERSION = 1;
+	/**
+	 * Minimum binary SQLite schema version required to safely read a database written by this
+	 * binary.
+	 */
+	public static final int MIN_READER_SQLITE_SCHEMA_VERSION = 1;
+
+	public static int normalizeProtocolVersion(int raw) {
+		return raw > 0 ? raw : 1;
+	}
+
+	public static boolean isClusterProtocolCompatible(
+		int localProto, int localMinProto, int peerProto, int peerMinProto) {
+		int lp = normalizeProtocolVersion(localProto);
+		int lmin = normalizeProtocolVersion(localMinProto);
+		int pp = normalizeProtocolVersion(peerProto);
+		int pmin = normalizeProtocolVersion(peerMinProto);
+		return pp >= lmin && lp >= pmin;
+	}
+
+	public static boolean isPeerProtocolCompatible(int peerProto, int peerMinProto) {
+		return isClusterProtocolCompatible(CLUSTER_PROTOCOL_VERSION, MIN_SUPPORTED_CLUSTER_PROTOCOL, peerProto,
+				peerMinProto);
+	}
+
+	public static String formatProtocolRange(int proto, int minProto) {
+		int p = normalizeProtocolVersion(proto);
+		int min = normalizeProtocolVersion(minProto);
+		return (p == min) ? ("v" + p) : ("v" + p + " (min v" + min + ")");
+	}
+
 	private TigerTeamModel() {
 	}
 
@@ -142,14 +190,48 @@ public final class TigerTeamModel {
 	public record ChannelMember(String channel, String agentId, String displayName, ChannelRole role,
 			AgentPresence presence, String ownerNodeId, String harness, String model, String effort, String os,
 			String arch, String worktree, String branch, String status, String activeMilestone, String filesTouched,
-			String joinedAt, String lastSeenAt) {
+			String joinedAt, String lastSeenAt, String agentVersion, String mcpProtocolVersion, String serverVersion,
+			int protocolVersion) {
+
+		public ChannelMember {
+			agentVersion = agentVersion != null ? agentVersion : "";
+			mcpProtocolVersion = mcpProtocolVersion != null ? mcpProtocolVersion : "";
+			serverVersion = serverVersion != null ? serverVersion : "";
+			protocolVersion = normalizeProtocolVersion(protocolVersion);
+		}
+
+		public ChannelMember(String channel, String agentId, String displayName, ChannelRole role,
+				AgentPresence presence, String ownerNodeId, String harness, String model, String effort, String os,
+				String arch, String worktree, String branch, String status, String activeMilestone, String filesTouched,
+				String joinedAt, String lastSeenAt) {
+			this(channel, agentId, displayName, role, presence, ownerNodeId, harness, model, effort, os, arch, worktree,
+					branch, status, activeMilestone, filesTouched, joinedAt, lastSeenAt, "", "", "",
+					CLUSTER_PROTOCOL_VERSION);
+		}
 	}
 
 	@RegisterForReflection
 	public record AgentInfo(String channel, String agentId, String displayName, ChannelRole role,
 			AgentPresence presence, String ownerNodeId, String harness, String model, String effort, String os,
 			String arch, String worktree, String branch, String status, String activeMilestone, String filesTouched,
-			String joinedAt, String lastSeenAt) {
+			String joinedAt, String lastSeenAt, String agentVersion, String mcpProtocolVersion, String serverVersion,
+			int protocolVersion) {
+
+		public AgentInfo {
+			agentVersion = agentVersion != null ? agentVersion : "";
+			mcpProtocolVersion = mcpProtocolVersion != null ? mcpProtocolVersion : "";
+			serverVersion = serverVersion != null ? serverVersion : "";
+			protocolVersion = normalizeProtocolVersion(protocolVersion);
+		}
+
+		public AgentInfo(String channel, String agentId, String displayName, ChannelRole role, AgentPresence presence,
+				String ownerNodeId, String harness, String model, String effort, String os, String arch,
+				String worktree, String branch, String status, String activeMilestone, String filesTouched,
+				String joinedAt, String lastSeenAt) {
+			this(channel, agentId, displayName, role, presence, ownerNodeId, harness, model, effort, os, arch, worktree,
+					branch, status, activeMilestone, filesTouched, joinedAt, lastSeenAt, "", "", "",
+					CLUSTER_PROTOCOL_VERSION);
+		}
 	}
 
 	@RegisterForReflection
@@ -158,17 +240,42 @@ public final class TigerTeamModel {
 
 	@RegisterForReflection
 	public record NodeLeaseInfo(String nodeId, ClusterMode mode, String baseUrl, String os, String arch,
-			int activeAgentCount, String lastHeartbeatAt, String leaseExpiresAt, boolean online) {
+			int activeAgentCount, String lastHeartbeatAt, String leaseExpiresAt, boolean online, String serverVersion,
+			int protocolVersion) {
+
+		public NodeLeaseInfo {
+			serverVersion = serverVersion != null ? serverVersion : "";
+			protocolVersion = normalizeProtocolVersion(protocolVersion);
+		}
+
+		public NodeLeaseInfo(String nodeId, ClusterMode mode, String baseUrl, String os, String arch,
+				int activeAgentCount, String lastHeartbeatAt, String leaseExpiresAt, boolean online) {
+			this(nodeId, mode, baseUrl, os, arch, activeAgentCount, lastHeartbeatAt, leaseExpiresAt, online, "",
+					CLUSTER_PROTOCOL_VERSION);
+		}
 	}
 
 	@RegisterForReflection
 	public record NodeHeartbeatRequest(String nodeId, ClusterMode mode, long epoch, String baseUrl, String os,
 			String arch, List<ChannelAgentRef> activeAgents, List<ChannelAgentRef> disconnectedAgents,
-			String storageInstanceId, String clusterUrl) {
+			String storageInstanceId, String clusterUrl, String serverVersion, int protocolVersion) {
+
+		public NodeHeartbeatRequest {
+			serverVersion = serverVersion != null ? serverVersion : "";
+			protocolVersion = normalizeProtocolVersion(protocolVersion);
+		}
+
+		public NodeHeartbeatRequest(String nodeId, ClusterMode mode, long epoch, String baseUrl, String os, String arch,
+				List<ChannelAgentRef> activeAgents, List<ChannelAgentRef> disconnectedAgents, String storageInstanceId,
+				String clusterUrl) {
+			this(nodeId, mode, epoch, baseUrl, os, arch, activeAgents, disconnectedAgents, storageInstanceId,
+					clusterUrl, "", CLUSTER_PROTOCOL_VERSION);
+		}
 
 		public NodeHeartbeatRequest(String nodeId, ClusterMode mode, long epoch, String baseUrl, String os, String arch,
 				List<ChannelAgentRef> activeAgents, List<ChannelAgentRef> disconnectedAgents) {
-			this(nodeId, mode, epoch, baseUrl, os, arch, activeAgents, disconnectedAgents, "", baseUrl);
+			this(nodeId, mode, epoch, baseUrl, os, arch, activeAgents, disconnectedAgents, "", baseUrl, "",
+					CLUSTER_PROTOCOL_VERSION);
 		}
 	}
 
@@ -245,11 +352,24 @@ public final class TigerTeamModel {
 	@RegisterForReflection
 	public record HubHealth(String nodeId, ClusterMode mode, long epoch, long globalLastSeq, String localUrl,
 			String activeHubUrl, String os, String arch, String dataDir, String startedAt, String clusterId,
-			String storageInstanceId) {
+			String storageInstanceId, int protocolVersion, int minProtocolVersion) {
+
+		public HubHealth {
+			protocolVersion = normalizeProtocolVersion(protocolVersion);
+			minProtocolVersion = normalizeProtocolVersion(minProtocolVersion);
+		}
+
+		public HubHealth(String nodeId, ClusterMode mode, long epoch, long globalLastSeq, String localUrl,
+				String activeHubUrl, String os, String arch, String dataDir, String startedAt, String clusterId,
+				String storageInstanceId) {
+			this(nodeId, mode, epoch, globalLastSeq, localUrl, activeHubUrl, os, arch, dataDir, startedAt, clusterId,
+					storageInstanceId, CLUSTER_PROTOCOL_VERSION, MIN_SUPPORTED_CLUSTER_PROTOCOL);
+		}
 
 		public HubHealth(String nodeId, ClusterMode mode, long epoch, long globalLastSeq, String localUrl,
 				String activeHubUrl, String os, String arch, String dataDir, String startedAt) {
-			this(nodeId, mode, epoch, globalLastSeq, localUrl, activeHubUrl, os, arch, dataDir, startedAt, "", "");
+			this(nodeId, mode, epoch, globalLastSeq, localUrl, activeHubUrl, os, arch, dataDir, startedAt, "", "",
+					CLUSTER_PROTOCOL_VERSION, MIN_SUPPORTED_CLUSTER_PROTOCOL);
 		}
 	}
 
@@ -257,7 +377,21 @@ public final class TigerTeamModel {
 	public record ClusterStatus(String nodeId, ClusterMode mode, long epoch, long globalLastSeq, String localUrl,
 			String lanTlsUrl, boolean lanEnabled, String activeHubNodeId, String activeHubUrl,
 			int heartbeatIntervalSeconds, int leaseTimeoutSeconds, List<NodeLeaseInfo> nodes, boolean mdnsEnabled,
-			List<TigerTeamMdnsService.DiscoveredPeer> mdnsPeers) {
+			List<TigerTeamMdnsService.DiscoveredPeer> mdnsPeers, int protocolVersion, int minProtocolVersion) {
+
+		public ClusterStatus {
+			protocolVersion = normalizeProtocolVersion(protocolVersion);
+			minProtocolVersion = normalizeProtocolVersion(minProtocolVersion);
+		}
+
+		public ClusterStatus(String nodeId, ClusterMode mode, long epoch, long globalLastSeq, String localUrl,
+				String lanTlsUrl, boolean lanEnabled, String activeHubNodeId, String activeHubUrl,
+				int heartbeatIntervalSeconds, int leaseTimeoutSeconds, List<NodeLeaseInfo> nodes, boolean mdnsEnabled,
+				List<TigerTeamMdnsService.DiscoveredPeer> mdnsPeers) {
+			this(nodeId, mode, epoch, globalLastSeq, localUrl, lanTlsUrl, lanEnabled, activeHubNodeId, activeHubUrl,
+					heartbeatIntervalSeconds, leaseTimeoutSeconds, nodes, mdnsEnabled, mdnsPeers,
+					CLUSTER_PROTOCOL_VERSION, MIN_SUPPORTED_CLUSTER_PROTOCOL);
+		}
 	}
 
 	@RegisterForReflection
@@ -281,21 +415,37 @@ public final class TigerTeamModel {
 	public record ClusterSnapshot(String hubNodeId, long hubEpoch, long globalLastSeq, String hubDataDir,
 			String clusterId, String hubStorageInstanceId, List<ReplicatedChannelDump> channels,
 			List<ChannelMember> members, Map<String, String> memberTokenHashes, List<ReplicatedDocumentDump> documents,
-			List<ChannelEvent> events, List<ClusterVoter> voters, List<ProcessedRequestRecord> processedRequests) {
+			List<ChannelEvent> events, List<ClusterVoter> voters, List<ProcessedRequestRecord> processedRequests,
+			int protocolVersion, int minProtocolVersion) {
+
+		public ClusterSnapshot {
+			protocolVersion = normalizeProtocolVersion(protocolVersion);
+			minProtocolVersion = normalizeProtocolVersion(minProtocolVersion);
+		}
+
+		public ClusterSnapshot(String hubNodeId, long hubEpoch, long globalLastSeq, String hubDataDir, String clusterId,
+				String hubStorageInstanceId, List<ReplicatedChannelDump> channels, List<ChannelMember> members,
+				Map<String, String> memberTokenHashes, List<ReplicatedDocumentDump> documents,
+				List<ChannelEvent> events, List<ClusterVoter> voters, List<ProcessedRequestRecord> processedRequests) {
+			this(hubNodeId, hubEpoch, globalLastSeq, hubDataDir, clusterId, hubStorageInstanceId, channels, members,
+					memberTokenHashes, documents, events, voters, processedRequests, CLUSTER_PROTOCOL_VERSION,
+					MIN_SUPPORTED_CLUSTER_PROTOCOL);
+		}
 
 		public ClusterSnapshot(String hubNodeId, long hubEpoch, long globalLastSeq, String hubDataDir, String clusterId,
 				String hubStorageInstanceId, List<ReplicatedChannelDump> channels, List<ChannelMember> members,
 				Map<String, String> memberTokenHashes, List<ReplicatedDocumentDump> documents,
 				List<ChannelEvent> events) {
 			this(hubNodeId, hubEpoch, globalLastSeq, hubDataDir, clusterId, hubStorageInstanceId, channels, members,
-					memberTokenHashes, documents, events, List.of(), List.of());
+					memberTokenHashes, documents, events, List.of(), List.of(), CLUSTER_PROTOCOL_VERSION,
+					MIN_SUPPORTED_CLUSTER_PROTOCOL);
 		}
 
 		public ClusterSnapshot(String hubNodeId, long hubEpoch, long globalLastSeq, String hubDataDir,
 				List<ReplicatedChannelDump> channels, List<ChannelMember> members,
 				List<ReplicatedDocumentDump> documents, List<ChannelEvent> events) {
 			this(hubNodeId, hubEpoch, globalLastSeq, hubDataDir, "", "", channels, members, Map.of(), documents, events,
-					List.of(), List.of());
+					List.of(), List.of(), CLUSTER_PROTOCOL_VERSION, MIN_SUPPORTED_CLUSTER_PROTOCOL);
 		}
 	}
 }

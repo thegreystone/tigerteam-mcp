@@ -91,16 +91,27 @@ class NativeImageSanityIT {
 			OutputStream stdin = process.getOutputStream();
 			InputStream stdout = process.getInputStream();
 
-			// 1. MCP initialize handshake
+			// 0. server/discover probing stateless 2026-07-28 must reject 2026-07-28 so harnesses fall back to stateful MCP
+			sendLine(stdin,
+					"{\"jsonrpc\":\"2.0\",\"id\":100,\"method\":\"server/discover\",\"params\":{\"_meta\":{"
+							+ "\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\","
+							+ "\"io.modelcontextprotocol/clientCapabilities\":{}}}}");
+			String discoverResp = readResponse(stdout, 100, 10_000);
+			assertNotNull(discoverResp, "No response from native binary for server/discover");
+			assertTrue(discoverResp.contains("-32022") && !discoverResp.contains("2026-07-28"),
+					"Expected stateless 2026-07-28 to be excluded in native server/discover: " + discoverResp);
+
+			// 1. MCP initialize handshake (stateful 2025-11-25) + notifications/roots/list_changed
 			sendLine(stdin,
 					"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{"
-							+ "\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},"
+							+ "\"protocolVersion\":\"2025-11-25\",\"capabilities\":{\"roots\":{\"listChanged\":true}},"
 							+ "\"clientInfo\":{\"name\":\"native-sanity\",\"version\":\"1.0\"}}}");
 			String initResp = readResponse(stdout, 1, 10_000);
 			assertNotNull(initResp, "No response from native binary for initialize");
 			assertTrue(initResp.contains("\"tigerteam-mcp-server\""), "Expected serverInfo in: " + initResp);
 
 			sendLine(stdin, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}");
+			sendLine(stdin, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/roots/list_changed\",\"params\":{}}");
 
 			// 2. tools/list
 			sendLine(stdin, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}");

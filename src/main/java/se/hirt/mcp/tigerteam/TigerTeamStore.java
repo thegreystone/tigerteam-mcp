@@ -119,12 +119,20 @@ public class TigerTeamStore {
 	@Inject
 	ObjectMapper mapper;
 
+	@org.eclipse.microprofile.config.inject.ConfigProperty(name = "quarkus.application.version", defaultValue = "")
+	String applicationVersion;
+
 	private final Object writeLock = new Object();
 	private final List<Consumer<StoreMutation>> listeners = new CopyOnWriteArrayList<>();
 
 	private Path dataDirPath;
 	private String jdbcUrl;
 	private volatile String storageInstanceId;
+	private volatile int localProtocolVersion = TigerTeamModel.CLUSTER_PROTOCOL_VERSION;
+	private volatile int localMinProtocolVersion = TigerTeamModel.MIN_SUPPORTED_CLUSTER_PROTOCOL;
+	private volatile int localSchemaVersion = TigerTeamModel.SQLITE_SCHEMA_VERSION;
+	private volatile int localMinSupportedSchemaVersion = TigerTeamModel.MIN_SUPPORTED_SQLITE_SCHEMA_VERSION;
+	private volatile int localMinReaderSchemaVersion = TigerTeamModel.MIN_READER_SQLITE_SCHEMA_VERSION;
 
 	public record StoreMutation(ChannelEvent event, boolean resourceListChanged, String updatedDocumentName) {
 	}
@@ -590,9 +598,84 @@ public class TigerTeamStore {
 		return conn;
 	}
 
+	void setProtocolVersionForTest(int protocolVersion, int minProtocolVersion) {
+		this.localProtocolVersion = TigerTeamModel.normalizeProtocolVersion(protocolVersion);
+		this.localMinProtocolVersion = TigerTeamModel.normalizeProtocolVersion(minProtocolVersion);
+	}
+
+	private String defaultServerVersion() {
+		return PlatformInfo.normalizeVersion(applicationVersion);
+	}
+
+	void setSchemaVersionBoundsForTest(int schemaVersion, int minSupportedSchema, int minReaderSchema) {
+		this.localSchemaVersion = Math.max(1, schemaVersion);
+		this.localMinSupportedSchemaVersion = Math.max(1, minSupportedSchema);
+		this.localMinReaderSchemaVersion = Math.max(1, minReaderSchema);
+	}
+
+	private void verifyExistingDatabaseSchemaCompatibility(Connection conn) throws SQLException {
+		int existingUserVersion = 0;
+		try (Statement st = conn.createStatement(); ResultSet rs = st.executeQuery("PRAGMA user_version")) {
+			if (rs.next()) {
+				existingUserVersion = rs.getInt(1);
+			}
+		}
+		boolean hasClusterMeta = false;
+		try (PreparedStatement ps = conn
+				.prepareStatement("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'cluster_meta'");
+				ResultSet rs = ps.executeQuery()) {
+			hasClusterMeta = rs.next();
+		}
+		if (!hasClusterMeta) {
+			if (existingUserVersion > localSchemaVersion) {
+				throw new IllegalStateException("SQLite database in " + dataDirPath
+						+ " requires newer TigerTeam schema v" + existingUserVersion + " (this binary supports schema v"
+						+ localSchemaVersion + "); upgrade tigerteam-mcp-server");
+			}
+			return;
+		}
+		Set<String> cols = new LinkedHashSet<>();
+		try (Statement st = conn.createStatement(); ResultSet rs = st.executeQuery("PRAGMA table_info(cluster_meta)")) {
+			while (rs.next()) {
+				cols.add(rs.getString("name").toLowerCase(Locale.ROOT));
+			}
+		}
+		int dbSchemaVersion = existingUserVersion > 0 ? existingUserVersion : 1;
+		int dbMinReaderVersion = cols.contains("min_reader_schema_version") ? 1 : dbSchemaVersion;
+		if (cols.contains("schema_version") || cols.contains("min_reader_schema_version")) {
+			String sql = "SELECT " + (cols.contains("schema_version") ? "schema_version" : "1") + ", "
+					+ (cols.contains("min_reader_schema_version") ? "min_reader_schema_version" : "1")
+					+ " FROM cluster_meta WHERE id = 1";
+			try (Statement st = conn.createStatement(); ResultSet rs = st.executeQuery(sql)) {
+				if (rs.next()) {
+					int sv = rs.getInt(1);
+					int mrv = rs.getInt(2);
+					if (sv > 0) {
+						dbSchemaVersion = Math.max(dbSchemaVersion, sv);
+					}
+					if (cols.contains("min_reader_schema_version") && mrv > 0) {
+						dbMinReaderVersion = mrv;
+					} else {
+						dbMinReaderVersion = dbSchemaVersion;
+					}
+				}
+			}
+		}
+		if (dbMinReaderVersion > localSchemaVersion) {
+			throw new IllegalStateException("SQLite database in " + dataDirPath + " requires TigerTeam schema v"
+					+ dbMinReaderVersion + "+ (written by schema v" + dbSchemaVersion + "; this binary supports v"
+					+ localSchemaVersion + "); upgrade tigerteam-mcp-server");
+		}
+		if (dbSchemaVersion < localMinSupportedSchemaVersion) {
+			throw new IllegalStateException("SQLite database in " + dataDirPath + " uses retired TigerTeam schema v"
+					+ dbSchemaVersion + " (minimum supported schema is v" + localMinSupportedSchemaVersion + ")");
+		}
+	}
+
 	private void initSchema() throws SQLException {
 		synchronized (writeLock) {
 			try (Connection conn = openConnection(); Statement st = conn.createStatement()) {
+				verifyExistingDatabaseSchemaCompatibility(conn);
 				st.execute("""
 						CREATE TABLE IF NOT EXISTS channels (
 							name TEXT PRIMARY KEY,
@@ -624,6 +707,10 @@ public class TigerTeamStore {
 							files_touched TEXT NOT NULL,
 							joined_at TEXT NOT NULL,
 							last_seen_at TEXT NOT NULL,
+							agent_version TEXT NOT NULL DEFAULT '',
+							mcp_protocol_version TEXT NOT NULL DEFAULT '',
+							server_version TEXT NOT NULL DEFAULT '',
+							protocol_version INTEGER NOT NULL DEFAULT 1,
 							PRIMARY KEY (channel, agent_id),
 							FOREIGN KEY (channel) REFERENCES channels(name) ON DELETE CASCADE
 						)
@@ -637,6 +724,10 @@ public class TigerTeamStore {
 				ensureColumn(conn, "channel_members", "os", "TEXT NOT NULL DEFAULT ''");
 				ensureColumn(conn, "channel_members", "arch", "TEXT NOT NULL DEFAULT ''");
 				ensureColumn(conn, "channel_members", "session_token_hash", "TEXT NOT NULL DEFAULT ''");
+				ensureColumn(conn, "channel_members", "agent_version", "TEXT NOT NULL DEFAULT ''");
+				ensureColumn(conn, "channel_members", "mcp_protocol_version", "TEXT NOT NULL DEFAULT ''");
+				ensureColumn(conn, "channel_members", "server_version", "TEXT NOT NULL DEFAULT ''");
+				ensureColumn(conn, "channel_members", "protocol_version", "INTEGER NOT NULL DEFAULT 1");
 
 				st.execute("""
 						CREATE TABLE IF NOT EXISTS cluster_meta (
@@ -647,20 +738,50 @@ public class TigerTeamStore {
 							last_imported_seq INTEGER NOT NULL DEFAULT 0,
 							local_hub_epoch INTEGER NOT NULL DEFAULT 0,
 							voted_for_epoch INTEGER NOT NULL DEFAULT 0,
-							voted_for_node_id TEXT NOT NULL DEFAULT ''
+							voted_for_node_id TEXT NOT NULL DEFAULT '',
+							schema_version INTEGER NOT NULL DEFAULT 1,
+							min_reader_schema_version INTEGER NOT NULL DEFAULT 1
 						)
 						""");
 				ensureColumn(conn, "cluster_meta", "local_hub_epoch", "INTEGER NOT NULL DEFAULT 0");
 				ensureColumn(conn, "cluster_meta", "voted_for_epoch", "INTEGER NOT NULL DEFAULT 0");
 				ensureColumn(conn, "cluster_meta", "voted_for_node_id", "TEXT NOT NULL DEFAULT ''");
-				try (PreparedStatement metaIns = conn.prepareStatement(
-						"""
-								INSERT OR IGNORE INTO cluster_meta (id, cluster_id, storage_instance_id, last_imported_epoch, last_imported_seq)
-								VALUES (1, ?, ?, 0, 0)
-								""")) {
+				ensureColumn(conn, "cluster_meta", "schema_version", "INTEGER NOT NULL DEFAULT 1");
+				ensureColumn(conn, "cluster_meta", "min_reader_schema_version", "INTEGER NOT NULL DEFAULT 1");
+				try (PreparedStatement metaIns = conn.prepareStatement("""
+						INSERT OR IGNORE INTO cluster_meta (
+							id, cluster_id, storage_instance_id, last_imported_epoch, last_imported_seq,
+							schema_version, min_reader_schema_version
+						)
+						VALUES (1, ?, ?, 0, 0, ?, ?)
+						""")) {
 					metaIns.setString(1, UUID.randomUUID().toString());
 					metaIns.setString(2, UUID.randomUUID().toString());
+					metaIns.setInt(3, localSchemaVersion);
+					metaIns.setInt(4, localMinReaderSchemaVersion);
 					metaIns.executeUpdate();
+				}
+				try (PreparedStatement schemaUpd = conn.prepareStatement(
+						"""
+								UPDATE cluster_meta
+								SET schema_version = CASE WHEN schema_version < ? THEN ? ELSE schema_version END,
+								    min_reader_schema_version = CASE WHEN min_reader_schema_version < ? THEN ? ELSE min_reader_schema_version END
+								WHERE id = 1
+								""")) {
+					schemaUpd.setInt(1, localSchemaVersion);
+					schemaUpd.setInt(2, localSchemaVersion);
+					schemaUpd.setInt(3, localMinReaderSchemaVersion);
+					schemaUpd.setInt(4, localMinReaderSchemaVersion);
+					schemaUpd.executeUpdate();
+				}
+				int currentUserVer = 0;
+				try (ResultSet uvRs = st.executeQuery("PRAGMA user_version")) {
+					if (uvRs.next()) {
+						currentUserVer = uvRs.getInt(1);
+					}
+				}
+				if (currentUserVer < localSchemaVersion) {
+					st.execute("PRAGMA user_version = " + localSchemaVersion);
 				}
 				try (ResultSet metaRs = st.executeQuery("SELECT storage_instance_id FROM cluster_meta WHERE id = 1")) {
 					if (metaRs.next()) {
@@ -702,11 +823,15 @@ public class TigerTeamStore {
 							active_agent_count INTEGER NOT NULL,
 							last_heartbeat_at TEXT NOT NULL,
 							lease_expires_ms INTEGER NOT NULL,
-							online INTEGER NOT NULL
+							online INTEGER NOT NULL,
+							server_version TEXT NOT NULL DEFAULT '',
+							protocol_version INTEGER NOT NULL DEFAULT 1
 						)
 						""");
 				ensureColumn(conn, "cluster_nodes", "os", "TEXT NOT NULL DEFAULT ''");
 				ensureColumn(conn, "cluster_nodes", "arch", "TEXT NOT NULL DEFAULT ''");
+				ensureColumn(conn, "cluster_nodes", "server_version", "TEXT NOT NULL DEFAULT ''");
+				ensureColumn(conn, "cluster_nodes", "protocol_version", "INTEGER NOT NULL DEFAULT 1");
 				st.execute("""
 						CREATE TABLE IF NOT EXISTS channel_documents (
 							channel TEXT NOT NULL,
@@ -978,6 +1103,18 @@ public class TigerTeamStore {
 		String rawOs, String rawArch, String worktree, String branch, String rawRequestedRole, boolean createStatusDoc,
 		String initialChannelDescription, String ownerNodeId, boolean persistentSession, String reconnectToken,
 		String proposedTokenHash) {
+		return joinChannel(rawChannel, rawAgentId, displayName, rawHarness, rawModel, rawEffort, rawOs, rawArch,
+				worktree, branch, rawRequestedRole, createStatusDoc, initialChannelDescription, ownerNodeId,
+				persistentSession, reconnectToken, proposedTokenHash, null, null, defaultServerVersion(),
+				localProtocolVersion);
+	}
+
+	public JoinResult joinChannel(
+		String rawChannel, String rawAgentId, String displayName, String rawHarness, String rawModel, String rawEffort,
+		String rawOs, String rawArch, String worktree, String branch, String rawRequestedRole, boolean createStatusDoc,
+		String initialChannelDescription, String ownerNodeId, boolean persistentSession, String reconnectToken,
+		String proposedTokenHash, String rawAgentVersion, String rawMcpProtocolVersion, String rawServerVersion,
+		int rawProtocolVersion) {
 		String channel = normalizeChannelName(rawChannel);
 		String agentId = validateAgentId(rawAgentId, false);
 		ChannelRole requestedRole = ChannelRole.parse(rawRequestedRole, null);
@@ -987,6 +1124,11 @@ public class TigerTeamStore {
 		String resolvedEffort = PlatformInfo.resolveEffort(rawEffort);
 		String resolvedOs = PlatformInfo.resolveOs(rawOs);
 		String resolvedArch = PlatformInfo.resolveArch(rawArch);
+		String resolvedAgentVersion = PlatformInfo.resolveAgentVersion(rawAgentVersion);
+		String resolvedMcpProto = PlatformInfo.normalizeMcpProtocolVersion(rawMcpProtocolVersion);
+		String normServerVersion = PlatformInfo.normalizeVersion(rawServerVersion);
+		String resolvedServerVersion = !normServerVersion.isEmpty() ? normServerVersion : defaultServerVersion();
+		int resolvedProtoVersion = rawProtocolVersion > 0 ? rawProtocolVersion : localProtocolVersion;
 		String normProposedHash = (proposedTokenHash != null && !proposedTokenHash.isBlank())
 				? proposedTokenHash.trim().toLowerCase(Locale.ROOT) : null;
 		List<StoreMutation> emitted = new ArrayList<>();
@@ -1070,6 +1212,10 @@ public class TigerTeamStore {
 					String nextEffort;
 					String nextOs;
 					String nextArch;
+					String nextAgentVersion;
+					String nextMcpProto;
+					String nextServerVersion;
+					int nextProtoVersion;
 					if (existing != null) {
 						if (currentCoordinator == null && requestedRole == ChannelRole.COORDINATOR) {
 							assignedRole = ChannelRole.COORDINATOR;
@@ -1092,12 +1238,19 @@ public class TigerTeamStore {
 								: (!existing.os().isEmpty() ? existing.os() : resolvedOs);
 						nextArch = (rawArch != null && !rawArch.isBlank()) ? PlatformInfo.normalizeArch(rawArch)
 								: (!existing.arch().isEmpty() ? existing.arch() : resolvedArch);
+						nextAgentVersion = !resolvedAgentVersion.isEmpty() ? resolvedAgentVersion
+								: existing.agentVersion();
+						nextMcpProto = !resolvedMcpProto.isEmpty() ? resolvedMcpProto : existing.mcpProtocolVersion();
+						nextServerVersion = !resolvedServerVersion.isEmpty() ? resolvedServerVersion
+								: existing.serverVersion();
+						nextProtoVersion = rawProtocolVersion > 0 ? resolvedProtoVersion : existing.protocolVersion();
 						try (PreparedStatement ps = conn.prepareStatement("""
 								UPDATE channel_members
 								SET display_name = ?, role = ?, presence = 'ONLINE', owner_node_id = ?,
 								    persistent_session = ?, lease_expires_ms = ?, harness = ?, model = ?, effort = ?,
 								    os = ?, arch = ?, worktree = ?, branch = ?, status = ?, last_seen_at = ?,
-								    session_token_hash = ?
+								    session_token_hash = ?, agent_version = ?, mcp_protocol_version = ?,
+								    server_version = ?, protocol_version = ?
 								WHERE channel = ? AND agent_id = ?
 								""")) {
 							ps.setString(1, nonBlankOr(displayName, existing.displayName()));
@@ -1115,8 +1268,12 @@ public class TigerTeamStore {
 							ps.setString(13, nextStatus);
 							ps.setString(14, now);
 							ps.setString(15, effectiveTokenHash);
-							ps.setString(16, channel);
-							ps.setString(17, agentId);
+							ps.setString(16, nextAgentVersion);
+							ps.setString(17, nextMcpProto);
+							ps.setString(18, nextServerVersion);
+							ps.setInt(19, nextProtoVersion);
+							ps.setString(20, channel);
+							ps.setString(21, agentId);
 							ps.executeUpdate();
 						}
 					} else {
@@ -1131,14 +1288,19 @@ public class TigerTeamStore {
 						nextEffort = resolvedEffort;
 						nextOs = resolvedOs;
 						nextArch = resolvedArch;
-						try (PreparedStatement ps = conn.prepareStatement("""
-								INSERT INTO channel_members (
-									channel, agent_id, display_name, role, presence, owner_node_id,
-									persistent_session, lease_expires_ms, harness, model, effort, os, arch,
-									worktree, branch, status, active_milestone, files_touched, joined_at, last_seen_at,
-									session_token_hash
-								) VALUES (?, ?, ?, ?, 'ONLINE', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-								""")) {
+						nextAgentVersion = resolvedAgentVersion;
+						nextMcpProto = resolvedMcpProto;
+						nextServerVersion = resolvedServerVersion;
+						nextProtoVersion = resolvedProtoVersion;
+						try (PreparedStatement ps = conn.prepareStatement(
+								"""
+										INSERT INTO channel_members (
+											channel, agent_id, display_name, role, presence, owner_node_id,
+											persistent_session, lease_expires_ms, harness, model, effort, os, arch,
+											worktree, branch, status, active_milestone, files_touched, joined_at, last_seen_at,
+											session_token_hash, agent_version, mcp_protocol_version, server_version, protocol_version
+										) VALUES (?, ?, ?, ?, 'ONLINE', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+										""")) {
 							ps.setString(1, channel);
 							ps.setString(2, agentId);
 							ps.setString(3, nonBlankOr(displayName, agentId));
@@ -1159,6 +1321,10 @@ public class TigerTeamStore {
 							ps.setString(18, now);
 							ps.setString(19, now);
 							ps.setString(20, effectiveTokenHash);
+							ps.setString(21, nextAgentVersion);
+							ps.setString(22, nextMcpProto);
+							ps.setString(23, nextServerVersion);
+							ps.setInt(24, nextProtoVersion);
 							ps.executeUpdate();
 						}
 					}
@@ -1168,6 +1334,16 @@ public class TigerTeamStore {
 					Map<String, Object> details = new LinkedHashMap<>();
 					details.put("role", assignedRole.name());
 					details.put("harness", nextHarness);
+					if (!nextAgentVersion.isEmpty()) {
+						details.put("agentVersion", nextAgentVersion);
+					}
+					if (!nextMcpProto.isEmpty()) {
+						details.put("mcpProtocolVersion", nextMcpProto);
+					}
+					if (!nextServerVersion.isEmpty()) {
+						details.put("serverVersion", nextServerVersion);
+					}
+					details.put("protocolVersion", nextProtoVersion);
 					if (!nextModel.isEmpty()) {
 						details.put("model", nextModel);
 					}
@@ -1197,9 +1373,14 @@ public class TigerTeamStore {
 						if (!documentExists(conn, channel, statusDocName)) {
 							String seed = "# Status — " + nonBlankOr(displayName, agentId) + "\n\n" + "- **Agent:** `"
 									+ agentId + "`\n" + "- **Role:** `" + assignedRole + "`\n" + "- **Harness:** `"
-									+ nextHarness + "`\n" + "- **Model:** `" + nonBlankOr(nextModel, "(unset)") + "`\n"
-									+ "- **Effort:** `" + nonBlankOr(nextEffort, "(unset)") + "`\n"
-									+ "- **Platform:** `" + nonBlankOr(platformLabel, "unknown") + "`\n"
+									+ nextHarness + "`"
+									+ (nextAgentVersion.isEmpty() ? "" : " (`" + nextAgentVersion + "`)") + "\n"
+									+ "- **Model:** `" + nonBlankOr(nextModel, "(unset)") + "`\n" + "- **Effort:** `"
+									+ nonBlankOr(nextEffort, "(unset)") + "`\n" + "- **Platform:** `"
+									+ nonBlankOr(platformLabel, "unknown") + "`\n" + "- **Protocol:** `TigerTeam v"
+									+ nextProtoVersion
+									+ (nextServerVersion.isEmpty() ? "" : " (server " + nextServerVersion + ")")
+									+ (nextMcpProto.isEmpty() ? "" : ", MCP " + nextMcpProto) + "`\n"
 									+ "- **Branch:** `" + nonBlankOr(branch, "(unset)") + "`\n" + "- **Worktree:** `"
 									+ nonBlankOr(worktree, "(unset)") + "`\n" + "- **State:** `JOINED`\n";
 							upsertDocumentInternal(conn, channel, statusDocName, "text/markdown", seed, 0L,
@@ -1525,6 +1706,14 @@ public class TigerTeamStore {
 	public ChannelMember updateMemberStatus(
 		String rawChannel, String rawAgentId, String status, String activeMilestone, String worktree, String branch,
 		String filesTouched, String rawModel, String rawEffort, String rawHarness) {
+		return updateMemberStatus(rawChannel, rawAgentId, status, activeMilestone, worktree, branch, filesTouched,
+				rawModel, rawEffort, rawHarness, null, null, null, 0);
+	}
+
+	public ChannelMember updateMemberStatus(
+		String rawChannel, String rawAgentId, String status, String activeMilestone, String worktree, String branch,
+		String filesTouched, String rawModel, String rawEffort, String rawHarness, String rawAgentVersion,
+		String rawMcpProtocolVersion, String rawServerVersion, int rawProtocolVersion) {
 		String channel = normalizeChannelName(rawChannel);
 		String agentId = validateAgentId(rawAgentId, false);
 		List<StoreMutation> emitted = new ArrayList<>();
@@ -1562,12 +1751,20 @@ public class TigerTeamStore {
 							: existing.model();
 					String nextEffort = (rawEffort != null && !rawEffort.isBlank())
 							? PlatformInfo.normalizeEffort(rawEffort) : existing.effort();
+					String normAgentVer = PlatformInfo.normalizeVersion(rawAgentVersion);
+					String nextAgentVersion = !normAgentVer.isEmpty() ? normAgentVer : existing.agentVersion();
+					String normMcpProto = PlatformInfo.normalizeMcpProtocolVersion(rawMcpProtocolVersion);
+					String nextMcpProto = !normMcpProto.isEmpty() ? normMcpProto : existing.mcpProtocolVersion();
+					String normServerVer = PlatformInfo.normalizeVersion(rawServerVersion);
+					String nextServerVersion = !normServerVer.isEmpty() ? normServerVer : existing.serverVersion();
+					int nextProtoVersion = rawProtocolVersion > 0 ? rawProtocolVersion : existing.protocolVersion();
 
 					try (PreparedStatement ps = conn.prepareStatement("""
 							UPDATE channel_members
 							SET presence = 'ONLINE', lease_expires_ms = MAX(lease_expires_ms, ?),
 							    harness = ?, model = ?, effort = ?, status = ?, active_milestone = ?,
-							    worktree = ?, branch = ?, files_touched = ?, last_seen_at = ?
+							    worktree = ?, branch = ?, files_touched = ?, last_seen_at = ?,
+							    agent_version = ?, mcp_protocol_version = ?, server_version = ?, protocol_version = ?
 							WHERE channel = ? AND agent_id = ?
 							""")) {
 						ps.setLong(1, leaseExpiresMs);
@@ -1580,8 +1777,12 @@ public class TigerTeamStore {
 						ps.setString(8, nextBranch);
 						ps.setString(9, nextFiles);
 						ps.setString(10, now);
-						ps.setString(11, channel);
-						ps.setString(12, agentId);
+						ps.setString(11, nextAgentVersion);
+						ps.setString(12, nextMcpProto);
+						ps.setString(13, nextServerVersion);
+						ps.setInt(14, nextProtoVersion);
+						ps.setString(15, channel);
+						ps.setString(16, agentId);
 						ps.executeUpdate();
 					}
 					touchChannel(conn, channel, now);
@@ -2413,7 +2614,8 @@ public class TigerTeamStore {
 		List<ChannelMember> out = new ArrayList<>();
 		try (PreparedStatement ps = conn.prepareStatement("""
 				SELECT channel, agent_id, display_name, role, presence, owner_node_id, harness, model, effort, os, arch,
-				       worktree, branch, status, active_milestone, files_touched, joined_at, last_seen_at
+				       worktree, branch, status, active_milestone, files_touched, joined_at, last_seen_at,
+				       agent_version, mcp_protocol_version, server_version, protocol_version
 				FROM channel_members
 				WHERE channel = ?
 				ORDER BY CASE WHEN role = 'COORDINATOR' THEN 0 ELSE 1 END, joined_at ASC, agent_id ASC
@@ -2486,7 +2688,8 @@ public class TigerTeamStore {
 	private ChannelMember findMember(Connection conn, String channel, String agentId) throws SQLException {
 		try (PreparedStatement ps = conn.prepareStatement("""
 				SELECT channel, agent_id, display_name, role, presence, owner_node_id, harness, model, effort, os, arch,
-				       worktree, branch, status, active_milestone, files_touched, joined_at, last_seen_at
+				       worktree, branch, status, active_milestone, files_touched, joined_at, last_seen_at,
+				       agent_version, mcp_protocol_version, server_version, protocol_version
 				FROM channel_members
 				WHERE channel = ? AND agent_id = ?
 				""")) {
@@ -2685,12 +2888,17 @@ public class TigerTeamStore {
 		String effort = rs.getString("effort");
 		String os = rs.getString("os");
 		String arch = rs.getString("arch");
+		String agentVersion = rs.getString("agent_version");
+		String mcpProto = rs.getString("mcp_protocol_version");
+		String serverVersion = rs.getString("server_version");
+		int protoVersion = rs.getInt("protocol_version");
 		return new ChannelMember(rs.getString("channel"), rs.getString("agent_id"), rs.getString("display_name"),
 				ChannelRole.valueOf(rs.getString("role")), presence, ownerNode != null ? ownerNode : "",
 				rs.getString("harness"), model != null ? model : "", effort != null ? effort : "", os != null ? os : "",
 				arch != null ? arch : "", rs.getString("worktree"), rs.getString("branch"), rs.getString("status"),
 				rs.getString("active_milestone"), rs.getString("files_touched"), rs.getString("joined_at"),
-				rs.getString("last_seen_at"));
+				rs.getString("last_seen_at"), agentVersion != null ? agentVersion : "",
+				mcpProto != null ? mcpProto : "", serverVersion != null ? serverVersion : "", protoVersion);
 	}
 
 	private static RawDocRow readRawDoc(ResultSet rs) throws SQLException {
@@ -2816,6 +3024,8 @@ public class TigerTeamStore {
 		String baseUrl = req.baseUrl() != null ? req.baseUrl().trim() : "";
 		String nodeOs = PlatformInfo.normalizeOs(req.os());
 		String nodeArch = PlatformInfo.normalizeArch(req.arch());
+		String nodeServerVersion = PlatformInfo.normalizeVersion(req.serverVersion());
+		int nodeProtoVersion = TigerTeamModel.normalizeProtocolVersion(req.protocolVersion());
 		List<ChannelAgentRef> active = req.activeAgents() != null ? req.activeAgents() : List.of();
 		List<ChannelAgentRef> disconnected = req.disconnectedAgents() != null ? req.disconnectedAgents() : List.of();
 		long expiresAt = nowMs + Math.max(500L, leaseDurationMs);
@@ -2829,8 +3039,9 @@ public class TigerTeamStore {
 					try (PreparedStatement ps = conn.prepareStatement(
 							"""
 									INSERT INTO cluster_nodes (
-										node_id, mode, base_url, os, arch, active_agent_count, last_heartbeat_at, lease_expires_ms, online
-									) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)
+										node_id, mode, base_url, os, arch, active_agent_count, last_heartbeat_at, lease_expires_ms, online,
+										server_version, protocol_version
+									) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
 									ON CONFLICT(node_id) DO UPDATE SET
 										mode = excluded.mode,
 										base_url = excluded.base_url,
@@ -2839,7 +3050,9 @@ public class TigerTeamStore {
 										active_agent_count = excluded.active_agent_count,
 										last_heartbeat_at = excluded.last_heartbeat_at,
 										lease_expires_ms = excluded.lease_expires_ms,
-										online = 1
+										online = 1,
+										server_version = CASE WHEN excluded.server_version <> '' THEN excluded.server_version ELSE cluster_nodes.server_version END,
+										protocol_version = excluded.protocol_version
 									""")) {
 						ps.setString(1, nodeId);
 						ps.setString(2, mode.name());
@@ -2849,6 +3062,8 @@ public class TigerTeamStore {
 						ps.setInt(6, active.size());
 						ps.setString(7, nowIso);
 						ps.setLong(8, expiresAt);
+						ps.setString(9, nodeServerVersion);
+						ps.setInt(10, nodeProtoVersion);
 						ps.executeUpdate();
 					}
 
@@ -2874,7 +3089,9 @@ public class TigerTeamStore {
 								    owner_node_id = ?,
 								    persistent_session = ?,
 								    lease_expires_ms = ?,
-								    last_seen_at = ?
+								    last_seen_at = ?,
+								    server_version = CASE WHEN ? <> '' THEN ? ELSE server_version END,
+								    protocol_version = ?
 								WHERE channel = ? AND agent_id = ?
 								""")) {
 							for (ChannelAgentRef ref : active) {
@@ -2885,8 +3102,11 @@ public class TigerTeamStore {
 								ps.setInt(2, ref.persistentSession() ? 1 : 0);
 								ps.setLong(3, expiresAt);
 								ps.setString(4, nowIso);
-								ps.setString(5, normalizeChannelName(ref.channel()));
-								ps.setString(6, validateAgentId(ref.agentId(), false));
+								ps.setString(5, nodeServerVersion);
+								ps.setString(6, nodeServerVersion);
+								ps.setInt(7, nodeProtoVersion);
+								ps.setString(8, normalizeChannelName(ref.channel()));
+								ps.setString(9, validateAgentId(ref.agentId(), false));
 								ps.executeUpdate();
 							}
 						}
@@ -3021,7 +3241,8 @@ public class TigerTeamStore {
 		try (Connection conn = openConnection();
 				PreparedStatement ps = conn.prepareStatement(
 						"""
-								SELECT node_id, mode, base_url, os, arch, active_agent_count, last_heartbeat_at, lease_expires_ms, online
+								SELECT node_id, mode, base_url, os, arch, active_agent_count, last_heartbeat_at, lease_expires_ms, online,
+								       server_version, protocol_version
 								FROM cluster_nodes
 								ORDER BY online DESC, CASE WHEN mode = 'HUB' THEN 0 ELSE 1 END, node_id ASC
 								""");
@@ -3037,9 +3258,12 @@ public class TigerTeamStore {
 				}
 				String os = rs.getString("os");
 				String arch = rs.getString("arch");
+				String serverVersion = rs.getString("server_version");
+				int protoVersion = rs.getInt("protocol_version");
 				out.add(new NodeLeaseInfo(rs.getString("node_id"), mode, rs.getString("base_url"), os != null ? os : "",
 						arch != null ? arch : "", rs.getInt("active_agent_count"), rs.getString("last_heartbeat_at"),
-						expMs > 0 ? Instant.ofEpochMilli(expMs).toString() : "", online));
+						expMs > 0 ? Instant.ofEpochMilli(expMs).toString() : "", online,
+						serverVersion != null ? serverVersion : "", protoVersion));
 			}
 			return out;
 		} catch (SQLException e) {
@@ -3165,7 +3389,8 @@ public class TigerTeamStore {
 
 		StringBuilder sql = new StringBuilder("""
 				SELECT channel, agent_id, display_name, role, presence, owner_node_id, harness, model, effort, os, arch,
-				       worktree, branch, status, active_milestone, files_touched, joined_at, last_seen_at
+				       worktree, branch, status, active_milestone, files_touched, joined_at, last_seen_at,
+				       agent_version, mcp_protocol_version, server_version, protocol_version
 				FROM channel_members
 				WHERE 1 = 1
 				""");
@@ -3199,8 +3424,8 @@ public class TigerTeamStore {
 							: m.presence();
 					out.add(new AgentInfo(m.channel(), m.agentId(), m.displayName(), m.role(), presence,
 							m.ownerNodeId(), m.harness(), m.model(), m.effort(), m.os(), m.arch(), m.worktree(),
-							m.branch(), m.status(), m.activeMilestone(), m.filesTouched(), m.joinedAt(),
-							m.lastSeenAt()));
+							m.branch(), m.status(), m.activeMilestone(), m.filesTouched(), m.joinedAt(), m.lastSeenAt(),
+							m.agentVersion(), m.mcpProtocolVersion(), m.serverVersion(), m.protocolVersion()));
 				}
 			}
 			return out;
@@ -3258,7 +3483,8 @@ public class TigerTeamStore {
 				try (PreparedStatement ps = conn.prepareStatement(
 						"""
 								SELECT channel, agent_id, display_name, role, presence, owner_node_id, harness, model, effort, os, arch,
-								       worktree, branch, status, active_milestone, files_touched, joined_at, last_seen_at, session_token_hash
+								       worktree, branch, status, active_milestone, files_touched, joined_at, last_seen_at, session_token_hash,
+								       agent_version, mcp_protocol_version, server_version, protocol_version
 								FROM channel_members
 								ORDER BY channel ASC, agent_id ASC
 								""");
@@ -3352,7 +3578,7 @@ public class TigerTeamStore {
 				conn.rollback();
 				return new ClusterSnapshot(hubNodeId, hubEpoch, maxSeq, dataDirPath.toString(), exportedClusterId,
 						exportedStorageId, channels, members, memberTokenHashes, documents, events, voters,
-						processedReqs);
+						processedReqs, localProtocolVersion, localMinProtocolVersion);
 			} catch (Exception e) {
 				conn.rollback();
 				throw e;
@@ -3374,6 +3600,14 @@ public class TigerTeamStore {
 	public SnapshotImportOutcome importClusterSnapshotWithOutcome(ClusterSnapshot snapshot) {
 		if (snapshot == null) {
 			return SnapshotImportOutcome.REJECTED_STALE;
+		}
+		if (!TigerTeamModel.isClusterProtocolCompatible(localProtocolVersion, localMinProtocolVersion,
+				snapshot.protocolVersion(), snapshot.minProtocolVersion())) {
+			throw new IllegalStateException("Incompatible cluster snapshot protocol "
+					+ TigerTeamModel.formatProtocolRange(snapshot.protocolVersion(), snapshot.minProtocolVersion())
+					+ " from Hub " + snapshot.hubNodeId() + " (local supports "
+					+ TigerTeamModel.formatProtocolRange(localProtocolVersion, localMinProtocolVersion)
+					+ "); upgrade tigerteam-mcp-server");
 		}
 		if (snapshot.hubStorageInstanceId() != null && !snapshot.hubStorageInstanceId().isBlank()
 				&& snapshot.hubStorageInstanceId().equals(this.storageInstanceId)) {
@@ -3401,10 +3635,13 @@ public class TigerTeamStore {
 					}
 
 					long localChannelCount = 0L;
-					try (PreparedStatement ps = conn.prepareStatement("SELECT COUNT(*) FROM channels");
+					long localEventCount = 0L;
+					try (PreparedStatement ps = conn.prepareStatement(
+							"SELECT (SELECT COUNT(*) FROM channels), (SELECT COUNT(*) FROM channel_events)");
 							ResultSet rs = ps.executeQuery()) {
 						if (rs.next()) {
 							localChannelCount = rs.getLong(1);
+							localEventCount = rs.getLong(2);
 						}
 					}
 
@@ -3417,9 +3654,15 @@ public class TigerTeamStore {
 								+ incomingClusterId + ")");
 					}
 
-					long minAcceptableEpoch = Math.max(lastImportedEpoch, localHubEpoch);
-					if (snapshot.hubEpoch() < minAcceptableEpoch || (snapshot.hubEpoch() == lastImportedEpoch
-							&& snapshot.globalLastSeq() < lastImportedSeq)) {
+					boolean adoptingExistingClusterIntoEmptyStore = !incomingClusterId.isEmpty()
+							&& !incomingClusterId.equals(localClusterId) && localChannelCount == 0
+							&& localEventCount == 0 && lastImportedSeq == 0L;
+
+					long minAcceptableEpoch = adoptingExistingClusterIntoEmptyStore ? 1L
+							: Math.max(lastImportedEpoch, localHubEpoch);
+					if (snapshot.hubEpoch() < minAcceptableEpoch
+							|| (!adoptingExistingClusterIntoEmptyStore && snapshot.hubEpoch() == lastImportedEpoch
+									&& snapshot.globalLastSeq() < lastImportedSeq)) {
 						conn.rollback();
 						return SnapshotImportOutcome.REJECTED_STALE;
 					}
@@ -3436,8 +3679,8 @@ public class TigerTeamStore {
 							localReqCount = rs.getLong(2);
 						}
 					}
-					if (lastImportedEpoch > 0 && snapshot.hubEpoch() == lastImportedEpoch
-							&& snapshot.globalLastSeq() == lastImportedSeq
+					if (!adoptingExistingClusterIntoEmptyStore && lastImportedEpoch > 0
+							&& snapshot.hubEpoch() == lastImportedEpoch && snapshot.globalLastSeq() == lastImportedSeq
 							&& localChannelCount == snapshot.channels().size() && localVoterCount == incomingVoterCount
 							&& localReqCount == incomingReqCount) {
 						conn.rollback();
@@ -3452,8 +3695,12 @@ public class TigerTeamStore {
 						st.execute("DELETE FROM channel_members");
 						st.execute("DELETE FROM channels");
 						st.execute("DELETE FROM processed_requests");
-						if (snapshot.voters() != null && !snapshot.voters().isEmpty()) {
+						if (adoptingExistingClusterIntoEmptyStore
+								|| (snapshot.voters() != null && !snapshot.voters().isEmpty())) {
 							st.execute("DELETE FROM cluster_voters");
+						}
+						if (adoptingExistingClusterIntoEmptyStore) {
+							st.execute("DELETE FROM cluster_nodes");
 						}
 					}
 
@@ -3500,14 +3747,15 @@ public class TigerTeamStore {
 								archByNode.putIfAbsent(ownerNode, memberArch);
 							}
 						}
-						try (PreparedStatement ps = conn.prepareStatement("""
-								INSERT INTO channel_members (
-									channel, agent_id, display_name, role, presence, owner_node_id,
-									persistent_session, lease_expires_ms, harness, model, effort, os, arch,
-									worktree, branch, status, active_milestone, files_touched, joined_at, last_seen_at,
-									session_token_hash
-								) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-								""")) {
+						try (PreparedStatement ps = conn.prepareStatement(
+								"""
+										INSERT INTO channel_members (
+											channel, agent_id, display_name, role, presence, owner_node_id,
+											persistent_session, lease_expires_ms, harness, model, effort, os, arch,
+											worktree, branch, status, active_milestone, files_touched, joined_at, last_seen_at,
+											session_token_hash, agent_version, mcp_protocol_version, server_version, protocol_version
+										) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+										""")) {
 							ps.setString(1, safeCh);
 							ps.setString(2, safeAgent);
 							ps.setString(3, m.displayName());
@@ -3529,6 +3777,10 @@ public class TigerTeamStore {
 							ps.setString(19, m.joinedAt());
 							ps.setString(20, m.lastSeenAt());
 							ps.setString(21, tokHash);
+							ps.setString(22, PlatformInfo.normalizeVersion(m.agentVersion()));
+							ps.setString(23, PlatformInfo.normalizeMcpProtocolVersion(m.mcpProtocolVersion()));
+							ps.setString(24, PlatformInfo.normalizeVersion(m.serverVersion()));
+							ps.setInt(25, TigerTeamModel.normalizeProtocolVersion(m.protocolVersion()));
 							ps.executeUpdate();
 						}
 					}
@@ -3676,21 +3928,40 @@ public class TigerTeamStore {
 						}
 					}
 
-					try (PreparedStatement metaUpd = conn.prepareStatement("""
-							UPDATE cluster_meta
-							SET cluster_id = CASE WHEN ? <> '' THEN ? ELSE cluster_id END,
-							    last_imported_epoch = ?,
-							    last_imported_seq = ?,
-							    local_hub_epoch = CASE WHEN local_hub_epoch < ? THEN ? ELSE local_hub_epoch END
-							WHERE id = 1
-							""")) {
-						metaUpd.setString(1, incomingClusterId);
-						metaUpd.setString(2, incomingClusterId);
-						metaUpd.setLong(3, snapshot.hubEpoch());
-						metaUpd.setLong(4, snapshot.globalLastSeq());
-						metaUpd.setLong(5, snapshot.hubEpoch());
-						metaUpd.setLong(6, snapshot.hubEpoch());
-						metaUpd.executeUpdate();
+					if (adoptingExistingClusterIntoEmptyStore) {
+						try (PreparedStatement metaUpd = conn.prepareStatement("""
+								UPDATE cluster_meta
+								SET cluster_id = ?,
+								    last_imported_epoch = ?,
+								    last_imported_seq = ?,
+								    local_hub_epoch = ?,
+								    voted_for_epoch = 0,
+								    voted_for_node_id = ''
+								WHERE id = 1
+								""")) {
+							metaUpd.setString(1, incomingClusterId);
+							metaUpd.setLong(2, snapshot.hubEpoch());
+							metaUpd.setLong(3, snapshot.globalLastSeq());
+							metaUpd.setLong(4, snapshot.hubEpoch());
+							metaUpd.executeUpdate();
+						}
+					} else {
+						try (PreparedStatement metaUpd = conn.prepareStatement("""
+								UPDATE cluster_meta
+								SET cluster_id = CASE WHEN ? <> '' THEN ? ELSE cluster_id END,
+								    last_imported_epoch = ?,
+								    last_imported_seq = ?,
+								    local_hub_epoch = CASE WHEN local_hub_epoch < ? THEN ? ELSE local_hub_epoch END
+								WHERE id = 1
+								""")) {
+							metaUpd.setString(1, incomingClusterId);
+							metaUpd.setString(2, incomingClusterId);
+							metaUpd.setLong(3, snapshot.hubEpoch());
+							metaUpd.setLong(4, snapshot.globalLastSeq());
+							metaUpd.setLong(5, snapshot.hubEpoch());
+							metaUpd.setLong(6, snapshot.hubEpoch());
+							metaUpd.executeUpdate();
+						}
 					}
 
 					conn.commit();
