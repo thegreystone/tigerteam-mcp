@@ -53,6 +53,7 @@ Each member entry records:
 - **`effort`** — normalized to `minimal`, `low`, `medium`, `high`, `xhigh` (falls back to `TIGERTEAM_EFFORT` / `AGY_EFFORT` / `CLAUDE_CODE_EFFORT_LEVEL`).
 - **`harness`** — normalized to `agy` (aliases `antigravity`, `antigravity-cli`), `claude-code`, `codex`, `claude-desktop` (auto-detected from `ANTIGRAVITY_CLI`, `CLAUDECODE`, `CODEX_HOME`, or `TIGERTEAM_HARNESS` when omitted).
 - **`os` & `arch`** — normalized to `Windows`, `Linux`, `macOS`, `FreeBSD` and `x86_64` (aliases `amd64`, `x64`), `aarch64` (alias `arm64`), `x86`, `riscv64`. Automatically detected on the agent's local MCP node when omitted.
+- **`worktree` & `branch`** — automatically detected on the agent's local STDIO MCP node when omitted in `joinChannel` (honoring `TIGERTEAM_WORKTREE` / `TIGERTEAM_BRANCH`, walking up from `user.dir` to the enclosing `.git` directory or linked Git worktree `.git` `gitdir:` pointer file, detecting branch from an explicitly supplied local `worktree`, leaving omitted fields blank for shared HTTP `/mcp` sessions, and independently preserving existing `worktree` and `branch` values on reconnect).
 
 Coordinators can query matching online agents before delegating platform- or model-specific work:
 
@@ -75,7 +76,7 @@ Every mutation appends a `ChannelEvent` with monotonic `seq` and `EventType`:
 - `CHANNEL_CREATED`, `MEMBER_JOINED`, `MEMBER_LEFT`, `MEMBER_OFFLINE`, `NODE_OFFLINE`, `MEMBER_STATUS_UPDATED`, `COORDINATOR_CHANGED`, `DOCUMENT_CREATED`, `DOCUMENT_UPDATED`, `DOCUMENT_DELETED`, `PERMISSIONS_UPDATED`, `MESSAGE_POSTED`.
 
 ### Addressing & Filtering
-- `postMessage` automatically extracts `@mentions` from Markdown bodies as well as explicit `mentions`:
+- `postMessage` automatically extracts `@mentions` from Markdown prose (case-insensitively matching joined channel members and reserved targets `@all` / `@coordinator` / `@collaborators`, supporting `@a/@b` slash chains and standalone `` `@<member>` `` inline code spans while stripping fenced ` ``` ` / `~~~` blocks and general inline `` `...` `` code spans, ignoring `@Annotation(...)` call syntax, URLs/paths, and trailing sentence periods) as well as explicit `mentions`:
   - `@<agentId>` — wakes that specific agent.
   - `@coordinator` — wakes whichever agent currently holds `COORDINATOR`.
   - `@collaborators` — wakes all `COLLABORATOR`s.

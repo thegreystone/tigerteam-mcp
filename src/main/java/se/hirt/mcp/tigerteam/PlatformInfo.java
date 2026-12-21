@@ -28,6 +28,12 @@
  */
 package se.hirt.mcp.tigerteam;
 
+import java.io.BufferedReader;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.InvalidPathException;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
@@ -319,6 +325,228 @@ public final class PlatformInfo {
 			parts.add(harness.trim());
 		}
 		return String.join(", ", parts);
+	}
+
+	private static final int MAX_GIT_CONTROL_LINE_CHARS = 512;
+
+	public static Path currentWorkingDirPath() {
+		String userDir = System.getProperty("user.dir");
+		if (userDir == null || userDir.isBlank() || isNetworkOrUncPath(userDir)) {
+			return null;
+		}
+		try {
+			return Path.of(userDir.trim()).toAbsolutePath().normalize();
+		} catch (InvalidPathException e) {
+			return null;
+		}
+	}
+
+	public static String resolveWorktree(String explicitOrNull) {
+		return resolveWorktree(explicitOrNull, System.getenv(), currentWorkingDirPath());
+	}
+
+	public static String resolveWorktree(String explicitOrNull, Map<String, String> env, Path fallbackDir) {
+		if (explicitOrNull != null && !explicitOrNull.isBlank()) {
+			return explicitOrNull.trim();
+		}
+		if (env != null) {
+			String configured = env.get("TIGERTEAM_WORKTREE");
+			if (configured != null && !configured.isBlank()) {
+				return configured.trim();
+			}
+		}
+		if (fallbackDir != null && !isNetworkOrUncPath(fallbackDir.toString())) {
+			Path normalized = fallbackDir.toAbsolutePath().normalize();
+			Path gitRoot = findEnclosingGitWorktreeRoot(normalized);
+			return (gitRoot != null ? gitRoot : normalized).toString();
+		}
+		return "";
+	}
+
+	public static String resolveBranch(String explicitOrNull, String worktreeOrDir) {
+		return resolveBranch(explicitOrNull, worktreeOrDir, System.getenv(), currentWorkingDirPath());
+	}
+
+	public static String resolveBranchForExplicitWorktree(String explicitBranchOrNull, String explicitWorktree) {
+		if (explicitBranchOrNull != null && !explicitBranchOrNull.isBlank()) {
+			return explicitBranchOrNull.trim();
+		}
+		if (explicitWorktree == null || explicitWorktree.isBlank() || isNetworkOrUncPath(explicitWorktree)) {
+			return "";
+		}
+		return detectGitBranchAtPathSpec(explicitWorktree.trim());
+	}
+
+	public static String resolveBranch(
+		String explicitOrNull, String worktreeOrDir, Map<String, String> env, Path fallbackDir) {
+		if (explicitOrNull != null && !explicitOrNull.isBlank()) {
+			return explicitOrNull.trim();
+		}
+		if (env != null) {
+			String configured = env.get("TIGERTEAM_BRANCH");
+			if (configured != null && !configured.isBlank()) {
+				return configured.trim();
+			}
+		}
+		if (worktreeOrDir != null && !worktreeOrDir.isBlank()) {
+			if (isNetworkOrUncPath(worktreeOrDir)) {
+				return "";
+			}
+			return detectGitBranchAtPathSpec(worktreeOrDir.trim());
+		}
+		if (fallbackDir == null || isNetworkOrUncPath(fallbackDir.toString())) {
+			return "";
+		}
+		return detectGitBranchAtPath(fallbackDir);
+	}
+
+	private static String detectGitBranchAtPathSpec(String pathSpec) {
+		try {
+			return detectGitBranchAtPath(Path.of(pathSpec));
+		} catch (InvalidPathException ignored) {
+			return "";
+		}
+	}
+
+	private static String detectGitBranchAtPath(Path candidate) {
+		if (candidate == null || isNetworkOrUncPath(candidate.toString())) {
+			return "";
+		}
+		Path headFile = findGitHeadFile(candidate);
+		if (headFile == null || !Files.isRegularFile(headFile)) {
+			return "";
+		}
+		String firstLine = readFirstNonBlankBoundedLine(headFile, MAX_GIT_CONTROL_LINE_CHARS);
+		return parseGitHeadContent(firstLine);
+	}
+
+	static boolean isNetworkOrUncPath(String raw) {
+		if (raw == null || raw.isBlank()) {
+			return false;
+		}
+		String trimmed = raw.trim();
+		return trimmed.startsWith("\\\\") || trimmed.startsWith("//")
+				|| trimmed.regionMatches(true, 0, "\\\\?\\UNC\\", 0, 8);
+	}
+
+	static Path findEnclosingGitWorktreeRoot(Path startDir) {
+		if (startDir == null || isNetworkOrUncPath(startDir.toString())) {
+			return null;
+		}
+		Path cur;
+		try {
+			cur = startDir.toAbsolutePath().normalize();
+		} catch (Exception e) {
+			return null;
+		}
+		if (isNetworkOrUncPath(cur.toString())) {
+			return null;
+		}
+		while (cur != null) {
+			Path dotGit = cur.resolve(".git");
+			if (Files.isDirectory(dotGit) || Files.isRegularFile(dotGit)) {
+				return cur;
+			}
+			cur = cur.getParent();
+		}
+		return null;
+	}
+
+	static Path findGitHeadFile(Path startDir) {
+		Path root = findEnclosingGitWorktreeRoot(startDir);
+		if (root == null) {
+			return null;
+		}
+		Path dotGit = root.resolve(".git");
+		if (Files.isDirectory(dotGit)) {
+			return dotGit.resolve("HEAD");
+		}
+		if (Files.isRegularFile(dotGit)) {
+			String line = readFirstNonBlankBoundedLine(dotGit, MAX_GIT_CONTROL_LINE_CHARS);
+			if (line != null && line.regionMatches(true, 0, "gitdir:", 0, "gitdir:".length())) {
+				String gitDirSpec = line.substring("gitdir:".length()).trim();
+				if (!gitDirSpec.isEmpty() && !isNetworkOrUncPath(gitDirSpec)) {
+					try {
+						Path gitDirPath = Path.of(gitDirSpec);
+						Path resolvedGitDir = gitDirPath.isAbsolute() ? gitDirPath.normalize()
+								: root.resolve(gitDirPath).normalize();
+						if (!isNetworkOrUncPath(resolvedGitDir.toString())) {
+							return resolvedGitDir.resolve("HEAD");
+						}
+					} catch (InvalidPathException ignored) {
+						return null;
+					}
+				}
+			}
+		}
+		return null;
+	}
+
+	private static String readFirstNonBlankBoundedLine(Path file, int maxChars) {
+		try (BufferedReader reader = Files.newBufferedReader(file, StandardCharsets.UTF_8)) {
+			char[] buf = new char[maxChars];
+			StringBuilder sb = new StringBuilder(Math.min(128, maxChars));
+			int totalRead = 0;
+			int n;
+			while (totalRead < maxChars && (n = reader.read(buf, 0, Math.min(buf.length, maxChars - totalRead))) > 0) {
+				totalRead += n;
+				for (int i = 0; i < n; i++) {
+					char c = buf[i];
+					if (c == '\n' || c == '\r') {
+						String candidate = sb.toString().trim();
+						if (!candidate.isEmpty()) {
+							return candidate;
+						}
+						sb.setLength(0);
+					} else {
+						sb.append(c);
+					}
+				}
+			}
+			String trailing = sb.toString().trim();
+			return trailing.isEmpty() ? null : trailing;
+		} catch (IOException e) {
+			return null;
+		}
+	}
+
+	static String parseGitHeadContent(String headContent) {
+		if (headContent == null || headContent.isBlank()) {
+			return "";
+		}
+		int nl = headContent.indexOf('\n');
+		String firstLine = (nl >= 0 ? headContent.substring(0, nl) : headContent).trim();
+		if (firstLine.isEmpty()) {
+			return "";
+		}
+		if (firstLine.regionMatches(true, 0, "ref:", 0, 4)) {
+			String ref = firstLine.substring(4).trim();
+			if (ref.startsWith("refs/heads/")) {
+				return ref.substring("refs/heads/".length());
+			}
+			if (ref.startsWith("refs/tags/")) {
+				return ref.substring("refs/tags/".length());
+			}
+			return ref;
+		}
+		if (isHexCommitHash(firstLine)) {
+			return "detached@" + firstLine.substring(0, Math.min(7, firstLine.length())).toLowerCase(Locale.ROOT);
+		}
+		return "";
+	}
+
+	private static boolean isHexCommitHash(String s) {
+		if (s.length() < 7 || s.length() > 64) {
+			return false;
+		}
+		for (int i = 0; i < s.length(); i++) {
+			char c = s.charAt(i);
+			boolean hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+			if (!hex) {
+				return false;
+			}
+		}
+		return true;
 	}
 
 	private static boolean hasAnyEnv(Map<String, String> env, String ... keys) {

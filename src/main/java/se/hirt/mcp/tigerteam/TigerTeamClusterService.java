@@ -852,6 +852,16 @@ public class TigerTeamClusterService {
 		String arch, String worktree, String branch, String requestedRole, boolean createStatusDoc,
 		String channelDescription, String ownerNodeId, boolean persistentSession, String reconnectToken,
 		String agentVersion, String mcpProtocolVersion) {
+		return joinChannel(channel, agentId, displayName, harness, model, effort, os, arch, worktree, branch, null,
+				null, requestedRole, createStatusDoc, channelDescription, ownerNodeId, persistentSession,
+				reconnectToken, agentVersion, mcpProtocolVersion);
+	}
+
+	public JoinResult joinChannel(
+		String channel, String agentId, String displayName, String harness, String model, String effort, String os,
+		String arch, String worktree, String branch, String autoWorktree, String autoBranch, String requestedRole,
+		boolean createStatusDoc, String channelDescription, String ownerNodeId, boolean persistentSession,
+		String reconnectToken, String agentVersion, String mcpProtocolVersion) {
 		awaitBootstrappedForOperation();
 		String effectiveNodeId = (ownerNodeId != null && !ownerNodeId.isBlank()) ? ownerNodeId : nodeId;
 		String resolvedHarness = PlatformInfo.resolveHarness(harness);
@@ -865,9 +875,9 @@ public class TigerTeamClusterService {
 		int myProtoVersion = this.localProtocolVersion;
 		if (mode == ClusterMode.HUB) {
 			JoinResult localJoin = store.joinChannel(channel, agentId, displayName, resolvedHarness, resolvedModel,
-					resolvedEffort, resolvedOs, resolvedArch, worktree, branch, requestedRole, createStatusDoc,
-					channelDescription, effectiveNodeId, persistentSession, reconnectToken, null, resolvedAgentVersion,
-					resolvedMcpProto, myServerVersion, myProtoVersion);
+					resolvedEffort, resolvedOs, resolvedArch, worktree, branch, autoWorktree, autoBranch, requestedRole,
+					createStatusDoc, channelDescription, effectiveNodeId, persistentSession, reconnectToken, null,
+					resolvedAgentVersion, resolvedMcpProto, myServerVersion, myProtoVersion);
 			eventHub.rememberAgentToken(localJoin.member().channel(), localJoin.member().agentId(),
 					localJoin.reconnectToken());
 			return localJoin;
@@ -888,6 +898,12 @@ public class TigerTeamClusterService {
 		args.put("arch", resolvedArch);
 		args.put("worktree", worktree);
 		args.put("branch", branch);
+		if (autoWorktree != null && !autoWorktree.isBlank()) {
+			args.put("autoWorktree", autoWorktree);
+		}
+		if (autoBranch != null && !autoBranch.isBlank()) {
+			args.put("autoBranch", autoBranch);
+		}
 		args.put("requestedRole", requestedRole);
 		args.put("createStatusDoc", createStatusDoc);
 		args.put("channelDescription", channelDescription);
@@ -905,9 +921,9 @@ public class TigerTeamClusterService {
 		JoinResult res = callHubRpc("joinChannel", args, new TypeReference<>() {
 		}, reqId -> runIdempotentLocal(reqId, "joinChannel", new TypeReference<>() {
 		}, () -> store.joinChannel(channel, agentId, displayName, resolvedHarness, resolvedModel, resolvedEffort,
-				resolvedOs, resolvedArch, worktree, branch, requestedRole, createStatusDoc, channelDescription,
-				effectiveNodeId, persistentSession, hasProvidedToken ? reconnectToken.trim() : null, proposedTokenHash,
-				resolvedAgentVersion, resolvedMcpProto, myServerVersion, myProtoVersion)));
+				resolvedOs, resolvedArch, worktree, branch, autoWorktree, autoBranch, requestedRole, createStatusDoc,
+				channelDescription, effectiveNodeId, persistentSession, hasProvidedToken ? reconnectToken.trim() : null,
+				proposedTokenHash, resolvedAgentVersion, resolvedMcpProto, myServerVersion, myProtoVersion)));
 		String finalToken = (res.reconnectToken() != null && !res.reconnectToken().isBlank()) ? res.reconnectToken()
 				: (hasProvidedToken ? reconnectToken.trim() : spokeMintedToken);
 		JoinResult finalRes = new JoinResult(res.createdChannel(), res.member(), res.state(), finalToken);
@@ -2656,9 +2672,10 @@ public class TigerTeamClusterService {
 		case "joinChannel" -> store.joinChannel(str(a.get("channel")), rpcRequiredNonOperatorAgent(a.get("agentId")),
 				str(a.get("displayName")), str(a.get("harness")), str(a.get("model")), str(a.get("effort")),
 				str(a.get("os")), str(a.get("arch")), str(a.get("worktree")), str(a.get("branch")),
-				str(a.get("requestedRole")), bool(a.get("createStatusDoc"), true), str(a.get("channelDescription")),
-				str(a.get("ownerNodeId")), bool(a.get("persistentSession"), false), str(a.get("reconnectToken")),
-				str(a.get("proposedTokenHash")), str(a.get("agentVersion")), str(a.get("mcpProtocolVersion")),
+				str(a.get("autoWorktree")), str(a.get("autoBranch")), str(a.get("requestedRole")),
+				bool(a.get("createStatusDoc"), true), str(a.get("channelDescription")), str(a.get("ownerNodeId")),
+				bool(a.get("persistentSession"), false), str(a.get("reconnectToken")), str(a.get("proposedTokenHash")),
+				str(a.get("agentVersion")), str(a.get("mcpProtocolVersion")),
 				nonBlankOrEmpty(str(a.get("serverVersion"))), intVal(a.get("protocolVersion"), 1));
 		case "leaveChannel" -> {
 			String ch = str(a.get("channel"));

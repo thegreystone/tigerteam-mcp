@@ -58,6 +58,7 @@ import se.hirt.mcp.tigerteam.TigerTeamModel.EventType;
 import se.hirt.mcp.tigerteam.TigerTeamModel.JoinResult;
 import se.hirt.mcp.tigerteam.TigerTeamModel.PollResult;
 
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -242,9 +243,9 @@ public class TigerTeamTools {
 		String model,
 		@ToolArg(description = "Reasoning / thinking effort level (e.g. 'low', 'medium', 'high', 'xhigh')", required = false)
 		String effort,
-		@ToolArg(description = "Working directory or Git worktree path", required = false)
+		@ToolArg(description = "Working directory or Git worktree path; auto-detected for local STDIO sessions from the enclosing Git worktree / working directory (or TIGERTEAM_WORKTREE) when omitted", required = false)
 		String worktree,
-		@ToolArg(description = "Active Git branch name", required = false)
+		@ToolArg(description = "Active Git branch name; auto-detected from .git/HEAD (including linked Git worktrees) for local STDIO sessions or explicit local worktrees when omitted", required = false)
 		String branch,
 		@ToolArg(description = "Optional requested role: 'COORDINATOR' (granted if channel has no coordinator yet) or 'COLLABORATOR'", required = false)
 		String requestedRole,
@@ -271,8 +272,11 @@ public class TigerTeamTools {
 					extractMcpClientVersion(connection), System.getenv());
 			String effectiveMcpProtocol = PlatformInfo
 					.normalizeMcpProtocolVersion(extractMcpProtocolVersion(connection));
+			CheckoutMetadata checkout = resolveCheckoutMetadata(worktree, branch,
+					isStdioTransportConnection(connection), System.getenv(), PlatformInfo.currentWorkingDirPath());
 			JoinResult res = cluster.joinChannel(channel, agentId, displayName, effectiveHarness, model, effort, os,
-					arch, worktree, branch, requestedRole, makeStatus, channelDescription, cluster.nodeId(),
+					arch, checkout.explicitWorktree(), checkout.explicitBranch(), checkout.autoWorktree(),
+					checkout.autoBranch(), requestedRole, makeStatus, channelDescription, cluster.nodeId(),
 					persistentSession, effectiveToken, effectiveAgentVersion, effectiveMcpProtocol);
 			eventHub.bindSession(connection, mcpLog, res.member().channel(), res.member().agentId(),
 					res.reconnectToken());
@@ -392,6 +396,44 @@ public class TigerTeamTools {
 		} catch (Exception e) {
 			throw failure("updateStatus failed", e);
 		}
+	}
+
+	interface LocalStdioSessionMarker extends McpConnection {
+	}
+
+	record CheckoutMetadata(String explicitWorktree, String explicitBranch, String autoWorktree, String autoBranch) {
+	}
+
+	static boolean isStdioTransportConnection(McpConnection connection) {
+		if (connection == null) {
+			return false;
+		}
+		if (connection instanceof LocalStdioSessionMarker) {
+			return true;
+		}
+		return connection.getClass().getName().contains(".stdio.");
+	}
+
+	static CheckoutMetadata resolveCheckoutMetadata(
+		String explicitWorktree, String explicitBranch, boolean stdioSession, Map<String, String> env,
+		Path stdioFallbackDir) {
+		String expWt = (explicitWorktree != null && !explicitWorktree.isBlank()) ? explicitWorktree.trim() : null;
+		String expBr = (explicitBranch != null && !explicitBranch.isBlank()) ? explicitBranch.trim() : null;
+		if (expWt != null) {
+			String autoBr = (expBr == null) ? emptyToNull(PlatformInfo.resolveBranchForExplicitWorktree(null, expWt))
+					: null;
+			return new CheckoutMetadata(expWt, expBr, null, autoBr);
+		}
+		Path fallback = stdioSession ? stdioFallbackDir : null;
+		String autoWt = emptyToNull(PlatformInfo.resolveWorktree(null, env, fallback));
+		String autoBr = (expBr == null
+				&& (stdioSession || autoWt != null || (env != null && env.containsKey("TIGERTEAM_BRANCH"))))
+						? emptyToNull(PlatformInfo.resolveBranch(null, autoWt, env, fallback)) : null;
+		return new CheckoutMetadata(null, expBr, autoWt, autoBr);
+	}
+
+	private static String emptyToNull(String value) {
+		return (value == null || value.isBlank()) ? null : value.trim();
 	}
 
 	private static String extractMcpClientName(McpConnection connection) {
@@ -588,11 +630,11 @@ public class TigerTeamTools {
 		}
 	}
 
-	@Tool(description = "Posts an immutable message, proposal, review request, review verdict, blocker, or decision to a channel. Automatically extracts @mentions (including @coordinator, @collaborators, @all, and @<agentId>) and wakes all connected/waiting agents immediately.", annotations = @Tool.Annotations(readOnlyHint = false, destructiveHint = false, idempotentHint = false))
+	@Tool(description = "Posts an immutable message, proposal, review request, review verdict, blocker, or decision to a channel. Automatically extracts prose @mentions (case-insensitively for channel members and @coordinator/@collaborators/@all, including standalone `@<member>` inline code spans and `@a/@b` chains, while ignoring fenced code blocks and general inline code / Java annotations) as well as explicit mentions, waking waiting agents immediately.", annotations = @Tool.Annotations(readOnlyHint = false, destructiveHint = false, idempotentHint = false))
 	public String postMessage(
 		@ToolArg(description = "Channel name")
 		String channel,
-		@ToolArg(description = "Message body (Markdown supported; @mentions like @codex or @coordinator are detected automatically)")
+		@ToolArg(description = "Message body (Markdown supported; prose @mentions and standalone `@<member>` spans are extracted automatically while fenced code and `@Annotation(...)` tokens are ignored)")
 		String body,
 		@ToolArg(description = "Message category: 'CHAT', 'PROPOSAL', 'REVIEW_REQUEST', 'REVIEW_VERDICT', 'BLOCKER', 'DECISION', or 'DIRECTIVE' (default 'CHAT')", required = false, defaultValue = "CHAT")
 		String kind,

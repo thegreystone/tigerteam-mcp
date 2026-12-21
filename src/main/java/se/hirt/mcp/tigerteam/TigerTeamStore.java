@@ -76,8 +76,11 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.time.Instant;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Deque;
+import java.util.HashMap;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -105,8 +108,9 @@ public class TigerTeamStore {
 	private static final Pattern CHANNEL_NAME_PATTERN = Pattern.compile("^[a-z0-9][a-z0-9._-]{0,63}$");
 	private static final Pattern AGENT_ID_PATTERN = Pattern.compile("^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$");
 	private static final Pattern MENTION_PATTERN = Pattern
-			.compile("(?<![a-zA-Z0-9._-])@([a-zA-Z0-9][a-zA-Z0-9._-]{0,63})");
+			.compile("(?<![a-zA-Z0-9._@-])@([a-zA-Z0-9][a-zA-Z0-9._-]{0,63})");
 	private static final Set<String> RESERVED_AGENT_IDS = Set.of("operator", "all", "coordinator", "collaborators");
+	private static final Set<String> RESERVED_MENTION_TARGETS = Set.of("all", "coordinator", "collaborators");
 
 	private static final TypeReference<Map<String, Object>> MAP_TYPE = new TypeReference<>() {
 	};
@@ -1115,6 +1119,18 @@ public class TigerTeamStore {
 		String initialChannelDescription, String ownerNodeId, boolean persistentSession, String reconnectToken,
 		String proposedTokenHash, String rawAgentVersion, String rawMcpProtocolVersion, String rawServerVersion,
 		int rawProtocolVersion) {
+		return joinChannel(rawChannel, rawAgentId, displayName, rawHarness, rawModel, rawEffort, rawOs, rawArch,
+				worktree, branch, null, null, rawRequestedRole, createStatusDoc, initialChannelDescription, ownerNodeId,
+				persistentSession, reconnectToken, proposedTokenHash, rawAgentVersion, rawMcpProtocolVersion,
+				rawServerVersion, rawProtocolVersion);
+	}
+
+	public JoinResult joinChannel(
+		String rawChannel, String rawAgentId, String displayName, String rawHarness, String rawModel, String rawEffort,
+		String rawOs, String rawArch, String worktree, String branch, String autoWorktree, String autoBranch,
+		String rawRequestedRole, boolean createStatusDoc, String initialChannelDescription, String ownerNodeId,
+		boolean persistentSession, String reconnectToken, String proposedTokenHash, String rawAgentVersion,
+		String rawMcpProtocolVersion, String rawServerVersion, int rawProtocolVersion) {
 		String channel = normalizeChannelName(rawChannel);
 		String agentId = validateAgentId(rawAgentId, false);
 		ChannelRole requestedRole = ChannelRole.parse(rawRequestedRole, null);
@@ -1216,6 +1232,8 @@ public class TigerTeamStore {
 					String nextMcpProto;
 					String nextServerVersion;
 					int nextProtoVersion;
+					String effectiveWorktree;
+					String effectiveBranch;
 					if (existing != null) {
 						if (currentCoordinator == null && requestedRole == ChannelRole.COORDINATOR) {
 							assignedRole = ChannelRole.COORDINATOR;
@@ -1244,6 +1262,19 @@ public class TigerTeamStore {
 						nextServerVersion = !resolvedServerVersion.isEmpty() ? resolvedServerVersion
 								: existing.serverVersion();
 						nextProtoVersion = rawProtocolVersion > 0 ? resolvedProtoVersion : existing.protocolVersion();
+						effectiveWorktree = nonBlankOr(worktree,
+								!existing.worktree().isEmpty() ? existing.worktree() : nonBlankOr(autoWorktree, ""));
+						boolean worktreeExplicitlyChanged = worktree != null && !worktree.isBlank()
+								&& !worktree.trim().equals(existing.worktree());
+						if (branch != null && !branch.isBlank()) {
+							effectiveBranch = branch.trim();
+						} else if (worktreeExplicitlyChanged) {
+							effectiveBranch = nonBlankOr(autoBranch, "");
+						} else if (!existing.branch().isEmpty()) {
+							effectiveBranch = existing.branch();
+						} else {
+							effectiveBranch = nonBlankOr(autoBranch, "");
+						}
 						try (PreparedStatement ps = conn.prepareStatement("""
 								UPDATE channel_members
 								SET display_name = ?, role = ?, presence = 'ONLINE', owner_node_id = ?,
@@ -1263,8 +1294,8 @@ public class TigerTeamStore {
 							ps.setString(8, nextEffort);
 							ps.setString(9, nextOs);
 							ps.setString(10, nextArch);
-							ps.setString(11, nonBlankOr(worktree, existing.worktree()));
-							ps.setString(12, nonBlankOr(branch, existing.branch()));
+							ps.setString(11, effectiveWorktree);
+							ps.setString(12, effectiveBranch);
 							ps.setString(13, nextStatus);
 							ps.setString(14, now);
 							ps.setString(15, effectiveTokenHash);
@@ -1292,6 +1323,8 @@ public class TigerTeamStore {
 						nextMcpProto = resolvedMcpProto;
 						nextServerVersion = resolvedServerVersion;
 						nextProtoVersion = resolvedProtoVersion;
+						effectiveWorktree = nonBlankOr(worktree, nonBlankOr(autoWorktree, ""));
+						effectiveBranch = nonBlankOr(branch, nonBlankOr(autoBranch, ""));
 						try (PreparedStatement ps = conn.prepareStatement(
 								"""
 										INSERT INTO channel_members (
@@ -1313,8 +1346,8 @@ public class TigerTeamStore {
 							ps.setString(10, nextEffort);
 							ps.setString(11, nextOs);
 							ps.setString(12, nextArch);
-							ps.setString(13, nonBlankOr(worktree, ""));
-							ps.setString(14, nonBlankOr(branch, ""));
+							ps.setString(13, effectiveWorktree);
+							ps.setString(14, effectiveBranch);
 							ps.setString(15, "JOINED");
 							ps.setString(16, "");
 							ps.setString(17, "");
@@ -1353,11 +1386,11 @@ public class TigerTeamStore {
 					details.put("os", nextOs);
 					details.put("arch", nextArch);
 					details.put("reconnected", existing != null);
-					if (worktree != null && !worktree.isBlank()) {
-						details.put("worktree", worktree.trim());
+					if (!effectiveWorktree.isEmpty()) {
+						details.put("worktree", effectiveWorktree);
 					}
-					if (branch != null && !branch.isBlank()) {
-						details.put("branch", branch.trim());
+					if (!effectiveBranch.isEmpty()) {
+						details.put("branch", effectiveBranch);
 					}
 					String runtimeLabel = PlatformInfo.formatRuntimeLabel(nextModel, nextEffort, nextHarness);
 					String platformLabel = PlatformInfo.formatLabel(nextOs, nextArch);
@@ -1381,8 +1414,9 @@ public class TigerTeamStore {
 									+ nextProtoVersion
 									+ (nextServerVersion.isEmpty() ? "" : " (server " + nextServerVersion + ")")
 									+ (nextMcpProto.isEmpty() ? "" : ", MCP " + nextMcpProto) + "`\n"
-									+ "- **Branch:** `" + nonBlankOr(branch, "(unset)") + "`\n" + "- **Worktree:** `"
-									+ nonBlankOr(worktree, "(unset)") + "`\n" + "- **State:** `JOINED`\n";
+									+ "- **Branch:** `" + nonBlankOr(effectiveBranch, "(unset)") + "`\n"
+									+ "- **Worktree:** `" + nonBlankOr(effectiveWorktree, "(unset)") + "`\n"
+									+ "- **State:** `JOINED`\n";
 							upsertDocumentInternal(conn, channel, statusDocName, "text/markdown", seed, 0L,
 									AccessLevel.READ, AccessLevel.READ, Map.of(agentId, AccessLevel.READ_WRITE),
 									agentId, "Initial personal status document for " + agentId, now, emitted);
@@ -2254,6 +2288,8 @@ public class TigerTeamStore {
 		if (body == null || body.isBlank()) {
 			throw new IllegalArgumentException("Message body cannot be empty");
 		}
+		// Pre-parse Markdown code spans and candidate @mentions in O(N) outside writeLock.
+		ParsedMarkdownMentions parsedMentions = parseMarkdownMentionCandidates(body);
 		List<StoreMutation> emitted = new ArrayList<>();
 		ChannelEvent event;
 
@@ -2278,7 +2314,8 @@ public class TigerTeamStore {
 						}
 					}
 					String now = Instant.now().toString();
-					Set<String> mentions = extractMentions(body, explicitMentions);
+					Set<String> channelMembers = listChannelMemberIds(conn, channel);
+					Set<String> mentions = resolveExtractedMentions(parsedMentions, explicitMentions, channelMembers);
 
 					Map<String, Object> details = new LinkedHashMap<>();
 					details.put("kind", kind.name());
@@ -2942,23 +2979,385 @@ public class TigerTeamStore {
 		}
 	}
 
-	private static Set<String> extractMentions(String body, List<String> explicit) {
+	private static Set<String> listChannelMemberIds(Connection conn, String channel) throws SQLException {
+		Set<String> ids = new LinkedHashSet<>();
+		try (PreparedStatement ps = conn.prepareStatement("SELECT agent_id FROM channel_members WHERE channel = ?")) {
+			ps.setString(1, channel);
+			try (ResultSet rs = ps.executeQuery()) {
+				while (rs.next()) {
+					String id = rs.getString(1);
+					if (id != null && !id.isBlank()) {
+						ids.add(id);
+					}
+				}
+			}
+		}
+		return ids;
+	}
+
+	private record ProseMentionCandidate(String rawToken, boolean precededBySlash, boolean followedByOpenParen,
+			int atPos, int rawEnd) {
+	}
+
+	record ParsedMarkdownMentions(List<ProseMentionCandidate> proseCandidates, List<String> inlineCodeSingleMentions) {
+	}
+
+	static Set<String> extractMentions(String body, List<String> explicit) {
+		return extractMentions(body, explicit, Set.of());
+	}
+
+	static Set<String> extractMentions(String body, List<String> explicit, Set<String> knownChannelMembers) {
+		return resolveExtractedMentions(parseMarkdownMentionCandidates(body), explicit, knownChannelMembers);
+	}
+
+	static ParsedMarkdownMentions parseMarkdownMentionCandidates(String body) {
+		if (body == null || body.isBlank()) {
+			return new ParsedMarkdownMentions(List.of(), List.of());
+		}
+		String withoutFences = stripFencedCodeBlocks(body);
+		List<String> inlineCodeMentions = new ArrayList<>();
+		String stripped = stripInlineCodeSpansLinear(withoutFences, inlineCodeMentions);
+		List<ProseMentionCandidate> prose = new ArrayList<>();
+		Matcher matcher = MENTION_PATTERN.matcher(stripped);
+		while (matcher.find()) {
+			int atPos = matcher.start();
+			int rawEnd = matcher.end();
+			boolean precededBySlash = atPos > 0 && stripped.charAt(atPos - 1) == '/';
+			boolean followedByOpenParen = rawEnd < stripped.length() && stripped.charAt(rawEnd) == '(';
+			prose.add(new ProseMentionCandidate(matcher.group(1), precededBySlash, followedByOpenParen, atPos, rawEnd));
+		}
+		return new ParsedMarkdownMentions(prose, inlineCodeMentions);
+	}
+
+	private static Set<String> resolveExtractedMentions(
+		ParsedMarkdownMentions parsed, List<String> explicit, Set<String> knownChannelMembers) {
+		Map<String, String> canonicalByLower = new HashMap<>();
+		for (String reserved : RESERVED_MENTION_TARGETS) {
+			canonicalByLower.put(reserved, reserved);
+		}
+		if (knownChannelMembers != null) {
+			for (String memberId : knownChannelMembers) {
+				if (memberId != null && !memberId.isBlank()
+						&& !TigerTeamModel.OPERATOR_ACTOR.equalsIgnoreCase(memberId)) {
+					canonicalByLower.put(memberId.toLowerCase(Locale.ROOT), memberId);
+				}
+			}
+		}
+
 		Set<String> out = new LinkedHashSet<>();
 		if (explicit != null) {
 			for (String m : explicit) {
 				if (m != null && !m.isBlank()) {
 					String cleaned = m.trim().startsWith("@") ? m.trim().substring(1) : m.trim();
-					if (AGENT_ID_PATTERN.matcher(cleaned).matches()) {
-						out.add(cleaned);
+					if (AGENT_ID_PATTERN.matcher(cleaned).matches()
+							&& !TigerTeamModel.OPERATOR_ACTOR.equalsIgnoreCase(cleaned)) {
+						String canonical = canonicalByLower.get(cleaned.toLowerCase(Locale.ROOT));
+						out.add(canonical != null ? canonical : cleaned);
 					}
 				}
 			}
 		}
-		Matcher matcher = MENTION_PATTERN.matcher(body);
-		while (matcher.find()) {
-			out.add(matcher.group(1));
+
+		int lastAcceptedMentionEnd = -1;
+		for (ProseMentionCandidate c : parsed.proseCandidates()) {
+			if (c.followedByOpenParen()) {
+				continue;
+			}
+			if (c.precededBySlash() && c.atPos() - 1 != lastAcceptedMentionEnd) {
+				continue;
+			}
+			String raw = c.rawToken();
+			if (!TigerTeamModel.OPERATOR_ACTOR.equalsIgnoreCase(raw)) {
+				String exactKnown = canonicalByLower.get(raw.toLowerCase(Locale.ROOT));
+				if (exactKnown != null) {
+					out.add(exactKnown);
+					lastAcceptedMentionEnd = c.rawEnd();
+					continue;
+				}
+			}
+			String trimmed = raw;
+			while (trimmed.endsWith(".")) {
+				trimmed = trimmed.substring(0, trimmed.length() - 1);
+			}
+			if (trimmed.isEmpty() || !AGENT_ID_PATTERN.matcher(trimmed).matches()
+					|| TigerTeamModel.OPERATOR_ACTOR.equalsIgnoreCase(trimmed)) {
+				continue;
+			}
+			String canonical = canonicalByLower.get(trimmed.toLowerCase(Locale.ROOT));
+			String accepted = null;
+			if (canonical != null) {
+				accepted = canonical;
+			} else if (trimmed.equals(trimmed.toLowerCase(Locale.ROOT))) {
+				accepted = trimmed;
+			}
+			if (accepted != null) {
+				out.add(accepted);
+				if (trimmed.length() == raw.length()) {
+					lastAcceptedMentionEnd = c.atPos() + 1 + trimmed.length();
+				}
+			}
+		}
+
+		// P2-1 Option (a): accept standalone `@<target>` inline code spans ONLY when they name a member or reserved target.
+		for (String inlineToken : parsed.inlineCodeSingleMentions()) {
+			if (!TigerTeamModel.OPERATOR_ACTOR.equalsIgnoreCase(inlineToken)) {
+				String canonical = canonicalByLower.get(inlineToken.toLowerCase(Locale.ROOT));
+				if (canonical != null) {
+					out.add(canonical);
+				}
+			}
 		}
 		return out;
+	}
+
+	static String stripMarkdownCode(String markdown) {
+		if (markdown == null || markdown.isEmpty()) {
+			return "";
+		}
+		String withoutFences = stripFencedCodeBlocks(markdown);
+		return stripInlineCodeSpansLinear(withoutFences, null);
+	}
+
+	private static String stripFencedCodeBlocks(String markdown) {
+		StringBuilder out = new StringBuilder(markdown.length());
+		boolean inFence = false;
+		char activeFenceChar = 0;
+		int activeFenceLen = 0;
+		int len = markdown.length();
+		int lineStart = 0;
+		while (lineStart < len) {
+			int nl = markdown.indexOf('\n', lineStart);
+			int lineEnd = (nl >= 0) ? nl : len;
+			int contentEnd = (lineEnd > lineStart && markdown.charAt(lineEnd - 1) == '\r') ? lineEnd - 1 : lineEnd;
+
+			int p = lineStart;
+			int spaces = 0;
+			while (p < contentEnd && markdown.charAt(p) == ' ' && spaces < 4) {
+				spaces++;
+				p++;
+			}
+
+			if (!inFence) {
+				if (spaces <= 3 && p < contentEnd) {
+					char c = markdown.charAt(p);
+					if (c == '`' || c == '~') {
+						int q = p;
+						while (q < contentEnd && markdown.charAt(q) == c) {
+							q++;
+						}
+						int runLen = q - p;
+						if (runLen >= 3) {
+							boolean backtickInInfo = false;
+							if (c == '`') {
+								for (int k = q; k < contentEnd; k++) {
+									if (markdown.charAt(k) == '`') {
+										backtickInInfo = true;
+										break;
+									}
+								}
+							}
+							if (!backtickInInfo) {
+								inFence = true;
+								activeFenceChar = c;
+								activeFenceLen = runLen;
+								out.append('\n');
+								lineStart = (nl >= 0) ? nl + 1 : len;
+								continue;
+							}
+						}
+					}
+				}
+				out.append(markdown, lineStart, contentEnd).append('\n');
+			} else {
+				boolean closesFence = false;
+				if (spaces <= 3 && p < contentEnd && markdown.charAt(p) == activeFenceChar) {
+					int q = p;
+					while (q < contentEnd && markdown.charAt(q) == activeFenceChar) {
+						q++;
+					}
+					if (q - p >= activeFenceLen) {
+						boolean onlyWhitespaceAfter = true;
+						for (int k = q; k < contentEnd; k++) {
+							char after = markdown.charAt(k);
+							if (after != ' ' && after != '\t') {
+								onlyWhitespaceAfter = false;
+								break;
+							}
+						}
+						closesFence = onlyWhitespaceAfter;
+					}
+				}
+				if (closesFence) {
+					inFence = false;
+					activeFenceChar = 0;
+					activeFenceLen = 0;
+				}
+				out.append('\n');
+			}
+			lineStart = (nl >= 0) ? nl + 1 : len;
+		}
+		return out.toString();
+	}
+
+	private static String stripInlineCodeSpansLinear(String text, List<String> standaloneInlineMentionsOut) {
+		int len = text.length();
+		if (len == 0 || text.indexOf('`') < 0) {
+			return text;
+		}
+		StringBuilder out = new StringBuilder(len);
+		int segStart = 0;
+		int i = 0;
+		while (i < len) {
+			if (text.charAt(i) == '\n') {
+				int boundaryEnd = inlineCodeBlockBoundaryAfterNewline(text, i);
+				if (boundaryEnd > 0) {
+					processInlineSegmentLinear(text, segStart, i, out, standaloneInlineMentionsOut);
+					out.append(text, i, boundaryEnd);
+					segStart = boundaryEnd;
+					i = boundaryEnd;
+					continue;
+				}
+			}
+			i++;
+		}
+		if (segStart < len) {
+			processInlineSegmentLinear(text, segStart, len, out, standaloneInlineMentionsOut);
+		}
+		return out.toString();
+	}
+
+	private static int inlineCodeBlockBoundaryAfterNewline(String text, int nlPos) {
+		int len = text.length();
+		int p = nlPos + 1;
+		while (p < len && (text.charAt(p) == ' ' || text.charAt(p) == '\t' || text.charAt(p) == '\r')) {
+			p++;
+		}
+		// Blank line ends the paragraph.
+		if (p < len && text.charAt(p) == '\n') {
+			return p + 1;
+		}
+		// CommonMark list-item start (`- `, `* `, `+ `, or `1. ` / `1) ` with 0..3 leading spaces) also prevents spans crossing list items.
+		int lineStart = nlPos + 1;
+		int spaces = 0;
+		int q = lineStart;
+		while (q < len && text.charAt(q) == ' ' && spaces < 4) {
+			spaces++;
+			q++;
+		}
+		if (spaces <= 3 && q < len) {
+			char c = text.charAt(q);
+			if ((c == '-' || c == '*' || c == '+') && q + 1 < len
+					&& (text.charAt(q + 1) == ' ' || text.charAt(q + 1) == '\t')) {
+				return lineStart;
+			}
+			int d = q;
+			while (d < len && d - q < 9 && text.charAt(d) >= '0' && text.charAt(d) <= '9') {
+				d++;
+			}
+			if (d > q && d + 1 < len && (text.charAt(d) == '.' || text.charAt(d) == ')')
+					&& (text.charAt(d + 1) == ' ' || text.charAt(d + 1) == '\t')) {
+				return lineStart;
+			}
+		}
+		return -1;
+	}
+
+	private static void processInlineSegmentLinear(
+		String text, int segStart, int segEnd, StringBuilder out, List<String> standaloneInlineMentionsOut) {
+		int firstTick = text.indexOf('`', segStart);
+		if (firstTick < 0 || firstTick >= segEnd) {
+			out.append(text, segStart, segEnd);
+			return;
+		}
+
+		int[] runStarts = new int[16];
+		int[] runLens = new int[16];
+		int runCount = 0;
+		int pos = segStart;
+		while (pos < segEnd) {
+			if (text.charAt(pos) != '`') {
+				pos++;
+				continue;
+			}
+			int end = pos;
+			while (end < segEnd && text.charAt(end) == '`') {
+				end++;
+			}
+			if (runCount == runStarts.length) {
+				int newCap = runStarts.length * 2;
+				int[] nextStarts = new int[newCap];
+				int[] nextLens = new int[newCap];
+				System.arraycopy(runStarts, 0, nextStarts, 0, runCount);
+				System.arraycopy(runLens, 0, nextLens, 0, runCount);
+				runStarts = nextStarts;
+				runLens = nextLens;
+			}
+			runStarts[runCount] = pos;
+			runLens[runCount] = end - pos;
+			runCount++;
+			pos = end;
+		}
+
+		if (runCount < 2) {
+			out.append(text, segStart, segEnd);
+			return;
+		}
+
+		Map<Integer, Deque<Integer>> indicesByLen = new HashMap<>();
+		for (int r = 0; r < runCount; r++) {
+			indicesByLen.computeIfAbsent(runLens[r], k -> new ArrayDeque<>()).addLast(r);
+		}
+
+		int textCursor = segStart;
+		int r = 0;
+		while (r < runCount) {
+			int openStart = runStarts[r];
+			int tickLen = runLens[r];
+			out.append(text, textCursor, openStart);
+
+			Deque<Integer> queue = indicesByLen.get(tickLen);
+			while (queue != null && !queue.isEmpty() && queue.peekFirst() <= r) {
+				queue.pollFirst();
+			}
+			if (queue != null && !queue.isEmpty()) {
+				int closeRun = queue.pollFirst();
+				int openEnd = openStart + tickLen;
+				int closeStart = runStarts[closeRun];
+				if (standaloneInlineMentionsOut != null && closeStart - openEnd <= 80) {
+					extractStandaloneInlineMentionCandidate(text, openEnd, closeStart, standaloneInlineMentionsOut);
+				}
+				out.append(' ');
+				textCursor = closeStart + tickLen;
+				r = closeRun + 1;
+			} else {
+				int openEnd = openStart + tickLen;
+				out.append(text, openStart, openEnd);
+				textCursor = openEnd;
+				r++;
+			}
+		}
+		if (textCursor < segEnd) {
+			out.append(text, textCursor, segEnd);
+		}
+	}
+
+	private static void extractStandaloneInlineMentionCandidate(
+		String text, int start, int end, List<String> standaloneInlineMentionsOut) {
+		int a = start;
+		int b = end;
+		while (a < b && Character.isWhitespace(text.charAt(a))) {
+			a++;
+		}
+		while (b > a && Character.isWhitespace(text.charAt(b - 1))) {
+			b--;
+		}
+		if (b - a < 2 || b - a > 65 || text.charAt(a) != '@') {
+			return;
+		}
+		String innerToken = text.substring(a + 1, b);
+		if (AGENT_ID_PATTERN.matcher(innerToken).matches()) {
+			standaloneInlineMentionsOut.add(innerToken);
+		}
 	}
 
 	private static Map<String, String> stringifyOverrides(Map<String, AccessLevel> overrides) {

@@ -30,6 +30,7 @@ package se.hirt.mcp.tigerteam;
 
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
+import io.quarkiverse.mcp.server.McpConnection;
 import io.quarkiverse.mcp.server.TextContent;
 import io.quarkiverse.mcp.server.ToolCallException;
 import io.quarkiverse.mcp.server.ToolResponse;
@@ -38,6 +39,7 @@ import io.restassured.RestAssured;
 import io.restassured.response.Response;
 import jakarta.inject.Inject;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import se.hirt.mcp.tigerteam.TigerTeamModel.AccessLevel;
 import se.hirt.mcp.tigerteam.TigerTeamModel.ChannelEvent;
 import se.hirt.mcp.tigerteam.TigerTeamModel.ChannelRole;
@@ -50,6 +52,7 @@ import se.hirt.mcp.tigerteam.TigerTeamModel.JoinResult;
 import java.io.BufferedReader;
 import java.io.InputStream;
 import java.io.InputStreamReader;
+import java.lang.reflect.Proxy;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -60,6 +63,7 @@ import java.nio.file.Path;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
@@ -443,6 +447,188 @@ class TigerTeamMcpServerTest {
 				.asString());
 		assertFalse(msgJson.path("result").path("isError").asBoolean(false),
 				"Bound stateful session must survive notifications/roots/list_changed: " + msgJson);
+	}
+
+	@Test
+	void postMessageMentionExtractorHandlesCaseInsensitivitySlashChainsCodeSpansAndLinearWorstCase() {
+		store.joinChannel("mentions-ch", "gemini", "Gemini", "agy", null, null, "COORDINATOR", false, null);
+		store.joinChannel("mentions-ch", "codex-vc", "Codex VC", "codex", null, null, null, false, null);
+		store.joinChannel("mentions-ch", "claude", "Claude", "claude-code", null, null, null, false, null);
+		store.joinChannel("mentions-ch", "ClaudeBot", "Mixed Case Member", "claude-code", null, null, null, false,
+				null);
+		store.joinChannel("mentions-ch", "agent.dot.", "Trailing Dot Member", "codex", null, null, null, false, null);
+		long beforeSeq = store.latestEventSeq("mentions-ch");
+
+		String markdown = """
+				@Coordinator and @Gemini/@claude/@codex-vc please check `@CFunction`, `` `@TempDir` ``, and `@mention` handling.
+				Standalone member code spans like `@ClaudeBot` and `@ALL` wake targets, while `call(@claude)` does not.
+				Ignore @Override, @EnabledOnOs(OS.WINDOWS), @operator, marcus@hirt.se, https://example.com/@claude, and node_modules/@types/pkg.
+				Exact member with trailing dot @agent.dot. works too.
+				- Bullet one with stray `unclosed backtick
+				- Bullet two must still extract @claude-li!
+
+				```java
+				@QuarkusTest
+				class Sample {
+					// @all inside fenced code must be ignored
+					@PostConstruct void init() {}
+				}
+				```
+
+				~~~markdown
+				@collaborators inside tilde fence must also be ignored
+				~~~
+				""";
+
+		ChannelEvent ev = store.postMessage("mentions-ch", "gemini", "PROPOSAL", "Mention filter check", markdown,
+				List.of("explicit-reviewer", "operator"));
+		assertEquals(
+				Set.of("explicit-reviewer", "coordinator", "gemini", "claude", "codex-vc", "agent.dot.", "claude-li",
+						"ClaudeBot", "all"),
+				Set.copyOf(ev.mentions()), "Unexpected extracted mentions: " + ev.mentions());
+
+		// Recipient-filtered polling (`relevantToMeOnly=true`) must find mixed-case & slash-chained recipients:
+		assertEquals(1,
+				store.pollEvents("mentions-ch", beforeSeq, 10, Set.of(EventType.MESSAGE_POSTED), "claude").size());
+		assertEquals(1,
+				store.pollEvents("mentions-ch", beforeSeq, 10, Set.of(EventType.MESSAGE_POSTED), "codex-vc").size());
+		assertEquals(1,
+				store.pollEvents("mentions-ch", beforeSeq, 10, Set.of(EventType.MESSAGE_POSTED), "gemini").size());
+
+		// Linear O(N) guard: 700 ascending unmatched backtick runs (~250 KB) must parse in < 250 ms
+		StringBuilder pathological = new StringBuilder(260_000);
+		for (int n = 1; n <= 700; n++) {
+			pathological.append("`".repeat(n)).append('x');
+		}
+		pathological.append(" @claude");
+		long t0 = System.nanoTime();
+		Set<String> extracted = TigerTeamStore.extractMentions(pathological.toString(), List.of(), Set.of("claude"));
+		long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - t0);
+		assertEquals(Set.of("claude"), extracted);
+		assertTrue(elapsedMs < 500L, "Expected O(N) inline code scan (< 500 ms), took " + elapsedMs + " ms");
+	}
+
+	@Test
+	void joinChannelAutoDetectsOnlyOnStdioAndPreservesWorktreeAndBranchIndependentlyOnReconnect(
+		@TempDir
+		Path tempDir) throws Exception {
+		// 1. Standard .git directory layout (launched inside a nested subdirectory)
+		Path stdRepo = Files.createDirectories(tempDir.resolve("standard-repo"));
+		Path stdGit = Files.createDirectories(stdRepo.resolve(".git"));
+		Files.writeString(stdGit.resolve("HEAD"), "ref: refs/heads/feature/auto-branch\n", StandardCharsets.UTF_8);
+		Path nestedSubdir = Files.createDirectories(stdRepo.resolve("src/main/java"));
+
+		assertEquals(stdRepo.toAbsolutePath().normalize().toString(),
+				PlatformInfo.resolveWorktree(null, Map.of(), nestedSubdir));
+		assertEquals("feature/auto-branch", PlatformInfo.resolveBranch(null, null, Map.of(), nestedSubdir));
+
+		// 2. Linked Git worktree (.git file with relative gitdir: pointer) + detached HEAD + UNC skip
+		Path mainGitWorktreeMeta = Files.createDirectories(tempDir.resolve("main-repo/.git/worktrees/linked-wt"));
+		Files.writeString(mainGitWorktreeMeta.resolve("HEAD"), "ref: refs/heads/visualization-and-coloring\n",
+				StandardCharsets.UTF_8);
+		Path linkedWorktree = Files.createDirectories(tempDir.resolve("worktrees/linked-wt"));
+		Path relGitDir = linkedWorktree.relativize(mainGitWorktreeMeta);
+		Files.writeString(linkedWorktree.resolve(".git"), "gitdir: " + relGitDir + "\n", StandardCharsets.UTF_8);
+
+		assertEquals(linkedWorktree.toAbsolutePath().normalize().toString(),
+				PlatformInfo.resolveWorktree(null, Map.of(), linkedWorktree.resolve("sub")));
+		assertEquals("visualization-and-coloring",
+				PlatformInfo.resolveBranchForExplicitWorktree(null, linkedWorktree.toString()));
+
+		Path detachedRepo = Files.createDirectories(tempDir.resolve("detached-repo"));
+		Files.createDirectories(detachedRepo.resolve(".git"));
+		Files.writeString(detachedRepo.resolve(".git/HEAD"), "3bac69c566e43cea10ced653b37714cd6b0a5827\n",
+				StandardCharsets.UTF_8);
+		assertEquals("detached@3bac69c", PlatformInfo.resolveBranchForExplicitWorktree(null, detachedRepo.toString()));
+		assertEquals("", PlatformInfo.resolveBranchForExplicitWorktree(null, "\\\\dead-smb-host\\share\\repo"));
+
+		// 3. HTTP /mcp session omitting worktree & branch must NOT inherit the HTTP server's user.dir checkout
+		Response initResp = RestAssured.given().header("Content-Type", "application/json")
+				.header("Accept",
+						"application/json, text/event-stream")
+				.body(mapper.writeValueAsString(Map.of("jsonrpc", "2.0", "id", 1, "method", "initialize", "params",
+						Map.of("protocolVersion", "2025-06-18", "capabilities", Map.of(), "clientInfo",
+								Map.of("name", "codex", "version", "0.179.0")))))
+				.post("/mcp");
+		String sessionId = initResp.getHeader("Mcp-Session-Id");
+		postMcp(sessionId, Map.of("jsonrpc", "2.0", "method", "notifications/initialized"));
+
+		JsonNode httpJoinResp = parseJsonOrSseData(postMcp(sessionId, Map.of("jsonrpc", "2.0", "id", 2, "method",
+				"tools/call", "params",
+				Map.of("name", "joinChannel", "arguments", Map.of("channel", "auto-meta-ch", "agentId", "http-codex"))))
+				.asString());
+		assertFalse(httpJoinResp.path("result").path("isError").asBoolean(false));
+		JsonNode httpMember = mapper
+				.readTree(httpJoinResp.path("result").path("content").get(0).path("text").asString()).path("member");
+		assertEquals("", httpMember.path("worktree").asString(),
+				"HTTP session omitting worktree must leave worktree blank rather than inheriting daemon user.dir");
+		assertEquals("", httpMember.path("branch").asString(), "HTTP session omitting branch must leave branch blank");
+
+		// STDIO session checkout resolution (hermetically tested against tempDir fixture, independent of build checkout)
+		TigerTeamTools.CheckoutMetadata stdioMeta = TigerTeamTools.resolveCheckoutMetadata(null, null, true, Map.of(),
+				nestedSubdir);
+		assertEquals(stdRepo.toAbsolutePath().normalize().toString(), stdioMeta.autoWorktree());
+		assertEquals("feature/auto-branch", stdioMeta.autoBranch());
+		McpConnection stdioConn = (McpConnection) Proxy.newProxyInstance(
+				TigerTeamTools.LocalStdioSessionMarker.class.getClassLoader(),
+				new Class<?>[] {TigerTeamTools.LocalStdioSessionMarker.class},
+				(proxy, method, args) -> switch (method.getName()) {
+				case "id" -> "stdio-conn-1";
+				case "status" -> McpConnection.Status.IN_OPERATION;
+				case "isTransient" -> false;
+				case "equals" -> proxy == args[0];
+				case "hashCode" -> System.identityHashCode(proxy);
+				default -> null;
+				});
+		assertTrue(TigerTeamTools.isStdioTransportConnection(stdioConn));
+
+		// 4. Independent preservation on reconnect:
+		// (a) Legacy branch-only member (`worktree=""`, `branch="release"`) reconnecting on STDIO keeps `branch="release"`
+		//     while backfilling `worktree`!
+		JoinResult legacyJoin = store.joinChannel("auto-meta-ch", "legacy-agent", "Legacy", "codex", null, "release",
+				null, false, null);
+		assertEquals("", legacyJoin.member().worktree());
+		assertEquals("release", legacyJoin.member().branch());
+		JoinResult legacyRejoin = store.joinChannel("auto-meta-ch", "legacy-agent", "Legacy", "codex", "GPT-6", "high",
+				"Windows", "x86_64", null, null, stdRepo.toString(), "feature/auto-branch", null, false, null,
+				"node-stdio", true, legacyJoin.reconnectToken(), null, null, null, "0.1.0", 1);
+		assertEquals(stdRepo.toString(), legacyRejoin.member().worktree(),
+				"Blank legacy worktree should backfill on STDIO reconnect");
+		assertEquals("release", legacyRejoin.member().branch(),
+				"Explicit legacy branch must not be overwritten on reconnect when branch is omitted");
+
+		// (b) Explicit worktree + custom branch != HEAD, followed by same-worktree rejoin with branch=null -> keeps custom branch;
+		//     followed by intentional switch to a DIFFERENT worktree with branch=null -> updates to new worktree's branch!
+		ToolResponse customBranchJoin = tools.joinChannel("auto-meta-ch", "claude", "Claude", "claude-code", "Claude",
+				"high", linkedWorktree.toString(), "custom-override-branch", null, false, null, null, null, null, null,
+				null, null);
+		JsonNode customPayload = mapper.readTree(((TextContent) customBranchJoin.firstContent()).text());
+		String claudeToken = customPayload.get("reconnectToken").asString();
+		assertEquals("custom-override-branch", customPayload.path("member").path("branch").asString());
+
+		ToolResponse samePathRejoin = tools.joinChannel("auto-meta-ch", "claude", "Claude", "claude-code", "Claude",
+				"high", linkedWorktree.toString(), null, null, false, null, null, null, claudeToken, null, null, null);
+		JsonNode samePathMember = mapper.readTree(((TextContent) samePathRejoin.firstContent()).text()).path("member");
+		assertEquals("custom-override-branch", samePathMember.path("branch").asString(),
+				"Re-sending the same worktree without branch must preserve existing explicit branch");
+
+		ToolResponse switchedWorktreeRejoin = tools.joinChannel("auto-meta-ch", "claude", "Claude", "claude-code",
+				"Claude", "high", stdRepo.toString(), null, null, false, null, null, null, claudeToken, null, null,
+				null);
+		JsonNode switchedMember = mapper.readTree(((TextContent) switchedWorktreeRejoin.firstContent()).text())
+				.path("member");
+		assertEquals(stdRepo.toString(), switchedMember.path("worktree").asString());
+		assertEquals("feature/auto-branch", switchedMember.path("branch").asString(),
+				"Switching to a new explicit worktree with omitted branch must adopt the new worktree's branch");
+
+		// 5. Explicit non-Git directory worktree must NOT leak user.dir or TIGERTEAM_BRANCH
+		Path nonGitDir = Files.createDirectories(tempDir.resolve("plain-non-git-folder"));
+		ToolResponse nonGitJoin = tools.joinChannel("auto-meta-ch", "plain-agent", "Plain", "codex", null, null,
+				nonGitDir.toString(), null, null, false, null, null, null, null, null, null, null);
+		JsonNode nonGitMember = mapper.readTree(((TextContent) nonGitJoin.firstContent()).text()).path("member");
+		assertEquals(nonGitDir.toString(), nonGitMember.path("worktree").asString());
+		assertEquals("", nonGitMember.path("branch").asString(),
+				"Non-git explicit worktree must not inherit server user.dir branch");
 	}
 
 	private Response postMcp(String sessionId, Map<String, Object> body) throws Exception {

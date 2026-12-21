@@ -171,6 +171,49 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
                 <version>${surefire-plugin.version}</version>
                 <configuration>
                     <argLine>@{argLine} --enable-native-access=ALL-UNNAMED</argLine>
+                    <excludedEnvironmentVariables>
+                        <excludedEnvironmentVariable>TIGERTEAM_AUTH_TOKEN</excludedEnvironmentVariable>
+                        <excludedEnvironmentVariable>TIGERTEAM_OPERATOR_TOKEN</excludedEnvironmentVariable>
+                        <excludedEnvironmentVariable>TIGERTEAM_HUB_URL</excludedEnvironmentVariable>
+                        <excludedEnvironmentVariable>TIGERTEAM_DATA_DIR</excludedEnvironmentVariable>
+                        <excludedEnvironmentVariable>TIGERTEAM_HOST</excludedEnvironmentVariable>
+                        <excludedEnvironmentVariable>TIGERTEAM_PORT</excludedEnvironmentVariable>
+                        <excludedEnvironmentVariable>TIGERTEAM_LAN_PORT</excludedEnvironmentVariable>
+                        <excludedEnvironmentVariable>TIGERTEAM_LAN_ENABLED</excludedEnvironmentVariable>
+                        <excludedEnvironmentVariable>TIGERTEAM_STDIO_ENABLED</excludedEnvironmentVariable>
+                        <excludedEnvironmentVariable>TIGERTEAM_LOG_CONSOLE_ENABLED</excludedEnvironmentVariable>
+                        <excludedEnvironmentVariable>TIGERTEAM_CLUSTER_ENABLED</excludedEnvironmentVariable>
+                        <excludedEnvironmentVariable>TIGERTEAM_DISCOVERY_TIMEOUT_MS</excludedEnvironmentVariable>
+                        <excludedEnvironmentVariable>TIGERTEAM_HEARTBEAT_INTERVAL_SECONDS</excludedEnvironmentVariable>
+                        <excludedEnvironmentVariable>TIGERTEAM_LEASE_TIMEOUT_SECONDS</excludedEnvironmentVariable>
+                        <excludedEnvironmentVariable>TIGERTEAM_MDNS_ENABLED</excludedEnvironmentVariable>
+                        <excludedEnvironmentVariable>TIGERTEAM_MDNS_GROUP</excludedEnvironmentVariable>
+                        <excludedEnvironmentVariable>TIGERTEAM_MDNS_PORT</excludedEnvironmentVariable>
+                        <excludedEnvironmentVariable>TIGERTEAM_MDNS_ANNOUNCE_INTERVAL_SECONDS</excludedEnvironmentVariable>
+                        <excludedEnvironmentVariable>TIGERTEAM_MIRROR_MARKDOWN</excludedEnvironmentVariable>
+                        <excludedEnvironmentVariable>TIGERTEAM_ALLOW_AGENT_COORDINATOR_CLAIM</excludedEnvironmentVariable>
+                        <excludedEnvironmentVariable>TIGERTEAM_MAX_WAIT_SECONDS</excludedEnvironmentVariable>
+                        <excludedEnvironmentVariable>TIGERTEAM_HARNESS</excludedEnvironmentVariable>
+                        <excludedEnvironmentVariable>TIGERTEAM_MODEL</excludedEnvironmentVariable>
+                        <excludedEnvironmentVariable>TIGERTEAM_EFFORT</excludedEnvironmentVariable>
+                        <excludedEnvironmentVariable>TIGERTEAM_AGENT_VERSION</excludedEnvironmentVariable>
+                        <excludedEnvironmentVariable>TIGERTEAM_WORKTREE</excludedEnvironmentVariable>
+                        <excludedEnvironmentVariable>TIGERTEAM_BRANCH</excludedEnvironmentVariable>
+                        <excludedEnvironmentVariable>ANTIGRAVITY_CLI</excludedEnvironmentVariable>
+                        <excludedEnvironmentVariable>ANTIGRAVITY_AGENT</excludedEnvironmentVariable>
+                        <excludedEnvironmentVariable>AGY_VERSION</excludedEnvironmentVariable>
+                        <excludedEnvironmentVariable>AGY_MODEL</excludedEnvironmentVariable>
+                        <excludedEnvironmentVariable>AGY_EFFORT</excludedEnvironmentVariable>
+                        <excludedEnvironmentVariable>CLAUDECODE</excludedEnvironmentVariable>
+                        <excludedEnvironmentVariable>CLAUDE_CODE_ENTRYPOINT</excludedEnvironmentVariable>
+                        <excludedEnvironmentVariable>CLAUDE_CODE_VERSION</excludedEnvironmentVariable>
+                        <excludedEnvironmentVariable>CLAUDE_CODE_EFFORT_LEVEL</excludedEnvironmentVariable>
+                        <excludedEnvironmentVariable>ANTHROPIC_MODEL</excludedEnvironmentVariable>
+                        <excludedEnvironmentVariable>CODEX_SANDBOX</excludedEnvironmentVariable>
+                        <excludedEnvironmentVariable>CODEX_HOME</excludedEnvironmentVariable>
+                        <excludedEnvironmentVariable>CODEX_VERSION</excludedEnvironmentVariable>
+                        <excludedEnvironmentVariable>OPENAI_MODEL</excludedEnvironmentVariable>
+                    </excludedEnvironmentVariables>
                     <systemPropertyVariables>
                         <java.util.logging.manager>org.jboss.logmanager.LogManager</java.util.logging.manager>
                         <maven.home>${maven.home}</maven.home>
@@ -190,6 +233,49 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
                 </executions>
                 <configuration>
                     <argLine>@{argLine} --enable-native-access=ALL-UNNAMED</argLine>
+                    <excludedEnvironmentVariables>
+                        <excludedEnvironmentVariable>TIGERTEAM_AUTH_TOKEN</excludedEnvironmentVariable>
+                        <excludedEnvironmentVariable>TIGERTEAM_OPERATOR_TOKEN</excludedEnvironmentVariable>
+                        <excludedEnvironmentVariable>TIGERTEAM_HUB_URL</excludedEnvironmentVariable>
+                        <excludedEnvironmentVariable>TIGERTEAM_DATA_DIR</excludedEnvironmentVariable>
+                        <excludedEnvironmentVariable>TIGERTEAM_HOST</excludedEnvironmentVariable>
+                        <excludedEnvironmentVariable>TIGERTEAM_PORT</excludedEnvironmentVariable>
+                        <excludedEnvironmentVariable>TIGERTEAM_LAN_PORT</excludedEnvironmentVariable>
+                        <excludedEnvironmentVariable>TIGERTEAM_LAN_ENABLED</excludedEnvironmentVariable>
+                        <excludedEnvironmentVariable>TIGERTEAM_STDIO_ENABLED</excludedEnvironmentVariable>
+                        <excludedEnvironmentVariable>TIGERTEAM_LOG_CONSOLE_ENABLED</excludedEnvironmentVariable>
+                        <excludedEnvironmentVariable>TIGERTEAM_CLUSTER_ENABLED</excludedEnvironmentVariable>
+                        <excludedEnvironmentVariable>TIGERTEAM_DISCOVERY_TIMEOUT_MS</excludedEnvironmentVariable>
+                        <excludedEnvironmentVariable>TIGERTEAM_HEARTBEAT_INTERVAL_SECONDS</excludedEnvironmentVariable>
+                        <excludedEnvironmentVariable>TIGERTEAM_LEASE_TIMEOUT_SECONDS</excludedEnvironmentVariable>
+                        <excludedEnvironmentVariable>TIGERTEAM_MDNS_ENABLED</excludedEnvironmentVariable>
+                        <excludedEnvironmentVariable>TIGERTEAM_MDNS_GROUP</excludedEnvironmentVariable>
+                        <excludedEnvironmentVariable>TIGERTEAM_MDNS_PORT</excludedEnvironmentVariable>
+                        <excludedEnvironmentVariable>TIGERTEAM_MDNS_ANNOUNCE_INTERVAL_SECONDS</excludedEnvironmentVariable>
+                        <excludedEnvironmentVariable>TIGERTEAM_MIRROR_MARKDOWN</excludedEnvironmentVariable>
+                        <excludedEnvironmentVariable>TIGERTEAM_ALLOW_AGENT_COORDINATOR_CLAIM</excludedEnvironmentVariable>
+                        <excludedEnvironmentVariable>TIGERTEAM_MAX_WAIT_SECONDS</excludedEnvironmentVariable>
+                        <excludedEnvironmentVariable>TIGERTEAM_HARNESS</excludedEnvironmentVariable>
+                        <excludedEnvironmentVariable>TIGERTEAM_MODEL</excludedEnvironmentVariable>
+                        <excludedEnvironmentVariable>TIGERTEAM_EFFORT</excludedEnvironmentVariable>
+                        <excludedEnvironmentVariable>TIGERTEAM_AGENT_VERSION</excludedEnvironmentVariable>
+                        <excludedEnvironmentVariable>TIGERTEAM_WORKTREE</excludedEnvironmentVariable>
+                        <excludedEnvironmentVariable>TIGERTEAM_BRANCH</excludedEnvironmentVariable>
+                        <excludedEnvironmentVariable>ANTIGRAVITY_CLI</excludedEnvironmentVariable>
+                        <excludedEnvironmentVariable>ANTIGRAVITY_AGENT</excludedEnvironmentVariable>
+                        <excludedEnvironmentVariable>AGY_VERSION</excludedEnvironmentVariable>
+                        <excludedEnvironmentVariable>AGY_MODEL</excludedEnvironmentVariable>
+                        <excludedEnvironmentVariable>AGY_EFFORT</excludedEnvironmentVariable>
+                        <excludedEnvironmentVariable>CLAUDECODE</excludedEnvironmentVariable>
+                        <excludedEnvironmentVariable>CLAUDE_CODE_ENTRYPOINT</excludedEnvironmentVariable>
+                        <excludedEnvironmentVariable>CLAUDE_CODE_VERSION</excludedEnvironmentVariable>
+                        <excludedEnvironmentVariable>CLAUDE_CODE_EFFORT_LEVEL</excludedEnvironmentVariable>
+                        <excludedEnvironmentVariable>ANTHROPIC_MODEL</excludedEnvironmentVariable>
+                        <excludedEnvironmentVariable>CODEX_SANDBOX</excludedEnvironmentVariable>
+                        <excludedEnvironmentVariable>CODEX_HOME</excludedEnvironmentVariable>
+                        <excludedEnvironmentVariable>CODEX_VERSION</excludedEnvironmentVariable>
+                        <excludedEnvironmentVariable>OPENAI_MODEL</excludedEnvironmentVariable>
+                    </excludedEnvironmentVariables>
                     <systemPropertyVariables>
                         <java.util.logging.manager>org.jboss.logmanager.LogManager</java.util.logging.manager>
                         <maven.home>${maven.home}</maven.home>
