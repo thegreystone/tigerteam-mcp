@@ -98,8 +98,13 @@ class NativeImageSanityIT {
 							+ "\"io.modelcontextprotocol/clientCapabilities\":{}}}}");
 			String discoverResp = readResponse(stdout, 100, 10_000);
 			assertNotNull(discoverResp, "No response from native binary for server/discover");
-			assertTrue(discoverResp.contains("-32022") && !discoverResp.contains("2026-07-28"),
-					"Expected stateless 2026-07-28 to be excluded in native server/discover: " + discoverResp);
+			JsonNode discoverJson = mapper.readTree(discoverResp);
+			assertEquals(-32022, discoverJson.path("error").path("code").asInt(),
+					"Expected -32022 for stateless 2026-07-28 in native server/discover: " + discoverResp);
+			String supportedVersions = discoverJson.path("error").path("data").path("supported").toString();
+			assertTrue(supportedVersions.contains("2025-11-25") && !supportedVersions.contains("2026-07-28"),
+					"Expected stateless 2026-07-28 to be excluded from supported list in native server/discover: "
+							+ discoverResp);
 
 			// 1. MCP initialize handshake (stateful 2025-11-25) + notifications/roots/list_changed
 			sendLine(stdin,
@@ -133,13 +138,15 @@ class NativeImageSanityIT {
 			assertTrue(joinResp.contains("COORDINATOR") && joinResp.contains("PLAN.md"),
 					"Expected COORDINATOR + PLAN.md in joinChannel response: " + joinResp);
 
-			// 4. listAgents verifies Jackson 3 reflection + platform/runtime serialization
+			// 4. listAgents verifies Jackson 3 reflection + platform/runtime/version serialization
 			sendLine(stdin, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{"
 					+ "\"name\":\"listAgents\",\"arguments\":{\"channel\":\"native-smoke\"}}}");
 			String listResp = readResponse(stdout, 4, 10_000);
 			assertNotNull(listResp, "No response for listAgents");
-			assertTrue(listResp.contains("Gemini Carbon") && listResp.contains("agy"),
-					"Expected runtime metadata in listAgents response: " + listResp);
+			assertTrue(
+					listResp.contains("Gemini Carbon") && listResp.contains("agy") && listResp.contains("2025-11-25")
+							&& listResp.contains("protocolVersion"),
+					"Expected runtime and protocol metadata in listAgents response: " + listResp);
 
 			// 5. writeDocument + readDocument + mirrored Markdown on disk
 			sendLine(stdin,
@@ -254,6 +261,11 @@ class NativeImageSanityIT {
 			assertTrue(mcpHttpInit.body().contains("tigerteam-mcp-server"),
 					"Expected serverInfo from native HTTP /mcp: " + mcpHttpInit.body());
 		} finally {
+			try {
+				process.getOutputStream().close();
+			} catch (Exception ignored) {
+			}
+			process.descendants().forEach(ProcessHandle::destroyForcibly);
 			process.destroyForcibly();
 			process.waitFor();
 		}
