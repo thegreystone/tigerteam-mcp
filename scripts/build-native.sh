@@ -61,7 +61,9 @@ if [ "$SIGN_MACOS" = true ]; then
 		echo "MACOS_SIGNING_IDENTITY must be set (e.g. 'Developer ID Application: ...')" >&2
 		exit 1
 	fi
-	codesign --force --timestamp --options runtime --sign "$MACOS_SIGNING_IDENTITY" "$RUNNER"
+	codesign --force --timestamp --options runtime \
+		--entitlements "$ROOT/scripts/macos-entitlements.plist" \
+		--sign "$MACOS_SIGNING_IDENTITY" "$RUNNER"
 	codesign --verify --strict --verbose=2 "$RUNNER"
 fi
 
