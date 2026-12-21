@@ -94,9 +94,7 @@ import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
-import java.net.Inet4Address;
 import java.net.InetAddress;
-import java.net.NetworkInterface;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -115,7 +113,6 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.Enumeration;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -274,11 +271,13 @@ public class TigerTeamClusterService {
 	@org.eclipse.microprofile.config.inject.ConfigProperty(name = "quarkus.application.version", defaultValue = "")
 	String applicationVersion;
 
-	@org.eclipse.microprofile.config.inject.ConfigProperty(name = "quarkus.mcp.server.server-info.instructions")
+	@org.eclipse.microprofile.config.inject.ConfigProperty(name = "quarkus.mcp.server.server-info.instructions", defaultValue = "")
 	String workerInstructions;
 
 	private String workerLoopHint() {
-		return workerInstructions + " Maximum wait: " + config.maxWaitSeconds() + " seconds.";
+		String base = (workerInstructions == null || workerInstructions.isBlank()) ? ""
+				: (workerInstructions.trim() + " ");
+		return base + "Maximum wait: " + config.maxWaitSeconds() + " seconds.";
 	}
 
 	private final String nodeId = buildNodeId();
@@ -706,7 +705,7 @@ public class TigerTeamClusterService {
 		if (existing != null) {
 			existing.close();
 		}
-		TigerTeamMdnsService svc = new TigerTeamMdnsService(group, port, true);
+		TigerTeamMdnsService svc = new TigerTeamMdnsService(group, port, true, true);
 		svc.addPeerListener(this::onMdnsPeerEvent);
 		svc.start();
 		this.mdnsService = svc;
@@ -1468,8 +1467,15 @@ public class TigerTeamClusterService {
 			this.localBaseUrl = "http://127.0.0.1:" + boundHttp;
 		}
 		if (localLanTlsPort > 0) {
+			String configuredHost = config.lanAdvertiseHost().map(String::trim).filter(s -> !s.isEmpty()).orElse(null);
 			TigerTeamMdnsService mdns = this.mdnsService;
-			String lanHost = mdns != null ? mdns.preferredLanHostAddress() : detectPreferredLanIpv4();
+			String lanHost = configuredHost != null ? configuredHost
+					: (mdns != null ? mdns.preferredLanHostAddress() : detectPreferredLanIpv4());
+			if (configuredHost == null && TigerTeamTlsAndAuth.isLoopbackHost(lanHost)) {
+				LOG.warn(
+						"LAN TLS cluster listener is active, but no RFC 1918 site-local or link-local IPv4 interface was found; "
+								+ "advertising 127.0.0.1 (set TIGERTEAM_LAN_ADVERTISE_HOST=<ip-or-host> for Tailscale or overlay networks)");
+			}
 			this.localLanTlsUrl = "https://" + lanHost + ":" + localLanTlsPort;
 		} else {
 			this.localLanTlsUrl = "";
@@ -3565,25 +3571,7 @@ public class TigerTeamClusterService {
 	}
 
 	private static String detectPreferredLanIpv4() {
-		try {
-			Enumeration<NetworkInterface> nics = NetworkInterface.getNetworkInterfaces();
-			for (NetworkInterface nif : Collections.list(nics)) {
-				if (!nif.isUp() || nif.isLoopback()) {
-					continue;
-				}
-				String nameLower = (nif.getName() + " " + nif.getDisplayName()).toLowerCase(Locale.ROOT);
-				if (nameLower.contains("vethernet") || nameLower.contains("wsl") || nameLower.contains("docker")) {
-					continue;
-				}
-				for (InetAddress addr : Collections.list(nif.getInetAddresses())) {
-					if (addr instanceof Inet4Address ipv4 && !ipv4.isLoopbackAddress()) {
-						return ipv4.getHostAddress();
-					}
-				}
-			}
-		} catch (Exception ignored) {
-		}
-		return "127.0.0.1";
+		return TigerTeamMdnsService.selectPreferredLanIpv4();
 	}
 
 	private static String buildNodeId() {

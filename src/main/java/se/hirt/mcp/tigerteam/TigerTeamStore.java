@@ -71,6 +71,7 @@ import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.attribute.PosixFilePermission;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.sql.Connection;
@@ -176,16 +177,67 @@ public class TigerTeamStore {
 	public record StoreMutation(ChannelEvent event, boolean resourceListChanged, String updatedDocumentName) {
 	}
 
+	private static final Set<PosixFilePermission> GROUP_OR_OTHER_PERMS = Set.of(PosixFilePermission.GROUP_READ,
+			PosixFilePermission.GROUP_WRITE, PosixFilePermission.GROUP_EXECUTE, PosixFilePermission.OTHERS_READ,
+			PosixFilePermission.OTHERS_WRITE, PosixFilePermission.OTHERS_EXECUTE);
+
 	@PostConstruct
 	void init() {
 		try {
 			dataDirPath = resolveDataDirPath(config.dataDir());
+			boolean createdDataDir = !Files.exists(dataDirPath);
 			Files.createDirectories(dataDirPath);
+			if (createdDataDir || isDefaultUserDataDir(dataDirPath)) {
+				restrictDirectoryToOwnerOnly(dataDirPath);
+			} else {
+				warnIfSharedDataDirAccessibleToOthers(dataDirPath);
+			}
 			Path dbPath = dataDirPath.resolve("tigerteam.db");
 			jdbcUrl = "jdbc:sqlite:" + dbPath;
 			initSchemaWithRetry();
+			restrictSqliteFilesToOwnerOnly(dbPath);
 		} catch (IOException | SQLException e) {
 			throw new IllegalStateException("Failed to initialize TigerTeamStore in " + config.dataDir(), e);
+		}
+	}
+
+	static boolean isDefaultUserDataDir(Path dir) {
+		return dir != null && dir.toAbsolutePath().normalize().equals(resolveDataDirPath(null));
+	}
+
+	static void restrictDirectoryToOwnerOnly(Path dir) {
+		try {
+			Files.setPosixFilePermissions(dir, Set.of(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE,
+					PosixFilePermission.OWNER_EXECUTE));
+		} catch (UnsupportedOperationException | IOException ignored) {
+		}
+	}
+
+	static void restrictFileToOwnerOnly(Path file) {
+		try {
+			if (Files.exists(file)) {
+				Files.setPosixFilePermissions(file,
+						Set.of(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE));
+			}
+		} catch (UnsupportedOperationException | IOException ignored) {
+		}
+	}
+
+	static void restrictSqliteFilesToOwnerOnly(Path dbPath) {
+		restrictFileToOwnerOnly(dbPath);
+		restrictFileToOwnerOnly(Path.of(dbPath.toString() + "-wal"));
+		restrictFileToOwnerOnly(Path.of(dbPath.toString() + "-shm"));
+	}
+
+	private static void warnIfSharedDataDirAccessibleToOthers(Path dir) {
+		try {
+			Set<PosixFilePermission> perms = Files.getPosixFilePermissions(dir);
+			if (!Collections.disjoint(perms, GROUP_OR_OTHER_PERMS)) {
+				LOG.warnf(
+						"Existing custom data directory %s allows group/other access; leaving directory mode unchanged and restricting TigerTeam database/subdirectories instead",
+						dir);
+			}
+		} catch (UnsupportedOperationException | IOException ignored) {
 		}
 	}
 
@@ -2218,10 +2270,28 @@ public class TigerTeamStore {
 						throw new IllegalArgumentException("PLAN.md must always retain COORDINATOR READ_WRITE access");
 					}
 
+					Map<String, AccessLevel> effectiveGrants = null;
+					if (existing == null) {
+						effectiveGrants = new LinkedHashMap<>();
+						if (initialAgentGrants != null) {
+							for (Map.Entry<String, AccessLevel> entry : initialAgentGrants.entrySet()) {
+								if (entry.getKey() != null) {
+									effectiveGrants.put(validateAgentId(entry.getKey(), false), entry.getValue());
+								}
+							}
+						}
+						if (actorMember != null && !TigerTeamModel.PLAN_DOC.equals(docName)) {
+							AccessLevel roleAcc = actorMember.role() == ChannelRole.COORDINATOR ? coordAcc : collabAcc;
+							if (roleAcc != AccessLevel.READ_WRITE && !effectiveGrants.containsKey(actorId)) {
+								effectiveGrants.put(actorId, AccessLevel.READ_WRITE);
+							}
+						}
+					}
+
 					String now = Instant.now().toString();
 					summary = upsertDocumentInternal(conn, channel, docName,
 							existing != null ? existing.mimeType : defaultMimeTypeFor(docName), body, expectedVersion,
-							coordAcc, collabAcc, existing == null ? initialAgentGrants : null, actorId,
+							coordAcc, collabAcc, effectiveGrants, actorId,
 							nonBlankOr(changeSummary, existing == null ? "Created " + docName : "Updated " + docName),
 							now, emitted);
 					touchChannel(conn, channel, now);
@@ -4041,8 +4111,10 @@ public class TigerTeamStore {
 				throw new SecurityException("Refusing path escape in mirrored document: " + docName);
 			}
 			Files.createDirectories(dst.getParent());
+			restrictDirectoryToOwnerOnly(channelsRoot);
 			Path tmp = dst.getParent().resolve(".tmp-" + dst.getFileName() + "-" + Thread.currentThread().threadId());
 			Files.write(tmp, utf8);
+			restrictFileToOwnerOnly(tmp);
 			try {
 				Files.move(tmp, dst, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
 			} catch (AtomicMoveNotSupportedException e) {

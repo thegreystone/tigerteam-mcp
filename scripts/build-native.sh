@@ -31,10 +31,35 @@ cd "$ROOT"
 if [ -n "${GRAALVM_HOME:-}" ] && [ -x "$GRAALVM_HOME/bin/native-image" ]; then
 	export JAVA_HOME="$GRAALVM_HOME"
 	export PATH="$GRAALVM_HOME/bin:$PATH"
+elif [ -n "${JAVA_HOME:-}" ] && [ -x "$JAVA_HOME/bin/native-image" ]; then
+	export GRAALVM_HOME="$JAVA_HOME"
+	export PATH="$JAVA_HOME/bin:$PATH"
 fi
 
 if ! command -v native-image >/dev/null 2>&1; then
-	echo "native-image not found on PATH (set GRAALVM_HOME to a GraalVM 25 installation)" >&2
+	echo "native-image not found on PATH (set GRAALVM_HOME or JAVA_HOME to a GraalVM CE 25.4+ installation; see docs/DEVELOPMENT.md)" >&2
+	exit 1
+fi
+
+if ! NI_VERSION_OUTPUT="$(native-image --version 2>&1)"; then
+	printf '%s\n' "$NI_VERSION_OUTPUT" >&2
+	echo "native-image --version failed; verify your GraalVM CE 25.4+ installation (see docs/DEVELOPMENT.md)" >&2
+	exit 1
+fi
+echo "$NI_VERSION_OUTPUT"
+NI_RE_LINE="$({ printf '%s\n' "$NI_VERSION_OUTPUT" | grep -i 'Runtime Environment' || true; } | head -n 1 | sed 's/(build.*$//')"
+if [ -z "$NI_RE_LINE" ]; then
+	NI_RE_LINE="$(printf '%s\n' "$NI_VERSION_OUTPUT" | head -n 1)"
+fi
+NI_VER="$(printf '%s\n' "$NI_RE_LINE" | sed -nE 's/^[^0-9]*([0-9]+\.[0-9]+).*/\1/p')"
+if [ -z "$NI_VER" ]; then
+	echo "Could not parse GraalVM version from 'native-image --version' output; expected GraalVM CE 25.4+ (see docs/DEVELOPMENT.md)" >&2
+	exit 1
+fi
+NI_MAJOR="${NI_VER%%.*}"
+NI_MINOR="${NI_VER#*.}"
+if [ "$NI_MAJOR" -lt 25 ] || { [ "$NI_MAJOR" -eq 25 ] && [ "$NI_MINOR" -lt 4 ]; }; then
+	echo "Unsupported GraalVM version ($NI_VER): Quarkus 4.0.2.1 requires GraalVM CE for JDK 25.4+ (e.g. 25.6.5.1-graalce); see docs/DEVELOPMENT.md" >&2
 	exit 1
 fi
 

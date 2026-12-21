@@ -78,6 +78,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 @QuarkusTest
@@ -337,7 +338,7 @@ class TigerTeamMdnsAndFailoverTest {
 		primaryHttp.listen().toCompletionStage().toCompletableFuture().get();
 		int primaryPort = primaryHttp.actualPort();
 
-		try (TigerTeamMdnsService primaryMdns = new TigerTeamMdnsService("224.0.0.251", testMdnsPort, true)) {
+		try (TigerTeamMdnsService primaryMdns = new TigerTeamMdnsService("224.0.0.251", testMdnsPort, true, true)) {
 			primaryMdns.start();
 			primaryMdns.setAdvertisedHub(new AdvertisedHub(primaryNodeId, "linux-box", "https", primaryPort, 5L, 3L,
 					"Linux", "x86_64", false));
@@ -572,6 +573,84 @@ class TigerTeamMdnsAndFailoverTest {
 		assertEquals("Gemini Carbon", PlatformInfo.resolveModel(null, Map.of("TIGERTEAM_MODEL", "Gemini Carbon")));
 		assertEquals("high", PlatformInfo.resolveEffort(null, Map.of("TIGERTEAM_EFFORT", "HIGH")));
 		assertEquals("Gemini Carbon, high, agy", PlatformInfo.formatRuntimeLabel("Gemini Carbon", "high", "agy"));
+	}
+
+	@Test
+	void lanInterfaceAndAddressClassifierExcludesPublicWanPrefersSiteLocalAndHandlesLinuxLoopback() throws Exception {
+		// 1. Linux loopback without IFF_MULTICAST is accepted when includeLoopback or loopbackOnly is true
+		assertTrue(TigerTeamMdnsService.isEligibleInterface(true, false, true, true, false));
+		assertTrue(TigerTeamMdnsService.isEligibleInterface(true, false, true, false, true));
+		assertFalse(TigerTeamMdnsService.isEligibleInterface(true, false, true, false, false));
+		assertFalse(TigerTeamMdnsService.isEligibleInterface(true, false, false, true, false));
+		assertFalse(TigerTeamMdnsService.isEligibleInterface(false, true, true, true, true));
+
+		// 2. Public WAN and CGNAT IPv4 addresses are never eligible for LAN mDNS or preferred LAN URL
+		assertEquals(-1, TigerTeamMdnsService.classifyLanOrLoopbackIpv4((Inet4Address) InetAddress.getByName("8.8.8.8"),
+				false, false));
+		assertEquals(-1, TigerTeamMdnsService
+				.classifyLanOrLoopbackIpv4((Inet4Address) InetAddress.getByName("203.0.113.42"), false, false));
+		assertEquals(-1, TigerTeamMdnsService
+				.classifyLanOrLoopbackIpv4((Inet4Address) InetAddress.getByName("100.64.0.5"), false, true));
+
+		// 3. RFC 1918 site-local ranks ahead of 169.254/16 link-local, and real NICs rank ahead of virtual NICs
+		assertEquals(1, TigerTeamMdnsService
+				.classifyLanOrLoopbackIpv4((Inet4Address) InetAddress.getByName("192.168.1.1"), false, false));
+		assertEquals(1, TigerTeamMdnsService
+				.classifyLanOrLoopbackIpv4((Inet4Address) InetAddress.getByName("10.0.0.12"), false, false));
+		assertEquals(1, TigerTeamMdnsService
+				.classifyLanOrLoopbackIpv4((Inet4Address) InetAddress.getByName("172.20.4.5"), false, false));
+		assertEquals(2, TigerTeamMdnsService
+				.classifyLanOrLoopbackIpv4((Inet4Address) InetAddress.getByName("169.254.10.20"), false, false));
+		assertEquals(3, TigerTeamMdnsService
+				.classifyLanOrLoopbackIpv4((Inet4Address) InetAddress.getByName("172.17.0.1"), false, true));
+		assertEquals(4, TigerTeamMdnsService
+				.classifyLanOrLoopbackIpv4((Inet4Address) InetAddress.getByName("169.254.10.20"), false, true));
+		assertEquals(5, TigerTeamMdnsService
+				.classifyLanOrLoopbackIpv4((Inet4Address) InetAddress.getByName("127.0.0.1"), true, false));
+		// Loopback interface and 127/8 address must agree; mismatches (VIP on lo or 127/8 alias on physical NIC) are rejected
+		assertEquals(-1, TigerTeamMdnsService
+				.classifyLanOrLoopbackIpv4((Inet4Address) InetAddress.getByName("203.0.113.42"), true, false));
+		assertEquals(-1, TigerTeamMdnsService
+				.classifyLanOrLoopbackIpv4((Inet4Address) InetAddress.getByName("100.64.0.5"), true, false));
+		assertEquals(-1, TigerTeamMdnsService
+				.classifyLanOrLoopbackIpv4((Inet4Address) InetAddress.getByName("192.168.1.1"), true, false));
+		assertEquals(-1, TigerTeamMdnsService
+				.classifyLanOrLoopbackIpv4((Inet4Address) InetAddress.getByName("127.0.0.1"), false, false));
+
+		// 4. Multi-address NIC skips public WAN and prefers RFC 1918 site-local over link-local; loopback ignores non-127 aliases in any order
+		var best = TigerTeamMdnsService.selectBestIpv4ForInterface(List.of(InetAddress.getByName("203.0.113.5"),
+				InetAddress.getByName("169.254.1.2"), InetAddress.getByName("192.168.1.1")), false, false);
+		assertNotNull(best);
+		assertEquals("192.168.1.1", best.ipv4().getHostAddress());
+		assertEquals(1, best.priority());
+		assertNull(TigerTeamMdnsService.selectBestIpv4ForInterface(List.of(InetAddress.getByName("203.0.113.5")), false,
+				false));
+		assertNull(TigerTeamMdnsService.selectBestIpv4ForInterface(List.of(InetAddress.getByName("100.64.0.5")), true,
+				false));
+		assertNull(TigerTeamMdnsService.selectBestIpv4ForInterface(List.of(InetAddress.getByName("127.0.0.1")), false,
+				false));
+		var loopA = TigerTeamMdnsService.selectBestIpv4ForInterface(
+				List.of(InetAddress.getByName("203.0.113.42"), InetAddress.getByName("127.0.0.1")), true, false);
+		assertNotNull(loopA);
+		assertEquals("127.0.0.1", loopA.ipv4().getHostAddress());
+		assertEquals(5, loopA.priority());
+		var loopB = TigerTeamMdnsService.selectBestIpv4ForInterface(
+				List.of(InetAddress.getByName("127.0.0.1"), InetAddress.getByName("203.0.113.42")), true, false);
+		assertNotNull(loopB);
+		assertEquals("127.0.0.1", loopB.ipv4().getHostAddress());
+		assertEquals(5, loopB.priority());
+
+		// 5. Unified virtual/bridge/container/VPN NIC detection across Windows, Linux, and macOS
+		for (String virt : List.of("docker0", "br-8a3f1c", "veth42ab", "virbr0", "podman0", "cni0", "flannel.1",
+				"cali9f2", "lxcbr0", "lxdbr0", "tailscale0", "wg0", "vmnet8", "vboxnet0", "utun0", "bridge0",
+				"bridge100", "vmenet0")) {
+			assertTrue(TigerTeamMdnsService.isVirtualInterfaceName(virt, virt), "Expected virtual: " + virt);
+		}
+		assertTrue(TigerTeamMdnsService.isVirtualInterfaceName("eth4", "Hyper-V Virtual Ethernet Adapter"));
+		assertTrue(TigerTeamMdnsService.isVirtualInterfaceName("eth5", "vEthernet (WSL)"));
+		for (String real : List.of("enp2s0f0", "eth0", "eno1", "wlan0", "en0")) {
+			assertFalse(TigerTeamMdnsService.isVirtualInterfaceName(real, real), "Expected physical: " + real);
+		}
 	}
 
 	private Response signedLoopbackClusterPost(String path, Object payload) {

@@ -36,7 +36,7 @@ When the user reassigns the coordinator (via `setCoordinator` in any shell when 
 Effective permission for caller `A` on document `D` is evaluated in order:
 1. Localhost Operator Console (`operator`, direct loopback or `TIGERTEAM_OPERATOR_TOKEN`) → `READ_WRITE`.
 2. `D == "PLAN.md"` and `A.role == COORDINATOR` → `READ_WRITE`.
-3. Explicit per-agent override in `D.acl.agentOverrides[A.agentId]` (`NONE`, `READ`, or `READ_WRITE`) → that override.
+3. Explicit per-agent override in `D.acl.agentOverrides[A.agentId]` (`NONE`, `READ`, or `READ_WRITE`) → that override. *(When a member creates a new non-`PLAN.md` document whose role access is not already `READ_WRITE`, the server automatically records `<creator>=READ_WRITE` unless `agentPermissions` explicitly overrides the creator's entry.)*
 4. Role default (`D.acl.coordinatorAccess` or `D.acl.collaboratorAccess`).
 
 ### Optimistic Locking (`expectedVersion`) & Revisions

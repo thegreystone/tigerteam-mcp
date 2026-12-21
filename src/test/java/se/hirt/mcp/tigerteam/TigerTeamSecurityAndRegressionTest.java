@@ -72,6 +72,8 @@ import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.PosixFileAttributeView;
+import java.nio.file.attribute.PosixFilePermission;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -79,6 +81,7 @@ import java.util.Base64;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
@@ -1423,6 +1426,73 @@ class TigerTeamSecurityAndRegressionTest {
 		}
 	}
 
+	@Test
+	void dataDirOwnerPermissionsAndCreatorReadWriteDefaultWorkCleanly(
+		@TempDir
+		Path tempDir) throws Exception {
+		Path storeDir = tempDir.resolve("restricted-data-dir");
+		TigerTeamStore isolated = newIsolatedStore(storeDir);
+
+		PosixFileAttributeView dirPosix = Files.getFileAttributeView(storeDir, PosixFileAttributeView.class);
+		if (dirPosix != null) {
+			assertEquals(Set.of(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE,
+					PosixFilePermission.OWNER_EXECUTE), Files.getPosixFilePermissions(storeDir));
+			assertEquals(Set.of(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE),
+					Files.getPosixFilePermissions(storeDir.resolve("tigerteam.db")));
+		}
+
+		Path preExistingSharedDir = tempDir.resolve("existing-shared-dir");
+		Files.createDirectories(preExistingSharedDir);
+		if (dirPosix != null) {
+			Set<PosixFilePermission> sharedPerms = Set.of(PosixFilePermission.OWNER_READ,
+					PosixFilePermission.OWNER_WRITE, PosixFilePermission.OWNER_EXECUTE, PosixFilePermission.GROUP_READ,
+					PosixFilePermission.GROUP_EXECUTE);
+			Files.setPosixFilePermissions(preExistingSharedDir, sharedPerms);
+			newIsolatedStore(preExistingSharedDir, true).joinChannel("shared-dir-ch", "coord", "Coordinator", "agy",
+					null, null, "COORDINATOR", false, null);
+			assertEquals(sharedPerms, Files.getPosixFilePermissions(preExistingSharedDir),
+					"Pre-existing custom dataDir must not have its group permissions clobbered");
+			assertEquals(Set.of(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE),
+					Files.getPosixFilePermissions(preExistingSharedDir.resolve("tigerteam.db")));
+			assertEquals(
+					Set.of(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE,
+							PosixFilePermission.OWNER_EXECUTE),
+					Files.getPosixFilePermissions(preExistingSharedDir.resolve("channels")));
+		}
+
+		isolated.joinChannel("acl-defaults", "coord", "Coordinator", "agy", null, null, "COORDINATOR", false, null);
+		isolated.joinChannel("acl-defaults", "collab1", "Collab 1", "claude-code", null, null, null, false, null);
+		isolated.joinChannel("acl-defaults", "collab2", "Collab 2", "codex", null, null, null, false, null);
+
+		// Collaborator creates a review doc with default ACL (collaboratorAccess=READ) -> creator automatically gets READ_WRITE
+		DocumentSummary created = isolated.writeDocument("acl-defaults", "reviews/collab1.md", "collab1", "v1 review",
+				0L, "Initial review", null, null, null);
+		assertEquals(AccessLevel.READ_WRITE, created.callerAccess());
+		assertEquals(AccessLevel.READ_WRITE, created.acl().agentOverrides().get("collab1"));
+
+		// Creator can update v2 without needing coordinator intervention, while sibling collaborator remains READ-only
+		DocumentSummary updated = isolated.writeDocument("acl-defaults", "reviews/collab1.md", "collab1", "v2 review",
+				1L, "Round 2 review", null, null, null);
+		assertEquals(2L, updated.version());
+		assertEquals(AccessLevel.READ,
+				isolated.readDocument("acl-defaults", "reviews/collab1.md", "collab2", null).summary().callerAccess());
+		assertThrows(SecurityException.class, () -> isolated.writeDocument("acl-defaults", "reviews/collab1.md",
+				"collab2", "unauthorized", 2L, "nope", null, null, null));
+
+		// Explicit caller override for the creator is respected verbatim
+		DocumentSummary selfReadOnly = isolated.writeDocument("acl-defaults", "reviews/frozen.md", "collab1",
+				"immutable v1", 0L, "Freeze on create", null, null, Map.of("collab1", AccessLevel.READ));
+		assertEquals(AccessLevel.READ, selfReadOnly.callerAccess());
+		assertThrows(SecurityException.class, () -> isolated.writeDocument("acl-defaults", "reviews/frozen.md",
+				"collab1", "v2 blocked", 1L, "blocked", null, null, null));
+
+		// Coordinator creating a doc where coordinatorAccess is already READ_WRITE gets no redundant per-agent override
+		DocumentSummary coordDoc = isolated.writeDocument("acl-defaults", "reviews/coord.md", "coord", "coord note", 0L,
+				"Coord doc", null, null, null);
+		assertEquals(AccessLevel.READ_WRITE, coordDoc.callerAccess());
+		assertFalse(coordDoc.acl().agentOverrides().containsKey("coord"));
+	}
+
 	private TigerTeamStore newIsolatedStore(Path dir) {
 		return newIsolatedStore(dir, false);
 	}
@@ -1486,6 +1556,11 @@ class TigerTeamSecurityAndRegressionTest {
 			@Override
 			public int lanPort() {
 				return 0;
+			}
+
+			@Override
+			public Optional<String> lanAdvertiseHost() {
+				return Optional.empty();
 			}
 
 			@Override

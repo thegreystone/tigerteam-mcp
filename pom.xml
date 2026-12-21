@@ -179,6 +179,7 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
                         <excludedEnvironmentVariable>TIGERTEAM_HOST</excludedEnvironmentVariable>
                         <excludedEnvironmentVariable>TIGERTEAM_PORT</excludedEnvironmentVariable>
                         <excludedEnvironmentVariable>TIGERTEAM_LAN_PORT</excludedEnvironmentVariable>
+                        <excludedEnvironmentVariable>TIGERTEAM_LAN_ADVERTISE_HOST</excludedEnvironmentVariable>
                         <excludedEnvironmentVariable>TIGERTEAM_LAN_ENABLED</excludedEnvironmentVariable>
                         <excludedEnvironmentVariable>TIGERTEAM_STDIO_ENABLED</excludedEnvironmentVariable>
                         <excludedEnvironmentVariable>TIGERTEAM_LOG_CONSOLE_ENABLED</excludedEnvironmentVariable>
@@ -244,6 +245,7 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
                         <excludedEnvironmentVariable>TIGERTEAM_HOST</excludedEnvironmentVariable>
                         <excludedEnvironmentVariable>TIGERTEAM_PORT</excludedEnvironmentVariable>
                         <excludedEnvironmentVariable>TIGERTEAM_LAN_PORT</excludedEnvironmentVariable>
+                        <excludedEnvironmentVariable>TIGERTEAM_LAN_ADVERTISE_HOST</excludedEnvironmentVariable>
                         <excludedEnvironmentVariable>TIGERTEAM_LAN_ENABLED</excludedEnvironmentVariable>
                         <excludedEnvironmentVariable>TIGERTEAM_STDIO_ENABLED</excludedEnvironmentVariable>
                         <excludedEnvironmentVariable>TIGERTEAM_LOG_CONSOLE_ENABLED</excludedEnvironmentVariable>

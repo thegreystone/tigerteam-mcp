@@ -132,6 +132,7 @@ public final class TigerTeamMdnsService implements AutoCloseable {
 	private final InetAddress multicastGroup;
 	private final int port;
 	private final boolean includeLoopback;
+	private final boolean loopbackOnly;
 	private final List<BoundInterface> sockets = new ArrayList<>();
 	private final List<Thread> receiverThreads = new ArrayList<>();
 	private final Map<String, DiscoveredPeer> peersByNodeId = new ConcurrentHashMap<>();
@@ -143,9 +144,15 @@ public final class TigerTeamMdnsService implements AutoCloseable {
 	private volatile AdvertisedHub advertisedHub;
 
 	public TigerTeamMdnsService(String groupAddress, int port, boolean includeLoopback) throws IOException {
+		this(groupAddress, port, includeLoopback, false);
+	}
+
+	TigerTeamMdnsService(String groupAddress, int port, boolean includeLoopback, boolean loopbackOnly)
+			throws IOException {
 		this.multicastGroup = InetAddress.getByName(groupAddress);
 		this.port = port;
-		this.includeLoopback = includeLoopback;
+		this.includeLoopback = includeLoopback || loopbackOnly;
+		this.loopbackOnly = loopbackOnly;
 	}
 
 	public void addPeerListener(Consumer<DiscoveredPeer> listener) {
@@ -156,7 +163,7 @@ public final class TigerTeamMdnsService implements AutoCloseable {
 		if (running) {
 			return;
 		}
-		List<NicAddress> nics = discoverEligibleInterfaces(includeLoopback);
+		List<NicAddress> nics = discoverEligibleInterfaces(includeLoopback, loopbackOnly);
 		if (nics.isEmpty()) {
 			LOG.warn("No multicast-capable IPv4 network interfaces found for mDNS");
 			return;
@@ -719,46 +726,142 @@ public final class TigerTeamMdnsService implements AutoCloseable {
 		}
 	}
 
-	private static List<NicAddress> discoverEligibleInterfaces(boolean includeLoopback) throws IOException {
-		List<NicAddress> realLan = new ArrayList<>();
-		List<NicAddress> virtualLan = new ArrayList<>();
+	record ClassifiedIpv4(Inet4Address ipv4, int priority) {
+	}
+
+	static boolean isEligibleInterface(
+		boolean isUp, boolean supportsMulticast, boolean isLoopback, boolean includeLoopback, boolean loopbackOnly) {
+		if (!isUp) {
+			return false;
+		}
+		if (loopbackOnly) {
+			return isLoopback;
+		}
+		if (isLoopback && !includeLoopback) {
+			return false;
+		}
+		return supportsMulticast || (isLoopback && includeLoopback);
+	}
+
+	static boolean isVirtualInterfaceName(String ifaceName, String displayName) {
+		String n = ifaceName == null ? "" : ifaceName.trim().toLowerCase(Locale.ROOT);
+		String combined = (n + " " + (displayName == null ? "" : displayName)).toLowerCase(Locale.ROOT);
+		if (combined.contains("vethernet") || combined.contains("wsl") || combined.contains("docker")
+				|| combined.contains("hyper-v") || combined.contains("vbox") || combined.contains("vmware")
+				|| combined.contains("podman") || combined.contains("flannel") || combined.contains("tailscale")
+				|| combined.contains("virbr") || combined.contains("lxcbr") || combined.contains("lxdbr")) {
+			return true;
+		}
+		return n.startsWith("br-") || n.startsWith("veth") || n.startsWith("virbr") || n.startsWith("podman")
+				|| n.startsWith("cni") || n.startsWith("flannel") || n.startsWith("cali") || n.startsWith("lxcbr")
+				|| n.startsWith("lxdbr") || n.startsWith("tailscale") || n.startsWith("wg") || n.startsWith("vmnet")
+				|| n.startsWith("utun") || n.startsWith("bridge") || n.startsWith("vmenet");
+	}
+
+	static int classifyLanOrLoopbackIpv4(Inet4Address ipv4, boolean isLoopbackInterface, boolean looksVirtual) {
+		if (ipv4 == null || ipv4.isAnyLocalAddress() || ipv4.isMulticastAddress()) {
+			return -1;
+		}
+		if (isLoopbackInterface || ipv4.isLoopbackAddress()) {
+			return (isLoopbackInterface && ipv4.isLoopbackAddress()) ? 5 : -1;
+		}
+		if (ipv4.isSiteLocalAddress()) {
+			return looksVirtual ? 3 : 1;
+		}
+		if (ipv4.isLinkLocalAddress()) {
+			return looksVirtual ? 4 : 2;
+		}
+		// Exclude public WAN and non-LAN addresses from mDNS and LAN URL advertisement.
+		return -1;
+	}
+
+	static ClassifiedIpv4 selectBestIpv4ForInterface(
+		Iterable<InetAddress> addresses, boolean isLoopbackInterface, boolean looksVirtual) {
+		ClassifiedIpv4 best = null;
+		for (InetAddress addr : addresses) {
+			if (addr instanceof Inet4Address ipv4) {
+				int priority = classifyLanOrLoopbackIpv4(ipv4, isLoopbackInterface, looksVirtual);
+				if (priority > 0 && (best == null || priority < best.priority())) {
+					best = new ClassifiedIpv4(ipv4, priority);
+					if (priority == 1) {
+						break;
+					}
+				}
+			}
+		}
+		return best;
+	}
+
+	static String selectPreferredLanIpv4() {
+		try {
+			ClassifiedIpv4 best = null;
+			Enumeration<NetworkInterface> ifaces = NetworkInterface.getNetworkInterfaces();
+			if (ifaces == null) {
+				return "127.0.0.1";
+			}
+			for (NetworkInterface nif : Collections.list(ifaces)) {
+				try {
+					if (!nif.isUp() || nif.isLoopback()) {
+						continue;
+					}
+					boolean looksVirtual = isVirtualInterfaceName(nif.getName(), nif.getDisplayName());
+					ClassifiedIpv4 cand = selectBestIpv4ForInterface(Collections.list(nif.getInetAddresses()), false,
+							looksVirtual);
+					if (cand != null && cand.priority() < 5 && (best == null || cand.priority() < best.priority())) {
+						best = cand;
+						if (best.priority() == 1) {
+							break;
+						}
+					}
+				} catch (IOException ignored) {
+				}
+			}
+			if (best != null) {
+				return best.ipv4().getHostAddress();
+			}
+		} catch (Exception ignored) {
+		}
+		return "127.0.0.1";
+	}
+
+	private static List<NicAddress> discoverEligibleInterfaces(boolean includeLoopback, boolean loopbackOnly)
+			throws IOException {
+		List<NicAddress> lanCandidates = new ArrayList<>();
 		List<NicAddress> loopback = new ArrayList<>();
 
 		Enumeration<NetworkInterface> ifaces = NetworkInterface.getNetworkInterfaces();
+		if (ifaces == null) {
+			return List.of();
+		}
 		for (NetworkInterface nif : Collections.list(ifaces)) {
 			try {
-				if (!nif.isUp() || !nif.supportsMulticast()) {
-					continue;
-				}
 				boolean isLoop = nif.isLoopback();
-				if (isLoop && !includeLoopback) {
+				if (!nif.isUp()) {
 					continue;
 				}
-				String displayLower = (nif.getName() + " " + nif.getDisplayName()).toLowerCase(Locale.ROOT);
-				boolean looksVirtual = displayLower.contains("vethernet") || displayLower.contains("wsl")
-						|| displayLower.contains("docker") || displayLower.contains("hyper-v")
-						|| displayLower.contains("vbox") || displayLower.contains("vmware");
-
-				for (InetAddress addr : Collections.list(nif.getInetAddresses())) {
-					if (addr instanceof Inet4Address ipv4) {
-						if (isLoop || ipv4.isLoopbackAddress()) {
-							loopback.add(new NicAddress(nif, ipv4, 3));
-						} else if (looksVirtual) {
-							virtualLan.add(new NicAddress(nif, ipv4, 2));
-						} else {
-							realLan.add(new NicAddress(nif, ipv4, 1));
-						}
-						break;
-					}
+				boolean looksVirtual = isVirtualInterfaceName(nif.getName(), nif.getDisplayName());
+				ClassifiedIpv4 chosen = selectBestIpv4ForInterface(Collections.list(nif.getInetAddresses()), isLoop,
+						looksVirtual);
+				if (chosen == null) {
+					continue;
+				}
+				if (chosen.priority() == 5) {
+					loopback.add(new NicAddress(nif, chosen.ipv4(), 5));
+				} else if (isEligibleInterface(nif.isUp(), nif.supportsMulticast(), isLoop, includeLoopback,
+						loopbackOnly)) {
+					lanCandidates.add(new NicAddress(nif, chosen.ipv4(), chosen.priority()));
 				}
 			} catch (IOException ignored) {
 			}
 		}
 
-		List<NicAddress> ordered = new ArrayList<>(realLan.size() + virtualLan.size() + loopback.size());
-		ordered.addAll(realLan);
-		ordered.addAll(virtualLan);
-		if (includeLoopback || ordered.isEmpty()) {
+		if (loopbackOnly) {
+			return List.copyOf(loopback);
+		}
+		lanCandidates.sort((a, b) -> Integer.compare(a.priority(), b.priority()));
+		List<NicAddress> ordered = new ArrayList<>(lanCandidates.size() + loopback.size());
+		ordered.addAll(lanCandidates);
+		if (isEligibleInterface(true, false, true, includeLoopback, false) || ordered.isEmpty()) {
 			ordered.addAll(loopback);
 		}
 		return ordered;

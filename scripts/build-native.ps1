@@ -49,6 +49,22 @@ if (-not $vcvars) {
 }
 
 # ── 2. Locate GraalVM 25 ─────────────────────────────────────────────────────
+function Test-GraalVersion254([string] $HomeDir) {
+    $niCmd = Join-Path $HomeDir 'bin\native-image.cmd'
+    if (-not (Test-Path $niCmd)) { return $false }
+    $out = & $niCmd --version 2>&1
+    if ($LASTEXITCODE -ne 0) { return $false }
+    $re = ($out | Where-Object { $_ -match 'Runtime Environment' } | Select-Object -First 1)
+    if (-not $re) { $re = ($out | Select-Object -First 1) }
+    $prefix = ($re -replace '\(build.*$', '')
+    if ($prefix -match '^[^0-9]*([0-9]+)\.([0-9]+)') {
+        $maj = [int]$Matches[1]
+        $min = [int]$Matches[2]
+        return (($maj -gt 25) -or (($maj -eq 25) -and ($min -ge 4)))
+    }
+    return $false
+}
+
 $graalPath = $null
 if ($GraalHome) {
     if (-not (Test-Path (Join-Path $GraalHome 'bin\native-image.cmd'))) {
@@ -57,18 +73,25 @@ if ($GraalHome) {
     }
     $graalPath = $GraalHome
 }
-if (-not $graalPath -and (Test-Path 'C:\Java\JDKs')) {
-    $graal = Get-ChildItem 'C:\Java\JDKs' -Directory -Filter 'graalvm-jdk-25*' -ErrorAction SilentlyContinue |
-        Sort-Object Name -Descending |
-        Select-Object -First 1
-    if ($graal) { $graalPath = $graal.FullName }
-}
 if (-not $graalPath -and $env:GRAALVM_HOME -and (Test-Path (Join-Path $env:GRAALVM_HOME 'bin\native-image.cmd'))) {
     $graalPath = $env:GRAALVM_HOME
 }
+if (-not $graalPath -and $env:JAVA_HOME -and (Test-Path (Join-Path $env:JAVA_HOME 'bin\native-image.cmd'))) {
+    $graalPath = $env:JAVA_HOME
+}
+if (-not $graalPath -and (Test-Path 'C:\Java\JDKs')) {
+    $candidates = @(Get-ChildItem 'C:\Java\JDKs' -Directory -Filter 'graal*25*' -ErrorAction SilentlyContinue |
+        Sort-Object Name -Descending)
+    $preferred = $candidates | Where-Object { Test-GraalVersion254 $_.FullName } | Select-Object -First 1
+    if ($preferred) {
+        $graalPath = $preferred.FullName
+    } elseif ($candidates.Count -gt 0) {
+        $graalPath = $candidates[0].FullName
+    }
+}
 if (-not $graalPath) {
-    Write-Host "No GraalVM 25 install found (checked -GraalHome, C:\Java\JDKs\graalvm-jdk-25*, and `$env:GRAALVM_HOME)." -ForegroundColor Red
-    Write-Host "Install GraalVM for JDK 25 and extract under C:\Java\JDKs\ or set GRAALVM_HOME." -ForegroundColor Yellow
+    Write-Host "No GraalVM 25.4+ install found (checked -GraalHome, C:\Java\JDKs\graal*25*, `$env:GRAALVM_HOME, and `$env:JAVA_HOME)." -ForegroundColor Red
+    Write-Host "Install GraalVM Community Edition for JDK 25 (25.4+, e.g. 25.6.5.1) under C:\Java\JDKs\ or set GRAALVM_HOME; see docs\DEVELOPMENT.md." -ForegroundColor Yellow
     exit 1
 }
 Write-Host "Found GraalVM at $graalPath"
@@ -86,7 +109,27 @@ $env:GRAALVM_HOME = $graalPath
 $env:PATH         = "$graalPath\bin;$env:PATH"
 
 & "$graalPath\bin\java.exe" -version
-& "$graalPath\bin\native-image.cmd" --version
+$niOut = & "$graalPath\bin\native-image.cmd" --version 2>&1
+$niExit = $LASTEXITCODE
+$niOut | ForEach-Object { Write-Host $_ }
+if ($niExit -ne 0) {
+    Write-Host "native-image.cmd --version failed (exit $niExit) under '$graalPath'." -ForegroundColor Red
+    exit $niExit
+}
+$reLine = ($niOut | Where-Object { $_ -match 'Runtime Environment' } | Select-Object -First 1)
+if (-not $reLine) { $reLine = ($niOut | Select-Object -First 1) }
+$rePrefix = ($reLine -replace '\(build.*$', '')
+if ($rePrefix -match '^[^0-9]*([0-9]+)\.([0-9]+)') {
+    $niMajor = [int]$Matches[1]
+    $niMinor = [int]$Matches[2]
+    if (($niMajor -lt 25) -or (($niMajor -eq 25) -and ($niMinor -lt 4))) {
+        Write-Host "Unsupported GraalVM version ($niMajor.$niMinor): Quarkus 4.0.2.1 requires GraalVM CE for JDK 25.4+ (e.g. 25.6.5.1); see docs\DEVELOPMENT.md." -ForegroundColor Red
+        exit 1
+    }
+} else {
+    Write-Host "Could not parse GraalVM version from 'native-image.cmd --version' output under '$graalPath'; expected GraalVM CE 25.4+ (see docs\DEVELOPMENT.md)." -ForegroundColor Red
+    exit 1
+}
 
 # ── 3. Build GraalVM Native Image ────────────────────────────────────────────
 [xml]$pom = Get-Content 'pom.xml'

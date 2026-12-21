@@ -75,7 +75,7 @@ import java.util.Set;
  */
 @ApplicationScoped
 public class TigerTeamTools {
-	private static final String EVENT_HELP = " Only global seq is a cursor. A positive channelSeq or lastChannelSeq counts events in one channel. Zero means empty or unknown on a legacy Hub. To fetch a full body, call pollEvents(channel, afterSeq=event.seq-1, limit=1) with default options.";
+	private static final String EVENT_HELP = " Only global seq is a cursor. A positive channelSeq or lastChannelSeq counts events in one channel. Zero means empty or unknown (for example on a legacy Hub). To fetch a full body, call pollEvents(channel, afterSeq=event.seq-1, limit=1) with default options.";
 
 	@Inject
 	TigerTeamClusterService cluster;
@@ -604,7 +604,7 @@ public class TigerTeamTools {
 		String coordinatorAccess,
 		@ToolArg(description = "Initial COLLABORATOR role access when creating a new doc: 'READ_WRITE', 'READ', or 'NONE' (default 'READ')", required = false)
 		String collaboratorAccess,
-		@ToolArg(description = "Initial per-agent overrides when creating a new doc, as comma-separated 'agentId=READ_WRITE,other=READ,third=NONE'", required = false)
+		@ToolArg(description = "Initial per-agent overrides when creating a new doc, as comma-separated 'agentId=READ_WRITE,other=READ,third=NONE' (creators of non-PLAN.md docs automatically receive READ_WRITE when their role access is not READ_WRITE unless explicitly overridden here)", required = false)
 		String agentPermissions,
 		@ToolArg(description = "Writer agentId (optional if bound via joinChannel)", required = false)
 		String agentId, McpConnection connection) {

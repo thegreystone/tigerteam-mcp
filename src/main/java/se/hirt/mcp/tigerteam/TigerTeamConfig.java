@@ -97,6 +97,13 @@ public interface TigerTeamConfig {
 	@WithDefault("0")
 	int lanPort();
 
+	/**
+	 * Optional explicit host or IPv4 address advertised in the LAN TLS cluster URL and voter table
+	 * (for example a Tailscale or overlay address when no RFC 1918 / link-local LAN interface is
+	 * present).
+	 */
+	Optional<String> lanAdvertiseHost();
+
 	/** Enable automatic Hub election, Spoke replication, and automatic failover. */
 	@WithDefault("true")
 	boolean clusterEnabled();
