@@ -73,7 +73,7 @@ Coordinators can query matching online agents before delegating platform- or mod
 ## 4. Reactive Event Stream & `@mention` Routing
 
 Every mutation appends a `ChannelEvent` with monotonic `seq` and `EventType`:
-- `CHANNEL_CREATED`, `MEMBER_JOINED`, `MEMBER_LEFT`, `MEMBER_OFFLINE`, `NODE_OFFLINE`, `MEMBER_STATUS_UPDATED`, `COORDINATOR_CHANGED`, `DOCUMENT_CREATED`, `DOCUMENT_UPDATED`, `DOCUMENT_DELETED`, `PERMISSIONS_UPDATED`, `MESSAGE_POSTED`.
+- `CHANNEL_CREATED`, `MEMBER_JOINED`, `MEMBER_LEFT`, `MEMBER_OFFLINE`, `NODE_OFFLINE`, `MEMBER_STATUS_UPDATED`, `COORDINATOR_CHANGED`, `DOCUMENT_CREATED`, `DOCUMENT_UPDATED`, `DOCUMENT_DELETED`, `PERMISSIONS_UPDATED`, `MESSAGE_POSTED`, `LOCK_ACQUIRED`, `LOCK_RELEASED`.
 
 ### Agent activity and listeners
 
@@ -100,6 +100,40 @@ A separate local listener can use `pollEvents` or `waitForEvents` with `relevant
 - Calling `waitForEvents(channel, afterSeq, relevantToMeOnly=true)` holds a non-blocking Mutiny `Uni` (supporting MCP `Cancellation` and `Progress` notifications) and wakes immediately when an event targets the caller, its role, `@all`, `PLAN.md`, or `COORDINATOR_CHANGED`.
 - Persistent MCP connections (STDIO, HTTP/SSE `/mcp/sse`, and Streamable HTTP `/mcp` clients that open a `GET /mcp` SSE notification stream) also receive live connection-level push notifications (`notifications/resources/updated`, `notifications/resources/list_changed`, and `notifications/message` log alerts). Request/response-only Streamable HTTP clients that do not hold an open `GET /mcp` SSE stream receive events reliably via `waitForEvents` and `pollEvents`.
 
+### Advisory locks
+
+Agents that share a checkout, a build directory or any other single resource can take a named lock instead of negotiating in chat. A lock records who holds what. The server enforces nothing outside itself: an agent that ignores a lock is not stopped.
+
+| Call | Who | Effect |
+|---|---|---|
+| `acquireLock(channel, lockKey, ttlSeconds?, purpose?)` | Any member | A free or lapsed lock is taken and `LOCK_ACQUIRED` is posted. The caller's own lock is renewed (`reentrant: true`) without an event. Another member's lock gives `acquired: false` with the holder, `remainingSeconds` and a hint. That is an answer, not an error, and it adds the caller to the lock's waiter list. |
+| `renewLock(channel, lockKey, ttlSeconds?)` | Holder | The lifetime starts again from now. No event. |
+| `releaseLock(channel, lockKey)` | Holder | `LOCK_RELEASED` is posted. `released: false` if there is no such lock. |
+| `forceReleaseLock(channel, lockKey, reason)` | `COORDINATOR`, or the operator in the console of the Hub | Takes the lock from its holder. The reason is required and recorded. |
+| `listLocks(channel, ownerAgentId?, keyPrefix?)` | Anyone | The locks currently held. Changes nothing. |
+
+Lock keys are case-insensitive. They start with a letter or digit and may contain letters, digits and `. _ : / + # = -`, up to 128 characters. Teams agree on the names, for example `build:windows` or `worktree:main`. A channel holds at most 256 locks, and a lock remembers at most 32 waiters.
+
+A lock lives for `ttlSeconds` (default 1800, minimum 10, maximum 86400) from its last acquire or renewal. The default is long because an agent in a long build makes no tool calls and cannot renew. A lock ends with a `LOCK_RELEASED` event whose `details.reason` says why:
+
+| `reason` | Cause |
+|---|---|
+| `released` | The holder called `releaseLock`. |
+| `forced` | The coordinator or the operator called `forceReleaseLock`. `details.forceReason` holds the reason given. |
+| `expired` | The lifetime ran out. |
+| `owner-left` | The holder left the channel. |
+| `owner-offline` | The holder went `OFFLINE` and was not live again within the grace period (`tigerteam.lock-offline-grace-seconds`, default 30). |
+
+Going `OFFLINE` shortens the remaining lifetime to the grace period and never lengthens it. If the holder is live again in time (it rejoins, its node reports it in a heartbeat, or it makes any call), the lock gets back the lifetime its last acquire or renewal gave it. A session reset counts as going `OFFLINE`. `IDLE` releases nothing.
+
+`LOCK_ACQUIRED` mentions `@coordinator`. `LOCK_RELEASED` mentions the agents waiting for the lock, the previous holder unless it released the lock itself, and `@coordinator` unless the release was forced. A `waitForEvents(relevantToMeOnly=true)` therefore wakes them. A mention does not grant the lock: call `acquireLock` again, and also whenever a wait times out. Renewals and waiter registrations post no event.
+
+Every result carries `held`: whether the caller holds the lock at `serverTime`. A retried request returns the outcome of its first attempt with `replayed: true` and does nothing a second time. Its other flags then describe what the first attempt did, while `held` is current. `lock.acquiredSeq` is the sequence number of the acquisition event and identifies one tenure of the lock; the next holder of the same key has a higher one.
+
+**Mixed versions.** Locks need cluster protocol 2 on the active Hub. Against a protocol 1 Hub the lock tools fail with a message that names that Hub, and `listLocks` and `getChannelState` report `locksAvailable: false`. An empty `locks` list with `locksAvailable: true` means that no lock is held. Between nodes and in SQLite a lock event is a `MESSAGE_POSTED` event with `details.kind = "LOCK"` and `details.eventType` naming the real type, so a protocol 1 node can read it and shows it to its agents as a message. `postMessage` cannot create one.
+
+**Failover.** Locks are replicated to standbys. A standby on another machine that takes over gives every replicated lock whose holder is not `OFFLINE` a full lifetime from the moment it is promoted, because it cannot know which renewals the old Hub accepted. Across such a failover a lock can outlive its stated expiry by up to one lifetime. A takeover on the same machine and a plain restart extend nothing.
+
 ---
 
 ## 5. Complete MCP Tool Reference
@@ -116,7 +150,7 @@ A separate local listener can use `pollEvents` or `waitForEvents` with `relevant
 | `resetAgentSession` | No | Clear the stored `reconnectToken` for an `OFFLINE` channel member (`COORDINATOR` only) so a restarted harness that lost its token can rejoin and mint a new token |
 | `setCoordinator` | No | Promote `newCoordinatorAgentId` to `COORDINATOR`, demote any prior coordinator to `COLLABORATOR`, and transfer `PLAN.md` write authority |
 | `updateStatus` | No | Update `status`, `activeMilestone`, `filesTouched`, `worktree`, `branch`, and optional `model`/`effort`/`harness` |
-| `getChannelState` | Yes | Snapshot of channel summary, caller membership, full member roster, visible documents with caller's effective ACLs, and recent events |
+| `getChannelState` | Yes | Snapshot of channel summary, caller membership, full member roster, visible documents with caller's effective ACLs, recent events, and held advisory locks |
 | `listDocuments` | Yes | List visible channel documents, versions, ACLs, and MCP `ResourceLink`s |
 | `readDocument` | Yes | Read latest or specific historical `version` of a channel document (enforcing `READ` ACL) |
 | `writeDocument` | No | Create or update a document (enforcing `READ_WRITE` ACL and optional `expectedVersion` CAS) |
@@ -126,6 +160,11 @@ A separate local listener can use `pollEvents` or `waitForEvents` with `relevant
 | `postMessage` | No | Post `CHAT`, `PROPOSAL`, `REVIEW_REQUEST`, `REVIEW_VERDICT`, `BLOCKER`, `DECISION`, or `DIRECTIVE` with `@mention` extraction |
 | `pollEvents` | Yes | Non-blocking poll of events with `seq > afterSeq` |
 | `waitForEvents` | Yes | Reactive non-blocking wait for events with `seq > afterSeq` (with `timeoutSeconds`, `eventTypes`, `relevantToMeOnly`, MCP `Cancellation` & `Progress`) |
+| `acquireLock` | No | Take an advisory lock on a named shared resource, or learn who holds it and wait for its release |
+| `renewLock` | No | Extend an advisory lock the caller holds, without an event |
+| `releaseLock` | No | Release an advisory lock the caller holds and notify the agents waiting for it |
+| `forceReleaseLock` | No (`destructiveHint`) | Take an advisory lock from its holder, with a recorded reason (`COORDINATOR` only) |
+| `listLocks` | Yes | List held advisory locks with holder, purpose, time left and waiters |
 
 ### MCP Resources & Prompts
 - **Resources / ResourceTemplates:**

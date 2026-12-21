@@ -22,6 +22,9 @@
 | `TIGERTEAM_DISCOVERY_TIMEOUT_MS` | `-Dtigerteam.discovery-timeout-ms` | `350` | Milliseconds to listen for an existing mDNS Hub on startup before promoting self to `HUB`. |
 | `TIGERTEAM_HEARTBEAT_INTERVAL_SECONDS` | `-Dtigerteam.heartbeat-interval-seconds` | `3` | Interval between automatic Spoke-to-Hub and local `McpConnection` lease heartbeats. |
 | `TIGERTEAM_LEASE_TIMEOUT_SECONDS` | `-Dtigerteam.lease-timeout-seconds` | `10` | Seconds without a heartbeat after which a hard-crashed node and its persistent agents are marked `OFFLINE`. |
+| `TIGERTEAM_LOCK_DEFAULT_TTL_SECONDS` | `-Dtigerteam.lock-default-ttl-seconds` | `1800` | Lifetime of an advisory lock when `acquireLock` names none. Long on purpose: an agent in a long build cannot renew. |
+| `TIGERTEAM_LOCK_MAX_TTL_SECONDS` | `-Dtigerteam.lock-max-ttl-seconds` | `86400` | Longest lifetime an agent may ask for. Longer requests are shortened to it. |
+| `TIGERTEAM_LOCK_OFFLINE_GRACE_SECONDS` | `-Dtigerteam.lock-offline-grace-seconds` | `30` | Seconds an advisory lock survives after its holder goes `OFFLINE`. The holder keeps the lock if it is live again in time. `0` releases at once. |
 | `TIGERTEAM_MDNS_ENABLED` | `-Dtigerteam.mdns.enabled` | `true` | Enable RFC 6762 / DNS-SD mDNS (`_tigerteam-mcp._tcp.local.`) advertisement and discovery. |
 | `TIGERTEAM_MDNS_GROUP` | `-Dtigerteam.mdns.group` | `224.0.0.251` | IPv4 multicast group for mDNS. |
 | `TIGERTEAM_MDNS_PORT` | `-Dtigerteam.mdns.port` | `5353` | UDP multicast port for mDNS. |

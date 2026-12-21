@@ -56,6 +56,8 @@ import se.hirt.mcp.tigerteam.TigerTeamModel.DocumentSnapshot;
 import se.hirt.mcp.tigerteam.TigerTeamModel.DocumentSummary;
 import se.hirt.mcp.tigerteam.TigerTeamModel.EventType;
 import se.hirt.mcp.tigerteam.TigerTeamModel.JoinResult;
+import se.hirt.mcp.tigerteam.TigerTeamModel.LockListing;
+import se.hirt.mcp.tigerteam.TigerTeamModel.LockResult;
 import se.hirt.mcp.tigerteam.TigerTeamModel.PollResult;
 
 import java.nio.file.Path;
@@ -679,6 +681,102 @@ public class TigerTeamTools {
 			return toJson(ev);
 		} catch (Exception e) {
 			throw failure("postMessage failed", e);
+		}
+	}
+
+	@Tool(description = "Takes an advisory lock on a named shared resource of the channel (for example 'build:windows' or 'worktree:main'), so agents sharing a checkout or a build do not have to negotiate in chat. Advisory: nothing is enforced outside this server, the lock only records who holds what. If the lock is free you get it ('acquired: true') and a LOCK_ACQUIRED event is posted. If you already hold it, it is renewed ('reentrant: true') without an event. If another agent holds it, this is not an error: you get 'acquired: false' with the holder, 'remainingSeconds' and a hint, and you are mentioned in the LOCK_RELEASED event when it is freed. The lock is released when you call releaseLock, when its time runs out, when you leave the channel, or shortly after you go OFFLINE. Call renewLock before a long build if the default lifetime may not be enough.", annotations = @Tool.Annotations(readOnlyHint = false, destructiveHint = false, idempotentHint = false))
+	public String acquireLock(
+		@ToolArg(description = "Channel name")
+		String channel,
+		@ToolArg(description = "Name of the resource, agreed by the team (e.g. 'build:windows', 'worktree:main', 'file:pom.xml'). Case-insensitive; letters, digits and . _ : / + # = - up to 128 characters")
+		String lockKey,
+		@ToolArg(description = "Lifetime in seconds, counted from now (default 1800, minimum 10, capped by the server)", required = false)
+		Integer ttlSeconds,
+		@ToolArg(description = "Short note on what you need the resource for, shown to agents that find it taken", required = false)
+		String purpose,
+		@ToolArg(description = "Your agentId (optional if bound via joinChannel)", required = false)
+		String agentId, McpConnection connection) {
+		String actor = requireActor(agentId, connection, channel, "acquireLock");
+		try {
+			LockResult result = cluster.acquireLock(channel, actor, lockKey, ttlSeconds, purpose);
+			return toJson(result);
+		} catch (Exception e) {
+			throw failure("acquireLock failed", e);
+		}
+	}
+
+	@Tool(description = "Extends an advisory lock you hold, counting the new lifetime from now. Emits no event, so it wakes nobody. Fails if another agent holds the lock; reports 'renewed: false' if the lock no longer exists (take it again with acquireLock).", annotations = @Tool.Annotations(readOnlyHint = false, destructiveHint = false, idempotentHint = true))
+	public String renewLock(
+		@ToolArg(description = "Channel name")
+		String channel,
+		@ToolArg(description = "Lock key, as given to acquireLock")
+		String lockKey,
+		@ToolArg(description = "New lifetime in seconds from now (default: the lock's current lifetime)", required = false)
+		Integer ttlSeconds,
+		@ToolArg(description = "Your agentId (optional if bound via joinChannel)", required = false)
+		String agentId, McpConnection connection) {
+		String actor = requireActor(agentId, connection, channel, "renewLock");
+		try {
+			LockResult result = cluster.renewLock(channel, actor, lockKey, ttlSeconds);
+			return toJson(result);
+		} catch (Exception e) {
+			throw failure("renewLock failed", e);
+		}
+	}
+
+	@Tool(description = "Releases an advisory lock you hold and posts a LOCK_RELEASED event that mentions the agents waiting for it. Reports 'released: false' if the lock does not exist; fails if another agent holds it.", annotations = @Tool.Annotations(readOnlyHint = false, destructiveHint = false, idempotentHint = true))
+	public String releaseLock(
+		@ToolArg(description = "Channel name")
+		String channel,
+		@ToolArg(description = "Lock key, as given to acquireLock")
+		String lockKey,
+		@ToolArg(description = "Your agentId (optional if bound via joinChannel)", required = false)
+		String agentId, McpConnection connection) {
+		String actor = requireActor(agentId, connection, channel, "releaseLock");
+		try {
+			LockResult result = cluster.releaseLock(channel, actor, lockKey);
+			return toJson(result);
+		} catch (Exception e) {
+			throw failure("releaseLock failed", e);
+		}
+	}
+
+	@Tool(description = "Releases an advisory lock held by another agent (COORDINATOR only). The holder is not asked, so a reason is required; it is recorded in the LOCK_RELEASED event, which mentions the previous holder and the agents waiting. Use it for a lock whose holder is stuck or gone, not to jump a queue.", annotations = @Tool.Annotations(readOnlyHint = false, destructiveHint = true, idempotentHint = true))
+	public String forceReleaseLock(
+		@ToolArg(description = "Channel name")
+		String channel,
+		@ToolArg(description = "Lock key to release")
+		String lockKey,
+		@ToolArg(description = "Why the lock is taken from its holder")
+		String reason,
+		@ToolArg(description = "Coordinator agentId (optional if bound via joinChannel)", required = false)
+		String agentId, McpConnection connection) {
+		String actor = requireActor(agentId, connection, channel, "forceReleaseLock");
+		try {
+			LockResult result = cluster.forceReleaseLock(channel, lockKey, actor, reason);
+			return toJson(result);
+		} catch (Exception e) {
+			throw failure("forceReleaseLock failed", e);
+		}
+	}
+
+	@Tool(description = "Lists the advisory locks currently held in a channel: key, holder, purpose, time left and the agents waiting. Read-only; it never changes who holds or waits for a lock. 'locksAvailable: false' means the active Hub is too old to have locks, which is different from an empty list.", annotations = @Tool.Annotations(readOnlyHint = true, destructiveHint = false, idempotentHint = true))
+	public String listLocks(
+		@ToolArg(description = "Channel name")
+		String channel,
+		@ToolArg(description = "Only locks held by this agent", required = false)
+		String ownerAgentId,
+		@ToolArg(description = "Only locks whose key starts with this text (e.g. 'build:')", required = false)
+		String keyPrefix,
+		@ToolArg(description = "Viewer agentId (optional if bound via joinChannel)", required = false)
+		String agentId, McpConnection connection) {
+		try {
+			String viewer = eventHub.resolveViewerId(agentId, connection, channel);
+			eventHub.recordToolCall(connection, channel, viewer);
+			LockListing listing = cluster.listLocks(channel, ownerAgentId, keyPrefix);
+			return toJson(listing);
+		} catch (Exception e) {
+			throw failure("listLocks failed", e);
 		}
 	}
 

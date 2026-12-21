@@ -126,6 +126,9 @@ class NativeImageSanityIT {
 					toolsResp.contains("\"joinChannel\"") && toolsResp.contains("\"listAgents\"")
 							&& toolsResp.contains("\"writeDocument\"") && toolsResp.contains("\"postMessage\""),
 					"Expected core tools in: " + toolsResp);
+			assertTrue(toolsResp.contains("\"acquireLock\"") && toolsResp.contains("\"renewLock\"")
+					&& toolsResp.contains("\"releaseLock\"") && toolsResp.contains("\"forceReleaseLock\"")
+					&& toolsResp.contains("\"listLocks\""), "Expected advisory lock tools in: " + toolsResp);
 
 			// 3. joinChannel + SQLite WAL + model/effort/harness + auto OS/arch
 			sendLine(stdin,
@@ -187,6 +190,42 @@ class NativeImageSanityIT {
 			assertNotNull(pollResp, "No response for pollEvents");
 			assertTrue(pollResp.contains("MESSAGE_POSTED") && pollResp.contains("Native smoke wave ready"),
 					"Expected MESSAGE_POSTED in pollEvents response: " + pollResp);
+
+			// 6b. Advisory locks: lock records through native reflection, the lock table, typed lock events
+			sendLine(stdin,
+					"{\"jsonrpc\":\"2.0\",\"id\":20,\"method\":\"tools/call\",\"params\":{"
+							+ "\"name\":\"acquireLock\",\"arguments\":{\"channel\":\"native-smoke\","
+							+ "\"lockKey\":\"Build:Native\",\"ttlSeconds\":120,\"purpose\":\"native sanity\"}}}");
+			JsonNode acquired = toolJson(readResponse(stdout, 20, 10_000), "acquireLock");
+			assertTrue(acquired.path("acquired").asBoolean(false) && acquired.path("held").asBoolean(false),
+					"Expected the lock to be taken: " + acquired);
+			assertEquals("build:native", acquired.path("lock").path("lockKey").asString(""));
+			assertEquals("gemini", acquired.path("lock").path("ownerAgentId").asString(""));
+			assertEquals(120L, acquired.path("lock").path("ttlSeconds").asLong());
+
+			sendLine(stdin, "{\"jsonrpc\":\"2.0\",\"id\":21,\"method\":\"tools/call\",\"params\":{"
+					+ "\"name\":\"listLocks\",\"arguments\":{\"channel\":\"native-smoke\"}}}");
+			JsonNode listed = toolJson(readResponse(stdout, 21, 10_000), "listLocks");
+			assertTrue(listed.path("locksAvailable").asBoolean(false), "Expected locksAvailable: " + listed);
+			assertEquals(1, listed.path("locks").size(), "Expected one held lock: " + listed);
+
+			sendLine(stdin,
+					"{\"jsonrpc\":\"2.0\",\"id\":22,\"method\":\"tools/call\",\"params\":{"
+							+ "\"name\":\"releaseLock\",\"arguments\":{\"channel\":\"native-smoke\","
+							+ "\"lockKey\":\"build:native\"}}}");
+			JsonNode released = toolJson(readResponse(stdout, 22, 10_000), "releaseLock");
+			assertTrue(released.path("released").asBoolean(false), "Expected the lock to be released: " + released);
+
+			sendLine(stdin,
+					"{\"jsonrpc\":\"2.0\",\"id\":23,\"method\":\"tools/call\",\"params\":{"
+							+ "\"name\":\"pollEvents\",\"arguments\":{\"channel\":\"native-smoke\",\"afterSeq\":0,"
+							+ "\"eventTypes\":\"LOCK_ACQUIRED,LOCK_RELEASED\"}}}");
+			String lockPollResp = readResponse(stdout, 23, 10_000);
+			assertNotNull(lockPollResp, "No response for pollEvents with lock event types");
+			assertTrue(
+					lockPollResp.contains("LOCK_ACQUIRED") && lockPollResp.contains("LOCK_RELEASED")
+							&& !lockPollResp.contains("Native smoke wave ready"),
+					"Expected only the two lock events, under their own types: " + lockPollResp);
 
 			// 7. MCP resources (state, events, PLAN.md, and %2F-encoded nested status/gemini.md)
 			sendLine(stdin, "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"resources/read\",\"params\":{"
@@ -271,6 +310,16 @@ class NativeImageSanityIT {
 			process.destroyForcibly();
 			process.waitFor();
 		}
+	}
+
+	/**
+	 * The JSON a tool returned as its text content. Fails if the call returned an error or nothing.
+	 */
+	private JsonNode toolJson(String response, String tool) {
+		assertNotNull(response, "No response for " + tool);
+		JsonNode result = mapper.readTree(response).path("result");
+		assertFalse(result.path("isError").asBoolean(false), tool + " returned error: " + response);
+		return mapper.readTree(result.path("content").path(0).path("text").asString(""));
 	}
 
 	private static void sendLine(OutputStream stdin, String json) throws Exception {

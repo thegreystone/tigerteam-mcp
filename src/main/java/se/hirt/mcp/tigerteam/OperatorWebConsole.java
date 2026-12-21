@@ -186,6 +186,20 @@ public class OperatorWebConsole {
 			});
 		});
 
+		router.post("/api/channels/:channel/locks/force-release").handler(bodyHandler).handler(ctx -> {
+			if (!authorizeOperator(ctx, true)) {
+				return;
+			}
+			runBlocking(ctx, () -> {
+				requireLocalHubForOperatorWrite();
+				String channel = ctx.pathParam("channel");
+				Map<String, Object> body = parseBody(ctx);
+				var released = store.forceReleaseLock(channel, str(body.get("lockKey")), TigerTeamModel.OPERATOR_ACTOR,
+						str(body.get("reason")));
+				writeJson(ctx, 200, released);
+			});
+		});
+
 		router.get("/api/channels/:channel/docs").handler(ctx -> {
 			if (!authorizeOperator(ctx, false)) {
 				return;
@@ -485,6 +499,8 @@ public class OperatorWebConsole {
 			  </div>
 			  <h3>Agents &amp; Roles</h3>
 			  <div id="memberList" class="muted">No channel selected.</div>
+			  <h3 style="margin-top:14px">Advisory Locks</h3>
+			  <div id="lockList" class="muted">No channel selected.</div>
 			  <h3 style="margin-top:14px">Channel Documents &amp; ACLs</h3>
 			  <div id="docList" style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px"></div>
 			  <div id="docMeta" class="muted" style="margin-bottom:6px"></div>
@@ -633,6 +649,15 @@ public class OperatorWebConsole {
 			    state.members.forEach(m => membersEl.appendChild(renderMemberCard(m)));
 			  }
 
+			  const locksEl = document.getElementById('lockList');
+			  locksEl.replaceChildren();
+			  const locks = state.locks || [];
+			  if (!locks.length) {
+			    locksEl.appendChild(makeEl('div', 'muted', 'No locks held.'));
+			  } else {
+			    locks.forEach(l => locksEl.appendChild(renderLockCard(l)));
+			  }
+
 			  const docsEl = document.getElementById('docList');
 			  docsEl.replaceChildren();
 			  const currentExistsRemotely = state.documents.some(d => d.name === currentDoc);
@@ -739,6 +764,39 @@ public class OperatorWebConsole {
 			    card.appendChild(makeEl('div', 'muted', 'Files: ' + m.filesTouched));
 			  }
 			  return card;
+			}
+
+			function renderLockCard(l) {
+			  const card = makeEl('div', 'card');
+			  const topRow = makeEl('div', 'row');
+			  const left = makeEl('div');
+			  left.appendChild(makeEl('strong', null, l.lockKey));
+			  left.appendChild(makeEl('span', 'muted', ' held by ' + l.ownerAgentId
+			    + (l.ownerNodeId ? ' @ ' + l.ownerNodeId : '')));
+			  topRow.appendChild(left);
+			  const btn = makeEl('button', null, 'Force Release');
+			  btn.type = 'button';
+			  btn.addEventListener('click', () => forceReleaseLock(l.lockKey, l.ownerAgentId));
+			  topRow.appendChild(btn);
+			  card.appendChild(topRow);
+			  const until = l.expiresAt ? new Date(l.expiresAt).toLocaleTimeString() : 'unknown';
+			  card.appendChild(makeEl('div', 'muted', 'Until ' + until + ' · taken ' + (l.acquiredAt || 'unknown')
+			    + (l.purpose ? ' · ' + l.purpose : '')));
+			  if (l.waiters && l.waiters.length) {
+			    card.appendChild(makeEl('div', 'muted', 'Waiting: ' + l.waiters.join(', ')));
+			  }
+			  return card;
+			}
+
+			async function forceReleaseLock(lockKey, ownerAgentId) {
+			  if (!currentChannel) return;
+			  const reason = prompt('Take lock "' + lockKey + '" from ' + ownerAgentId + '? Give a reason:');
+			  if (!reason || !reason.trim()) return;
+			  await api(`/api/channels/${encodeURIComponent(currentChannel)}/locks/force-release`, {
+			    method: 'POST',
+			    body: JSON.stringify({ lockKey, reason: reason.trim() })
+			  });
+			  await selectChannel(currentChannel, true);
 			}
 
 			async function openDoc(name, forceOverwrite) {
@@ -850,7 +908,7 @@ public class OperatorWebConsole {
 			  const div = makeEl('div', 'ev');
 			  div.appendChild(makeEl('div', 'muted', `#${ev.seq} · ${ev.type} · ${ev.createdAt}`));
 			  div.appendChild(makeEl('div', null, ev.summary || ''));
-			  if (ev.details && ev.details.body) {
+			  if (ev.details && ev.details.body && ev.details.body !== ev.summary) {
 			    const bodyDiv = makeEl('div', null, ev.details.body);
 			    bodyDiv.style.marginTop = '4px';
 			    bodyDiv.style.whiteSpace = 'pre-wrap';

@@ -1403,6 +1403,21 @@ class TigerTeamSecurityAndRegressionTest {
 			}
 
 			@Override
+			public int lockDefaultTtlSeconds() {
+				return 1800;
+			}
+
+			@Override
+			public int lockMaxTtlSeconds() {
+				return 86400;
+			}
+
+			@Override
+			public int lockOfflineGraceSeconds() {
+				return 30;
+			}
+
+			@Override
 			public Mdns mdns() {
 				return new Mdns() {
 					@Override

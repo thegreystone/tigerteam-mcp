@@ -162,12 +162,36 @@ public final class TigerTeamModel {
 		DOCUMENT_UPDATED,
 		DOCUMENT_DELETED,
 		PERMISSIONS_UPDATED,
-		MESSAGE_POSTED;
+		MESSAGE_POSTED,
+		LOCK_ACQUIRED,
+		LOCK_RELEASED;
 
 		public static EventType parse(String raw) {
 			return EventType.valueOf(raw.trim().toUpperCase(Locale.ROOT).replace('-', '_'));
 		}
+
+		/** True for the event types that protocol 1 nodes do not know. */
+		public boolean isLockEvent() {
+			return this == LOCK_ACQUIRED || this == LOCK_RELEASED;
+		}
+
+		/**
+		 * The name written to SQLite and to every cluster payload. A protocol 1 node fails on an
+		 * unknown name, so lock events leave this process as {@code MESSAGE_POSTED} and are
+		 * recognised again by {@link ChannelEvent}.
+		 */
+		public String storageName() {
+			return isLockEvent() ? MESSAGE_POSTED.name() : name();
+		}
 	}
+
+	/**
+	 * {@code details.kind} of a lock event. Never a {@link MessageKind}, so no message can claim
+	 * it.
+	 */
+	public static final String LOCK_EVENT_KIND = "LOCK";
+	/** {@code details} key that names the real type of a lock event. */
+	public static final String LOCK_EVENT_TYPE_KEY = "eventType";
 
 	@RegisterForReflection
 	public enum MessageKind {
@@ -363,11 +387,85 @@ public final class TigerTeamModel {
 	@RegisterForReflection
 	public record ChannelEvent(long seq, String channel, EventType type, String actorId, String targetId,
 			String summary, Map<String, Object> details, List<String> mentions, String createdAt) {
+
+		public ChannelEvent {
+			// A lock event is stored and sent as MESSAGE_POSTED. Restore its type wherever one is built: SQLite
+			// rows, snapshots and RPC results all pass through here. Compare against the two literals only.
+			if (type == EventType.MESSAGE_POSTED && details != null && LOCK_EVENT_KIND.equals(details.get("kind"))) {
+				Object marker = details.get(LOCK_EVENT_TYPE_KEY);
+				if ("LOCK_ACQUIRED".equals(marker)) {
+					type = EventType.LOCK_ACQUIRED;
+				} else if ("LOCK_RELEASED".equals(marker)) {
+					type = EventType.LOCK_RELEASED;
+				}
+			}
+		}
+	}
+
+	/**
+	 * An advisory lock as seen at {@code serverTime} of the answer that carries it.
+	 * {@code acquiredSeq} is the sequence number of the acquisition event and identifies this
+	 * generation of the lock: a later holder of the same key has a higher one.
+	 */
+	@RegisterForReflection
+	public record ChannelLock(String channel, String lockKey, String ownerAgentId, String ownerNodeId, String purpose,
+			long acquiredSeq, String acquiredAt, String renewedAt, long ttlSeconds, String expiresAt,
+			long remainingSeconds, List<String> waiters) {
+
+		public ChannelLock {
+			ownerNodeId = ownerNodeId == null ? "" : ownerNodeId;
+			purpose = purpose == null ? "" : purpose;
+			waiters = waiters == null ? List.of() : List.copyOf(waiters);
+		}
+	}
+
+	/**
+	 * Outcome of a lock call. {@code lock} is the lock the call ended on: the caller's own after a
+	 * successful acquire or renew, the current holder's after a refused acquire, the released lock
+	 * after a release, or null if there is none. {@code replayed} marks the recorded outcome of an
+	 * earlier identical request: the other flags then say what that request did, not what is true
+	 * now. {@code held} is always current: whether the caller holds the lock as of
+	 * {@code serverTime}.
+	 */
+	@RegisterForReflection
+	public record LockResult(boolean acquired, boolean reentrant, boolean renewed, boolean released, boolean replayed,
+			boolean held, ChannelLock lock, String serverTime, String hint) {
+
+		public LockResult {
+			serverTime = serverTime == null ? "" : serverTime;
+			hint = hint == null ? "" : hint;
+		}
+	}
+
+	/**
+	 * Answer to {@code listLocks}. {@code locksAvailable} is false when the active Hub runs cluster
+	 * protocol 1 and therefore has no locks at all, which is not the same as an empty list.
+	 */
+	@RegisterForReflection
+	public record LockListing(List<ChannelLock> locks, boolean locksAvailable, String serverTime, String note) {
+
+		public LockListing {
+			locks = locks == null ? List.of() : List.copyOf(locks);
+			serverTime = serverTime == null ? "" : serverTime;
+			note = note == null ? "" : note;
+		}
 	}
 
 	@RegisterForReflection
 	public record ChannelState(ChannelSummary channel, ChannelMember caller, List<ChannelMember> members,
-			List<DocumentSummary> documents, List<ChannelEvent> recentEvents) {
+			List<DocumentSummary> documents, List<ChannelEvent> recentEvents, List<ChannelLock> locks,
+			Boolean locksAvailable) {
+
+		public ChannelState {
+			locks = locks == null ? List.of() : List.copyOf(locks);
+			// Absent when a protocol 1 Hub built the state: that Hub has no locks, so say so.
+			locksAvailable = Boolean.TRUE.equals(locksAvailable);
+		}
+
+		public ChannelState(ChannelSummary channel, ChannelMember caller, List<ChannelMember> members,
+				List<DocumentSummary> documents, List<ChannelEvent> recentEvents) {
+			this(channel, caller, members, documents, recentEvents, List.of(), false);
+		}
 	}
 
 	@RegisterForReflection
@@ -457,11 +555,23 @@ public final class TigerTeamModel {
 			String clusterId, String hubStorageInstanceId, List<ReplicatedChannelDump> channels,
 			List<ChannelMember> members, Map<String, String> memberTokenHashes, List<ReplicatedDocumentDump> documents,
 			List<ChannelEvent> events, List<ClusterVoter> voters, List<ProcessedRequestRecord> processedRequests,
-			int protocolVersion, int minProtocolVersion) {
+			int protocolVersion, int minProtocolVersion, List<ChannelLock> locks) {
 
 		public ClusterSnapshot {
 			protocolVersion = normalizeProtocolVersion(protocolVersion);
 			minProtocolVersion = normalizeProtocolVersion(minProtocolVersion);
+			// Absent in a protocol 1 snapshot: that Hub has no locks.
+			locks = locks == null ? List.of() : List.copyOf(locks);
+		}
+
+		public ClusterSnapshot(String hubNodeId, long hubEpoch, long globalLastSeq, String hubDataDir, String clusterId,
+				String hubStorageInstanceId, List<ReplicatedChannelDump> channels, List<ChannelMember> members,
+				Map<String, String> memberTokenHashes, List<ReplicatedDocumentDump> documents,
+				List<ChannelEvent> events, List<ClusterVoter> voters, List<ProcessedRequestRecord> processedRequests,
+				int protocolVersion, int minProtocolVersion) {
+			this(hubNodeId, hubEpoch, globalLastSeq, hubDataDir, clusterId, hubStorageInstanceId, channels, members,
+					memberTokenHashes, documents, events, voters, processedRequests, protocolVersion,
+					minProtocolVersion, List.of());
 		}
 
 		public ClusterSnapshot(String hubNodeId, long hubEpoch, long globalLastSeq, String hubDataDir, String clusterId,

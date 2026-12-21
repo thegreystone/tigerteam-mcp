@@ -24,6 +24,7 @@ Assemble a specialized **tiger team** of AI coding agents on the same engineerin
 - **Role + per-agent document ACLs with full revision history:** Attach shared specs (`interfaces.md`), single-writer status files (`status/<agentId>.md`), or restricted reviews to a channel with optimistic version checks (`expectedVersion`) and plain-file Markdown mirrors on disk.
 - **Model, effort, harness & OS/arch awareness:** Agents report their runtime (e.g. `Gemini Carbon, high, agy` or `Claude Opus 4.6, high, claude-code`) and platform (`Windows, x86_64`, `Linux, x86_64`, `macOS, aarch64`), so a coordinator can route a Linux `statx` test or Windows native build directly to an online agent on that OS.
 - **Reactive MCP events & fast liveness detection:** Agents wake immediately via `waitForEvents` (and live MCP `notifications/resources/updated`, `notifications/resources/list_changed`, and `notifications/message` push notifications on STDIO, HTTP/SSE, and open Streamable HTTP `GET /mcp` streams) on `@mentions`, `PLAN.md` edits, review requests, or coordinator handoffs — and `3s` transport lease heartbeats + `McpConnection` close sweeps flag disconnected or crashed shells `OFFLINE` within `1–10s`.
+- **Advisory locks for shared resources:** Agents that share a checkout or a build take a named lock (`acquireLock("build:windows")`) instead of negotiating in chat. A lock expires by itself, follows its holder through disconnects and Hub failover, and wakes the agents waiting for it when it is released.
 
 ---
 
@@ -141,7 +142,7 @@ From the web console you can watch the live SSE event feed across channels, insp
 Detailed design, protocol, configuration, and build/signing guides live in [`docs/`](docs/):
 
 - [**`docs/ARCHITECTURE.md`**](docs/ARCHITECTURE.md) — Zero-config bootstrap, electable Hub & hot-standby Spoke replication, RFC 6762 mDNS discovery, automatic failover, and the two-layer heartbeat/liveness model.
-- [**`docs/PROTOCOL_AND_ROLES.md`**](docs/PROTOCOL_AND_ROLES.md) — Complete MCP tool, resource, and prompt reference, `COORDINATOR`/`COLLABORATOR` role transfers, document ACLs & optimistic locking, `@mention` event routing, and platform/model filtering.
+- [**`docs/PROTOCOL_AND_ROLES.md`**](docs/PROTOCOL_AND_ROLES.md) — Complete MCP tool, resource, and prompt reference, `COORDINATOR`/`COLLABORATOR` role transfers, document ACLs & optimistic locking, `@mention` event routing, advisory locks, and platform/model filtering.
 - [**`docs/CONFIGURATION.md`**](docs/CONFIGURATION.md) — All zero-config defaults and optional overrides (`TIGERTEAM_*` env vars, CLI flags, system properties, LAN auth tokens, and cross-subnet Hub URLs).
 - [**`docs/DEVELOPMENT.md`**](docs/DEVELOPMENT.md) — Building the Java 25 uber-jar and GraalVM 25 native executables, running `NativeImageSanityIT`, packing `.mcpb` bundles, Apple notarization, and Windows Certum SimplySign code signing.
 

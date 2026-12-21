@@ -188,6 +188,11 @@ class TwoProcessReplicationAndFailoverIT {
 			callMcpTool(hubLoopbackUrl, hubMcpSession, 3, "postMessage",
 					Map.of("channel", "live-failover", "body", "Intermediate message before final check"));
 
+			// An advisory lock taken on this Hub must still be its holder's after the failover below.
+			JsonNode lockBeforeFailover = callMcpTool(hubLoopbackUrl, hubMcpSession, 4, "acquireLock", Map.of("channel",
+					"live-failover", "lockKey", "build:shared", "ttlSeconds", 600, "purpose", "must survive failover"));
+			assertTrue(lockBeforeFailover.path("acquired").asBoolean(), "Lock not taken: " + lockBeforeFailover);
+
 			// Submit final message with an explicit requestId so we can replay the exact same requestId AFTER failover!
 			byte[] dedupRpcPayload = mapper
 					.writeValueAsBytes(Map.of("requestId", "cross-failover-msg-req-001", "op", "postMessage", "args",
@@ -314,6 +319,33 @@ class TwoProcessReplicationAndFailoverIT {
 			assertEquals("2025-06-18", liveAgent.get("mcpProtocolVersion").asString());
 			assertFalse(liveAgent.get("serverVersion").asString().isBlank());
 			assertEquals(TigerTeamModel.CLUSTER_PROTOCOL_VERSION, liveAgent.get("protocolVersion").asInt());
+
+			// 9. The lock taken on the dead Hub is replicated, still gemini's, and usable through the surviving Spoke
+			String survivingSpokeUrl = "HUB".equals(failoverRoles[0]) ? spokeBLoopbackUrl : spokeALoopbackUrl;
+			String survivingSpokeSession = "HUB".equals(failoverRoles[0]) ? sessionB : sessionA;
+			JsonNode locksAfterFailover = callMcpTool(survivingSpokeUrl, survivingSpokeSession, 23, "listLocks",
+					Map.of("channel", "live-failover"));
+			assertTrue(locksAfterFailover.path("locksAvailable").asBoolean(), "Locks missing: " + locksAfterFailover);
+			assertEquals(1, locksAfterFailover.path("locks").size(), "Expected the lock: " + locksAfterFailover);
+			JsonNode survivingLock = locksAfterFailover.path("locks").get(0);
+			assertEquals("build:shared", survivingLock.path("lockKey").asString());
+			assertEquals("gemini", survivingLock.path("ownerAgentId").asString());
+			assertTrue(survivingLock.path("remainingSeconds").asLong() > 300L,
+					"A reconnected holder keeps its lease across failover: " + survivingLock);
+
+			// Lock events cross the cluster wire as MESSAGE_POSTED and reach the agent under their own type.
+			JsonNode lockEvents = callMcpTool(survivingSpokeUrl, survivingSpokeSession, 24, "pollEvents",
+					Map.of("channel", "live-failover", "afterSeq", 0, "eventTypes", "LOCK_ACQUIRED,LOCK_RELEASED"));
+			assertEquals(1, lockEvents.path("events").size(), "Expected one lock event: " + lockEvents);
+			assertEquals("LOCK_ACQUIRED", lockEvents.path("events").get(0).path("type").asString());
+
+			JsonNode releasedAfterFailover = callMcpTool(survivingSpokeUrl, survivingSpokeSession, 25, "releaseLock",
+					Map.of("channel", "live-failover", "lockKey", "build:shared"));
+			assertTrue(releasedAfterFailover.path("released").asBoolean(), "Not released: " + releasedAfterFailover);
+			JsonNode locksOnPromotedHub = callMcpTool(promotedLoopbackUrl,
+					"HUB".equals(failoverRoles[0]) ? sessionA : sessionB, 26, "listLocks",
+					Map.of("channel", "live-failover"));
+			assertTrue(locksOnPromotedHub.path("locks").isEmpty(), "Lock still held: " + locksOnPromotedHub);
 		} finally {
 			if (spokeB != null) {
 				spokeB.close();

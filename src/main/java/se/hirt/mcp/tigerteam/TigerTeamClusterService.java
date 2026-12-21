@@ -28,9 +28,13 @@
  */
 package se.hirt.mcp.tigerteam;
 
+import tools.jackson.core.JsonGenerator;
 import tools.jackson.core.type.TypeReference;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.SerializationContext;
+import tools.jackson.databind.ValueSerializer;
+import tools.jackson.databind.module.SimpleModule;
 import io.quarkus.runtime.LaunchMode;
 import io.quarkus.runtime.Quarkus;
 import io.quarkus.runtime.ShutdownEvent;
@@ -48,6 +52,7 @@ import io.vertx.core.net.SocketAddress;
 import io.vertx.ext.web.Router;
 import io.vertx.ext.web.RoutingContext;
 import io.vertx.ext.web.handler.BodyHandler;
+import jakarta.annotation.PostConstruct;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.enterprise.event.Observes;
 import jakarta.enterprise.event.ObservesAsync;
@@ -74,6 +79,8 @@ import se.hirt.mcp.tigerteam.TigerTeamModel.EventType;
 import se.hirt.mcp.tigerteam.TigerTeamModel.HubHealth;
 import se.hirt.mcp.tigerteam.TigerTeamModel.JoinResult;
 import se.hirt.mcp.tigerteam.TigerTeamModel.LeaderAnnouncement;
+import se.hirt.mcp.tigerteam.TigerTeamModel.LockListing;
+import se.hirt.mcp.tigerteam.TigerTeamModel.LockResult;
 import se.hirt.mcp.tigerteam.TigerTeamModel.NodeHeartbeatRequest;
 import se.hirt.mcp.tigerteam.TigerTeamModel.PollResult;
 import se.hirt.mcp.tigerteam.TigerTeamModel.VoteRequest;
@@ -147,7 +154,14 @@ public class TigerTeamClusterService {
 
 	private static final Set<String> MUTATING_RPC_OPS = Set.of("createChannel", "joinChannel", "leaveChannel",
 			"resetMemberSessionToken", "setCoordinator", "updateMemberStatus", "writeDocument",
-			"setDocumentPermissions", "deleteDocument", "postMessage");
+			"setDocumentPermissions", "deleteDocument", "postMessage", "acquireLock", "renewLock", "releaseLock",
+			"forceReleaseLock");
+
+	/**
+	 * Start of the error a Hub gives for an operation it does not know. Part of the protocol 1
+	 * wire.
+	 */
+	static final String UNKNOWN_RPC_OP_PREFIX = "Unknown cluster RPC op: ";
 
 	private static final TypeReference<List<ChannelSummary>> LIST_CHANNELS_TYPE = new TypeReference<>() {
 	};
@@ -158,6 +172,10 @@ public class TigerTeamClusterService {
 	private static final TypeReference<List<DocumentRevision>> LIST_REVS_TYPE = new TypeReference<>() {
 	};
 	private static final TypeReference<PollResult> POLL_RESULT_TYPE = new TypeReference<>() {
+	};
+	private static final TypeReference<LockResult> LOCK_RESULT_TYPE = new TypeReference<>() {
+	};
+	private static final TypeReference<LockListing> LOCK_LISTING_TYPE = new TypeReference<>() {
 	};
 	private static final TypeReference<Map<String, Object>> MAP_OBJ_TYPE = new TypeReference<>() {
 	};
@@ -179,7 +197,42 @@ public class TigerTeamClusterService {
 		}
 	}
 
-	private record RemoteRpcError(int statusCode, String errorType, String message) {
+	private record RemoteRpcError(int statusCode, String errorType, String message, int hubProtocolVersion) {
+
+		/**
+		 * True only for the two refusals a protocol 1 Hub gives because it predates advisory locks:
+		 * an unknown operation, or an event-type filter naming a lock event. Every other error,
+		 * including any error from a protocol 2 Hub, stays an error.
+		 */
+		boolean isLegacyHubWithoutLocks() {
+			if (hubProtocolVersion >= 2 || !"IllegalArgumentException".equals(errorType) || message == null) {
+				return false;
+			}
+			return message.startsWith(UNKNOWN_RPC_OP_PREFIX)
+					|| (message.contains("No enum constant") && message.contains("EventType.LOCK_"));
+		}
+	}
+
+	/**
+	 * Writes an {@link EventType} under its protocol 1 name on every cluster payload. See
+	 * {@link EventType#storageName()}.
+	 */
+	static final class WireEventTypeSerializer extends ValueSerializer<EventType> {
+		@Override
+		public void serialize(EventType value, JsonGenerator gen, SerializationContext ctxt) {
+			gen.writeString(value.storageName());
+		}
+	}
+
+	/**
+	 * The mapper for everything that crosses the cluster wire: the injected mapper plus
+	 * {@link WireEventTypeSerializer}. MCP tool output and the Operator Console keep the injected
+	 * mapper and so the real event types.
+	 */
+	static ObjectMapper wireMapper(ObjectMapper injected) {
+		SimpleModule module = new SimpleModule("tigerteam-cluster-wire");
+		module.addSerializer(EventType.class, new WireEventTypeSerializer());
+		return injected.rebuild().addModule(module).build();
 	}
 
 	@Inject
@@ -192,7 +245,25 @@ public class TigerTeamClusterService {
 	TigerTeamEventHub eventHub;
 
 	@Inject
+	ObjectMapper injectedMapper;
+
+	/**
+	 * Cluster wire mapper, built from {@link #injectedMapper} by {@link #wireMapper(ObjectMapper)}.
+	 */
 	ObjectMapper mapper;
+
+	@PostConstruct
+	void initWireMapper() {
+		this.mapper = wireMapper(injectedMapper);
+	}
+
+	/**
+	 * The mapper this service writes cluster payloads with. A method, because tests hold a client
+	 * proxy.
+	 */
+	ObjectMapper clusterWireMapper() {
+		return mapper;
+	}
 
 	@Inject
 	Vertx vertx;
@@ -1205,8 +1276,113 @@ public class TigerTeamClusterService {
 		}
 		args.put("mentionTargetAgentId", mentionTargetAgentId);
 		// A mention filter narrows a public event stream. It never needs a member credential.
-		return callHubRpc("pollEventsWithCursor", args, POLL_RESULT_TYPE,
-				id -> store.pollEventsWithCursor(channel, afterSeq, limit, typeFilter, mentionTargetAgentId));
+		try {
+			return callHubRpc("pollEventsWithCursor", args, POLL_RESULT_TYPE,
+					id -> store.pollEventsWithCursor(channel, afterSeq, limit, typeFilter, mentionTargetAgentId));
+		} catch (LegacyHubUnsupportedException e) {
+			// A protocol 1 Hub cannot parse a lock event type in a filter. It emits no lock events either, so
+			// the local replica gives the same answer the Hub would have given without those types.
+			return store.pollEventsWithCursor(channel, afterSeq, limit, typeFilter, mentionTargetAgentId);
+		}
+	}
+
+	// ── Advisory locks ─────────────────────────────────────────────────────
+
+	public LockResult acquireLock(String channel, String agentId, String lockKey, Integer ttlSeconds, String purpose) {
+		awaitBootstrappedForOperation();
+		if (mode == ClusterMode.HUB) {
+			return store.acquireLock(channel, agentId, lockKey, ttlSeconds, purpose);
+		}
+		Map<String, Object> args = new LinkedHashMap<>();
+		args.put("channel", channel);
+		args.put("agentId", agentId);
+		args.put("lockKey", lockKey);
+		args.put("ttlSeconds", ttlSeconds);
+		args.put("purpose", purpose);
+		attachAgentToken(args, channel, agentId);
+		return callHubLockRpc("acquireLock", args,
+				() -> store.acquireLock(channel, agentId, lockKey, ttlSeconds, purpose));
+	}
+
+	public LockResult renewLock(String channel, String agentId, String lockKey, Integer ttlSeconds) {
+		awaitBootstrappedForOperation();
+		if (mode == ClusterMode.HUB) {
+			return store.renewLock(channel, agentId, lockKey, ttlSeconds);
+		}
+		Map<String, Object> args = new LinkedHashMap<>();
+		args.put("channel", channel);
+		args.put("agentId", agentId);
+		args.put("lockKey", lockKey);
+		args.put("ttlSeconds", ttlSeconds);
+		attachAgentToken(args, channel, agentId);
+		return callHubLockRpc("renewLock", args, () -> store.renewLock(channel, agentId, lockKey, ttlSeconds));
+	}
+
+	public LockResult releaseLock(String channel, String agentId, String lockKey) {
+		awaitBootstrappedForOperation();
+		if (mode == ClusterMode.HUB) {
+			return store.releaseLock(channel, agentId, lockKey);
+		}
+		Map<String, Object> args = new LinkedHashMap<>();
+		args.put("channel", channel);
+		args.put("agentId", agentId);
+		args.put("lockKey", lockKey);
+		attachAgentToken(args, channel, agentId);
+		return callHubLockRpc("releaseLock", args, () -> store.releaseLock(channel, agentId, lockKey));
+	}
+
+	public LockResult forceReleaseLock(String channel, String lockKey, String actorId, String reason) {
+		awaitBootstrappedForOperation();
+		if (mode == ClusterMode.HUB) {
+			return store.forceReleaseLock(channel, lockKey, actorId, reason);
+		}
+		Map<String, Object> args = new LinkedHashMap<>();
+		args.put("channel", channel);
+		args.put("lockKey", lockKey);
+		args.put("actorId", actorId);
+		args.put("reason", reason);
+		attachAgentToken(args, channel, actorId);
+		return callHubLockRpc("forceReleaseLock", args,
+				() -> store.forceReleaseLock(channel, lockKey, actorId, reason));
+	}
+
+	/**
+	 * Locks of a channel as the Hub holds them, with the Hub's time: the Hub builds the whole
+	 * answer. With a protocol 1 Hub there are none to report, and the result says so with
+	 * {@code locksAvailable: false} rather than looking like a free channel.
+	 */
+	public LockListing listLocks(String channel, String ownerAgentId, String keyPrefix) {
+		awaitBootstrappedForOperation();
+		if (mode == ClusterMode.HUB) {
+			return store.lockListing(channel, ownerAgentId, keyPrefix);
+		}
+		Map<String, Object> args = new LinkedHashMap<>();
+		args.put("channel", channel);
+		args.put("ownerAgentId", ownerAgentId);
+		args.put("keyPrefix", keyPrefix);
+		try {
+			return callHubRpc("listLocks", args, LOCK_LISTING_TYPE,
+					id -> store.lockListing(channel, ownerAgentId, keyPrefix));
+		} catch (LegacyHubUnsupportedException e) {
+			return new LockListing(List.of(), false, Instant.now().toString(), legacyHubLockMessage());
+		}
+	}
+
+	private LockResult callHubLockRpc(
+		String op, Map<String, Object> args, java.util.concurrent.Callable<Object> localAction) {
+		try {
+			LockResult res = callHubRpc(op, args, LOCK_RESULT_TYPE,
+					reqId -> runIdempotentLocal(reqId, op, LOCK_RESULT_TYPE, localAction));
+			syncSnapshotFromActiveHubAsync();
+			return res;
+		} catch (LegacyHubUnsupportedException e) {
+			throw new IllegalStateException(legacyHubLockMessage());
+		}
+	}
+
+	private String legacyHubLockMessage() {
+		return "The active Hub (" + this.activeHubNodeId + ") runs cluster protocol 1, which has no advisory locks."
+				+ " Upgrade that node or let a v2 node become Hub.";
 	}
 
 	private void attachAgentToken(Map<String, Object> args, String channel, String agentId) {
@@ -1644,6 +1820,11 @@ public class TigerTeamClusterService {
 		detectLocalAddresses();
 		store.recordLocalHubLeadership(this.epoch);
 		store.upsertClusterVoter(store.storageInstanceId(), this.nodeId, advertisedClusterUrl());
+		// Lock leases copied from the previous Hub get a full lease from now: this node never saw their renewals.
+		int rebasedLocks = store.rebaseReplicatedLockLeases(System.currentTimeMillis());
+		if (rebasedLocks > 0) {
+			LOG.infof("Re-based %d replicated advisory lock lease(s) on promotion to HUB", rebasedLocks);
+		}
 
 		writeHubLeaseFile();
 		updateMdnsAdvertisement();
@@ -2629,13 +2810,17 @@ public class TigerTeamClusterService {
 		if (resp.statusCode() >= 400 || !root.path("ok").asBoolean(false)) {
 			String errType = root.path("errorType").asString("IllegalStateException");
 			String msg = root.path("error").asString("Remote Hub error (HTTP " + resp.statusCode() + ")");
-			return new RemoteRpcOutcome<>(null, new RemoteRpcError(resp.statusCode(), errType, msg));
+			int hubProto = parsePositiveIntHeader(resp.headers().firstValue(HEADER_PROTOCOL_VERSION).orElse(null), 1);
+			return new RemoteRpcOutcome<>(null, new RemoteRpcError(resp.statusCode(), errType, msg, hubProto));
 		}
 		T parsed = mapper.convertValue(root.get("result"), responseType);
 		return new RemoteRpcOutcome<>(parsed, null);
 	}
 
 	private static void rethrowRemoteBusinessError(RemoteRpcError err) {
+		if (err.isLegacyHubWithoutLocks()) {
+			throw new LegacyHubUnsupportedException(err.message());
+		}
 		switch (err.errorType()) {
 		case "IllegalArgumentException" -> throw new IllegalArgumentException(err.message());
 		case "SecurityException" -> throw new SecurityException(err.message());
@@ -2793,7 +2978,34 @@ public class TigerTeamClusterService {
 			yield store.pollEventsWithCursor(str(a.get("channel")), longVal(a.get("afterSeq"), 0L),
 					intVal(a.get("limit"), 50), types, rpcOptionalNonOperatorAgent(a.get("mentionTargetAgentId")));
 		}
-		default -> throw new IllegalArgumentException("Unknown cluster RPC op: " + op);
+		case "acquireLock" -> {
+			String ch = str(a.get("channel"));
+			String agent = rpcRequiredNonOperatorAgent(a.get("agentId"));
+			store.verifyRpcAgentAuthority(ch, agent, agentToken, false);
+			yield store.acquireLock(ch, agent, str(a.get("lockKey")), intObj(a.get("ttlSeconds")),
+					str(a.get("purpose")));
+		}
+		case "renewLock" -> {
+			String ch = str(a.get("channel"));
+			String agent = rpcRequiredNonOperatorAgent(a.get("agentId"));
+			store.verifyRpcAgentAuthority(ch, agent, agentToken, false);
+			yield store.renewLock(ch, agent, str(a.get("lockKey")), intObj(a.get("ttlSeconds")));
+		}
+		case "releaseLock" -> {
+			String ch = str(a.get("channel"));
+			String agent = rpcRequiredNonOperatorAgent(a.get("agentId"));
+			store.verifyRpcAgentAuthority(ch, agent, agentToken, false);
+			yield store.releaseLock(ch, agent, str(a.get("lockKey")));
+		}
+		case "forceReleaseLock" -> {
+			String ch = str(a.get("channel"));
+			String actor = rpcRequiredNonOperatorAgent(a.get("actorId"));
+			store.verifyRpcAgentAuthority(ch, actor, agentToken, false);
+			yield store.forceReleaseLock(ch, str(a.get("lockKey")), actor, str(a.get("reason")));
+		}
+		case "listLocks" -> store.lockListing(str(a.get("channel")), rpcOptionalNonOperatorAgent(a.get("ownerAgentId")),
+				str(a.get("keyPrefix")));
+		default -> throw new IllegalArgumentException(UNKNOWN_RPC_OP_PREFIX + op);
 		};
 	}
 
@@ -3303,6 +3515,17 @@ public class TigerTeamClusterService {
 		}
 	}
 
+	/**
+	 * A protocol 1 Hub refused something only because it predates advisory locks. It is an
+	 * {@link IllegalArgumentException}, as that refusal always was, so callers that do not handle
+	 * it see no change.
+	 */
+	static final class LegacyHubUnsupportedException extends IllegalArgumentException {
+		LegacyHubUnsupportedException(String message) {
+			super(message);
+		}
+	}
+
 	private static String detectPreferredLanIpv4() {
 		try {
 			Enumeration<NetworkInterface> nics = NetworkInterface.getNetworkInterfaces();
@@ -3374,6 +3597,11 @@ public class TigerTeamClusterService {
 			return n.longValue();
 		}
 		return o != null ? Long.parseLong(o.toString()) : fallback;
+	}
+
+	private static Integer intObj(Object o) {
+		Long value = longObj(o);
+		return value == null ? null : (int) Math.max(Integer.MIN_VALUE, Math.min(Integer.MAX_VALUE, value));
 	}
 
 	private static Long longObj(Object o) {

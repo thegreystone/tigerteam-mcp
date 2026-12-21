@@ -40,6 +40,7 @@ import se.hirt.mcp.tigerteam.TigerTeamModel.AgentInfo;
 import se.hirt.mcp.tigerteam.TigerTeamModel.AgentPresence;
 import se.hirt.mcp.tigerteam.TigerTeamModel.ChannelAgentRef;
 import se.hirt.mcp.tigerteam.TigerTeamModel.ChannelEvent;
+import se.hirt.mcp.tigerteam.TigerTeamModel.ChannelLock;
 import se.hirt.mcp.tigerteam.TigerTeamModel.ChannelMember;
 import se.hirt.mcp.tigerteam.TigerTeamModel.ChannelRole;
 import se.hirt.mcp.tigerteam.TigerTeamModel.ChannelState;
@@ -53,6 +54,8 @@ import se.hirt.mcp.tigerteam.TigerTeamModel.DocumentSnapshot;
 import se.hirt.mcp.tigerteam.TigerTeamModel.DocumentSummary;
 import se.hirt.mcp.tigerteam.TigerTeamModel.EventType;
 import se.hirt.mcp.tigerteam.TigerTeamModel.JoinResult;
+import se.hirt.mcp.tigerteam.TigerTeamModel.LockListing;
+import se.hirt.mcp.tigerteam.TigerTeamModel.LockResult;
 import se.hirt.mcp.tigerteam.TigerTeamModel.MessageKind;
 import se.hirt.mcp.tigerteam.TigerTeamModel.NodeHeartbeatRequest;
 import se.hirt.mcp.tigerteam.TigerTeamModel.NodeLeaseInfo;
@@ -934,6 +937,26 @@ public class TigerTeamStore {
 						CREATE INDEX IF NOT EXISTS idx_channel_events_channel_seq
 						ON channel_events(channel, seq)
 						""");
+				// No foreign key to channel_members: a protocol 1 Hub deletes members without knowing this table.
+				// replica_copy marks rows that arrived in a snapshot, so a promotion re-bases only those leases.
+				st.execute("""
+						CREATE TABLE IF NOT EXISTS channel_locks (
+							channel TEXT NOT NULL,
+							lock_key TEXT NOT NULL,
+							owner_agent_id TEXT NOT NULL,
+							owner_node_id TEXT NOT NULL DEFAULT '',
+							purpose TEXT NOT NULL DEFAULT '',
+							acquired_seq INTEGER NOT NULL,
+							acquired_at TEXT NOT NULL,
+							renewed_at TEXT NOT NULL,
+							ttl_seconds INTEGER NOT NULL,
+							expires_ms INTEGER NOT NULL,
+							waiters_json TEXT NOT NULL DEFAULT '[]',
+							replica_copy INTEGER NOT NULL DEFAULT 0,
+							PRIMARY KEY (channel, lock_key),
+							FOREIGN KEY (channel) REFERENCES channels(name) ON DELETE CASCADE
+						)
+						""");
 			}
 		}
 	}
@@ -1400,6 +1423,9 @@ public class TigerTeamStore {
 					}
 
 					touchChannel(conn, channel, now);
+					if (existing != null) {
+						restoreLocksOfLiveOwnerInTx(conn, channel, agentId, nowMs);
+					}
 
 					Map<String, Object> details = new LinkedHashMap<>();
 					details.put("role", assignedRole.name());
@@ -1538,6 +1564,7 @@ public class TigerTeamStore {
 							agentId + " left #" + channel + (wasCoordinator ? " (coordinator seat now vacant)" : ""),
 							details, List.of(), now);
 					emitted.add(new StoreMutation(ev, false, null));
+					releaseLocksOfOwnerInTx(conn, channel, agentId, "owner-left", now, emitted);
 					updated = requireChannelSummary(conn, channel);
 					recordProcessedRequestInTx(conn, "leaveChannel", channel, agentId, ev.seq(),
 							System.currentTimeMillis());
@@ -1623,6 +1650,7 @@ public class TigerTeamStore {
 							actorId + " reset session reconnect token for " + targetAgentId + " in #" + channel,
 							details, List.of(targetAgentId), now);
 					emitted.add(new StoreMutation(ev, false, null));
+					clampLocksOfOfflineOwnerInTx(conn, channel, targetAgentId, now, emitted);
 					updated = findMember(conn, channel, targetAgentId);
 					recordProcessedRequestInTx(conn, "resetMemberSessionToken", channel, targetAgentId, ev.seq(),
 							System.currentTimeMillis());
@@ -1856,6 +1884,7 @@ public class TigerTeamStore {
 						ps.setString(16, agentId);
 						ps.executeUpdate();
 					}
+					restoreLocksOfLiveOwnerInTx(conn, channel, agentId, System.currentTimeMillis());
 					touchChannel(conn, channel, now);
 
 					Map<String, Object> details = new LinkedHashMap<>();
@@ -2484,6 +2513,942 @@ public class TigerTeamStore {
 		return false;
 	}
 
+	// ── Advisory locks ─────────────────────────────────────────────────────
+
+	private static final Pattern LOCK_KEY_PATTERN = Pattern.compile("^[a-z0-9][a-z0-9._:/+#=-]{0,127}$");
+	static final int MAX_LOCKS_PER_CHANNEL = 256;
+	static final int MAX_LOCK_PURPOSE_CHARS = 500;
+	static final int MAX_LOCK_WAITERS = 32;
+	static final String LOCK_REPLAY_HINT = "This is the recorded outcome of an earlier identical request. Call listLocks for the current state.";
+	private static final String LOCK_COLUMNS = "channel, lock_key, owner_agent_id, owner_node_id, purpose, acquired_seq, acquired_at, renewed_at, ttl_seconds, expires_ms, waiters_json";
+
+	private record LockRow(String channel, String lockKey, String ownerAgentId, String ownerNodeId, String purpose,
+			long acquiredSeq, String acquiredAt, String renewedAt, long ttlSeconds, long expiresMs,
+			List<String> waiters) {
+
+		ChannelLock view(long nowMs) {
+			return new ChannelLock(channel, lockKey, ownerAgentId, ownerNodeId, purpose, acquiredSeq, acquiredAt,
+					renewedAt, ttlSeconds, Instant.ofEpochMilli(expiresMs).toString(),
+					Math.max(0L, (expiresMs - nowMs + 999L) / 1000L), waiters);
+		}
+
+		LockRow with(
+			String nextPurpose, String nextRenewedAt, long nextTtlSeconds, long nextExpiresMs,
+			List<String> nextWaiters) {
+			return new LockRow(channel, lockKey, ownerAgentId, ownerNodeId, nextPurpose, acquiredSeq, acquiredAt,
+					nextRenewedAt, nextTtlSeconds, nextExpiresMs, nextWaiters);
+		}
+	}
+
+	public static String normalizeLockKey(String raw) {
+		if (raw == null || raw.isBlank()) {
+			throw new IllegalArgumentException("Lock key is required");
+		}
+		String norm = raw.trim().toLowerCase(Locale.ROOT);
+		if (!LOCK_KEY_PATTERN.matcher(norm).matches()) {
+			throw new IllegalArgumentException("Invalid lock key '" + raw
+					+ "' (start with a letter or digit, then letters, digits or . _ : / + # = -, up to 128 chars)");
+		}
+		return norm;
+	}
+
+	private long lockTtlSeconds(Integer requested, long fallback) {
+		long max = Math.max(10L, config.lockMaxTtlSeconds());
+		long ttl = requested != null && requested > 0 ? requested : fallback;
+		return Math.max(10L, Math.min(max, ttl));
+	}
+
+	/**
+	 * Takes the advisory lock {@code lockKey} for {@code agentId}. A lock held by another agent is
+	 * an ordinary outcome, not an error: the result names the holder and the caller is added to the
+	 * holder's waiter list, so the release event mentions it. A lock the caller already holds is
+	 * renewed without an event.
+	 */
+	public LockResult acquireLock(
+		String rawChannel, String rawAgentId, String rawLockKey, Integer ttlSeconds, String purpose) {
+		return acquireLock(rawChannel, rawAgentId, rawLockKey, ttlSeconds, purpose, System.currentTimeMillis());
+	}
+
+	LockResult acquireLock(
+		String rawChannel, String rawAgentId, String rawLockKey, Integer ttlSeconds, String purpose, long nowMs) {
+		String channel = normalizeChannelName(rawChannel);
+		String agentId = validateAgentId(rawAgentId, false);
+		String lockKey = normalizeLockKey(rawLockKey);
+		String cleanPurpose = purpose == null ? "" : purpose.trim();
+		if (cleanPurpose.length() > MAX_LOCK_PURPOSE_CHARS) {
+			throw new IllegalArgumentException("Lock purpose is limited to " + MAX_LOCK_PURPOSE_CHARS + " characters");
+		}
+		String nowIso = Instant.ofEpochMilli(nowMs).toString();
+		List<StoreMutation> emitted = new ArrayList<>();
+		LockResult result;
+
+		synchronized (writeLock) {
+			try (Connection conn = openConnection()) {
+				conn.setAutoCommit(false);
+				try {
+					LockResult replay = replayLockRequestInTx(conn, "acquireLock", channel, lockKey, agentId, nowMs);
+					if (replay != null) {
+						conn.rollback();
+						return replay;
+					}
+					requireChannelSummary(conn, channel);
+					ChannelMember member = requireLockActor(conn, channel, agentId);
+					LockRow row = findLockRow(conn, channel, lockKey);
+					if (row != null && !row.ownerAgentId().equals(agentId)
+							&& (row.expiresMs() <= nowMs || findMember(conn, channel, row.ownerAgentId()) == null)) {
+						// Lapsed or orphaned, but not swept yet. Release it for its real reason, then take it.
+						releaseLockInTx(conn, row, systemReleaseReason(conn, row), TigerTeamModel.OPERATOR_ACTOR, null,
+								nowIso, emitted);
+						row = null;
+					}
+					if (row == null) {
+						if (countLocksInTx(conn, channel) >= MAX_LOCKS_PER_CHANNEL) {
+							throw new IllegalStateException("Channel '" + channel + "' already has "
+									+ MAX_LOCKS_PER_CHANNEL + " advisory locks; release some first");
+						}
+						LockRow taken = insertLockInTx(conn, channel, lockKey, member, cleanPurpose,
+								lockTtlSeconds(ttlSeconds, config.lockDefaultTtlSeconds()), nowMs, nowIso, emitted);
+						recordLockRequestInTx(conn, "acquireLock", channel, agentId, lockKey, taken.acquiredSeq(),
+								nowMs);
+						result = new LockResult(true, false, false, false, false, true, taken.view(nowMs), nowIso, "");
+					} else if (row.ownerAgentId().equals(agentId)) {
+						// Already the caller's: a renewal. No event, so nobody is woken.
+						LockRow renewed = renewLockInTx(conn, row, lockTtlSeconds(ttlSeconds, row.ttlSeconds()),
+								cleanPurpose, nowMs, nowIso);
+						recordLockRequestInTx(conn, "acquireLock", channel, agentId, lockKey, -row.acquiredSeq(),
+								nowMs);
+						result = new LockResult(true, true, true, false, false, true, renewed.view(nowMs), nowIso, "");
+					} else {
+						LockRow taken = addLockWaiterInTx(conn, row, agentId);
+						recordLockRequestInTx(conn, "acquireLock", channel, agentId, lockKey, 0L, nowMs);
+						result = new LockResult(false, false, false, false, false, false, taken.view(nowMs), nowIso,
+								contentionHint(taken, agentId));
+					}
+					touchMemberSeen(conn, channel, agentId, nowIso);
+					conn.commit();
+				} catch (Exception e) {
+					conn.rollback();
+					throw e;
+				}
+			} catch (SQLException e) {
+				throw new IllegalStateException("Failed to acquire lock '" + lockKey + "' in channel " + channel, e);
+			}
+		}
+
+		fireMutations(emitted);
+		return result;
+	}
+
+	/**
+	 * Extends the caller's lock from now. Works on a lapsed lock that has not been swept yet, so
+	 * the sweep interval never costs an owner its lock. Emits no event.
+	 */
+	public LockResult renewLock(String rawChannel, String rawAgentId, String rawLockKey, Integer ttlSeconds) {
+		return renewLock(rawChannel, rawAgentId, rawLockKey, ttlSeconds, System.currentTimeMillis());
+	}
+
+	LockResult renewLock(String rawChannel, String rawAgentId, String rawLockKey, Integer ttlSeconds, long nowMs) {
+		String channel = normalizeChannelName(rawChannel);
+		String agentId = validateAgentId(rawAgentId, false);
+		String lockKey = normalizeLockKey(rawLockKey);
+		String nowIso = Instant.ofEpochMilli(nowMs).toString();
+		LockResult result;
+
+		synchronized (writeLock) {
+			try (Connection conn = openConnection()) {
+				conn.setAutoCommit(false);
+				try {
+					LockResult replay = replayLockRequestInTx(conn, "renewLock", channel, lockKey, agentId, nowMs);
+					if (replay != null) {
+						conn.rollback();
+						return replay;
+					}
+					requireChannelSummary(conn, channel);
+					requireLockActor(conn, channel, agentId);
+					LockRow row = findLockRow(conn, channel, lockKey);
+					if (row == null) {
+						recordLockRequestInTx(conn, "renewLock", channel, agentId, lockKey, 0L, nowMs);
+						result = new LockResult(false, false, false, false, false, false, null, nowIso,
+								"No lock '" + lockKey + "' exists. Call acquireLock to take it.");
+					} else {
+						requireLockOwner(row, agentId, "renew");
+						LockRow renewed = renewLockInTx(conn, row, lockTtlSeconds(ttlSeconds, row.ttlSeconds()), "",
+								nowMs, nowIso);
+						recordLockRequestInTx(conn, "renewLock", channel, agentId, lockKey, -row.acquiredSeq(), nowMs);
+						result = new LockResult(false, false, true, false, false, true, renewed.view(nowMs), nowIso,
+								"");
+					}
+					touchMemberSeen(conn, channel, agentId, nowIso);
+					conn.commit();
+				} catch (Exception e) {
+					conn.rollback();
+					throw e;
+				}
+			} catch (SQLException e) {
+				throw new IllegalStateException("Failed to renew lock '" + lockKey + "' in channel " + channel, e);
+			}
+		}
+		return result;
+	}
+
+	/**
+	 * Releases the caller's lock. A lock that does not exist is reported, not treated as an error.
+	 */
+	public LockResult releaseLock(String rawChannel, String rawAgentId, String rawLockKey) {
+		return releaseLock(rawChannel, rawAgentId, rawLockKey, System.currentTimeMillis());
+	}
+
+	LockResult releaseLock(String rawChannel, String rawAgentId, String rawLockKey, long nowMs) {
+		String channel = normalizeChannelName(rawChannel);
+		String agentId = validateAgentId(rawAgentId, false);
+		String lockKey = normalizeLockKey(rawLockKey);
+		String nowIso = Instant.ofEpochMilli(nowMs).toString();
+		List<StoreMutation> emitted = new ArrayList<>();
+		LockResult result;
+
+		synchronized (writeLock) {
+			try (Connection conn = openConnection()) {
+				conn.setAutoCommit(false);
+				try {
+					LockResult replay = replayLockRequestInTx(conn, "releaseLock", channel, lockKey, agentId, nowMs);
+					if (replay != null) {
+						conn.rollback();
+						return replay;
+					}
+					requireChannelSummary(conn, channel);
+					requireLockActor(conn, channel, agentId);
+					LockRow row = findLockRow(conn, channel, lockKey);
+					if (row == null) {
+						recordLockRequestInTx(conn, "releaseLock", channel, agentId, lockKey, 0L, nowMs);
+						result = new LockResult(false, false, false, false, false, false, null, nowIso,
+								"No lock '" + lockKey + "' exists, so there was nothing to release.");
+					} else {
+						requireLockOwner(row, agentId, "release");
+						ChannelEvent ev = releaseLockInTx(conn, row, "released", agentId, null, nowIso, emitted);
+						recordLockRequestInTx(conn, "releaseLock", channel, agentId, lockKey, ev.seq(), nowMs);
+						result = new LockResult(false, false, false, true, false, false, row.view(nowMs), nowIso, "");
+					}
+					touchMemberSeen(conn, channel, agentId, nowIso);
+					conn.commit();
+				} catch (Exception e) {
+					conn.rollback();
+					throw e;
+				}
+			} catch (SQLException e) {
+				throw new IllegalStateException("Failed to release lock '" + lockKey + "' in channel " + channel, e);
+			}
+		}
+
+		fireMutations(emitted);
+		return result;
+	}
+
+	/**
+	 * Releases a lock whoever holds it. Only the channel {@code COORDINATOR} or the localhost
+	 * operator may do this, and a reason is required because the holder is not asked.
+	 */
+	public LockResult forceReleaseLock(String rawChannel, String rawLockKey, String rawActorId, String reason) {
+		return forceReleaseLock(rawChannel, rawLockKey, rawActorId, reason, System.currentTimeMillis());
+	}
+
+	LockResult forceReleaseLock(String rawChannel, String rawLockKey, String rawActorId, String reason, long nowMs) {
+		String channel = normalizeChannelName(rawChannel);
+		String actorId = validateAgentId(rawActorId, true);
+		String lockKey = normalizeLockKey(rawLockKey);
+		if (reason == null || reason.isBlank()) {
+			throw new IllegalArgumentException("forceReleaseLock requires a reason");
+		}
+		String cleanReason = reason.trim();
+		if (cleanReason.length() > MAX_LOCK_PURPOSE_CHARS) {
+			throw new IllegalArgumentException("Reason is limited to " + MAX_LOCK_PURPOSE_CHARS + " characters");
+		}
+		String nowIso = Instant.ofEpochMilli(nowMs).toString();
+		List<StoreMutation> emitted = new ArrayList<>();
+		LockResult result;
+
+		synchronized (writeLock) {
+			try (Connection conn = openConnection()) {
+				conn.setAutoCommit(false);
+				try {
+					LockResult replay = replayLockRequestInTx(conn, "forceReleaseLock", channel, lockKey, actorId,
+							nowMs);
+					if (replay != null) {
+						conn.rollback();
+						return replay;
+					}
+					requireChannelSummary(conn, channel);
+					if (!TigerTeamModel.OPERATOR_ACTOR.equals(actorId)) {
+						ChannelMember actor = findMember(conn, channel, actorId);
+						if (actor == null || actor.role() != ChannelRole.COORDINATOR) {
+							throw new SecurityException(
+									"Only the active channel COORDINATOR or localhost Operator Console can force-release a lock");
+						}
+					}
+					LockRow row = findLockRow(conn, channel, lockKey);
+					if (row == null) {
+						recordLockRequestInTx(conn, "forceReleaseLock", channel, actorId, lockKey, 0L, nowMs);
+						result = new LockResult(false, false, false, false, false, false, null, nowIso,
+								"No lock '" + lockKey + "' exists, so there was nothing to release.");
+					} else {
+						ChannelEvent ev = releaseLockInTx(conn, row, "forced", actorId, cleanReason, nowIso, emitted);
+						recordLockRequestInTx(conn, "forceReleaseLock", channel, actorId, lockKey, ev.seq(), nowMs);
+						result = new LockResult(false, false, false, true, false, false, row.view(nowMs), nowIso, "");
+					}
+					conn.commit();
+				} catch (Exception e) {
+					conn.rollback();
+					throw e;
+				}
+			} catch (SQLException e) {
+				throw new IllegalStateException("Failed to force-release lock '" + lockKey + "' in channel " + channel,
+						e);
+			}
+		}
+
+		fireMutations(emitted);
+		return result;
+	}
+
+	/**
+	 * Unexpired locks of a channel, optionally narrowed to one owner or a key prefix. Read-only.
+	 */
+	public List<ChannelLock> listLocks(String rawChannel, String rawOwnerAgentId, String rawKeyPrefix) {
+		return listLocks(rawChannel, rawOwnerAgentId, rawKeyPrefix, System.currentTimeMillis());
+	}
+
+	List<ChannelLock> listLocks(String rawChannel, String rawOwnerAgentId, String rawKeyPrefix, long nowMs) {
+		String channel = normalizeChannelName(rawChannel);
+		String owner = (rawOwnerAgentId == null || rawOwnerAgentId.isBlank()) ? null
+				: validateAgentId(rawOwnerAgentId, false);
+		String prefix = (rawKeyPrefix == null || rawKeyPrefix.isBlank()) ? null
+				: rawKeyPrefix.trim().toLowerCase(Locale.ROOT);
+		try (Connection conn = openConnection()) {
+			requireChannelSummary(conn, channel);
+			return listActiveLocksInTx(conn, channel, owner, prefix, nowMs);
+		} catch (SQLException e) {
+			throw new IllegalStateException("Failed to list locks in channel " + channel, e);
+		}
+	}
+
+	/**
+	 * The answer to {@code listLocks}, built where the locks are: {@code serverTime} is the instant
+	 * {@code remainingSeconds} was computed at.
+	 */
+	public LockListing lockListing(String rawChannel, String rawOwnerAgentId, String rawKeyPrefix) {
+		long nowMs = System.currentTimeMillis();
+		return new LockListing(listLocks(rawChannel, rawOwnerAgentId, rawKeyPrefix, nowMs), true,
+				Instant.ofEpochMilli(nowMs).toString(), "");
+	}
+
+	/**
+	 * Gives locks that arrived in a snapshot a full lease from now. A standby never sees renewals,
+	 * which emit no event, and its clock may differ from the old Hub's, so the copied expiry cannot
+	 * be trusted. Locks of an {@code OFFLINE} owner keep their expiry. Rows this storage wrote
+	 * itself are left alone, so a restart or a same-machine takeover extends nothing. Call once on
+	 * promotion to Hub.
+	 */
+	public int rebaseReplicatedLockLeases(long nowMs) {
+		String nowIso = Instant.ofEpochMilli(nowMs).toString();
+		synchronized (writeLock) {
+			try (Connection conn = openConnection()) {
+				conn.setAutoCommit(false);
+				try {
+					int rebased;
+					try (PreparedStatement ps = conn.prepareStatement("""
+							UPDATE channel_locks
+							SET expires_ms = ? + ttl_seconds * 1000, renewed_at = ?
+							WHERE replica_copy = 1 AND NOT EXISTS (
+								SELECT 1 FROM channel_members m
+								WHERE m.channel = channel_locks.channel AND m.agent_id = channel_locks.owner_agent_id
+								  AND m.presence = 'OFFLINE')
+							""")) {
+						ps.setLong(1, nowMs);
+						ps.setString(2, nowIso);
+						rebased = ps.executeUpdate();
+					}
+					try (Statement st = conn.createStatement()) {
+						st.executeUpdate("UPDATE channel_locks SET replica_copy = 0 WHERE replica_copy = 1");
+					}
+					conn.commit();
+					return rebased;
+				} catch (Exception e) {
+					conn.rollback();
+					throw e;
+				}
+			} catch (SQLException e) {
+				throw new IllegalStateException("Failed to re-base replicated lock leases", e);
+			}
+		}
+	}
+
+	private ChannelMember requireLockActor(Connection conn, String channel, String agentId) throws SQLException {
+		ChannelMember member = findMember(conn, channel, agentId);
+		if (member == null) {
+			throw new SecurityException(
+					"Agent '" + agentId + "' must join channel '" + channel + "' before using advisory locks");
+		}
+		return member;
+	}
+
+	private static void requireLockOwner(LockRow row, String agentId, String verb) {
+		if (!row.ownerAgentId().equals(agentId)) {
+			throw new SecurityException("Cannot " + verb + " lock '" + row.lockKey() + "' in #" + row.channel()
+					+ ": it is held by '" + row.ownerAgentId() + "', not by '" + agentId + "'");
+		}
+	}
+
+	private static String contentionHint(LockRow held, String agentId) {
+		String listed = held.waiters().contains(agentId) ? ""
+				: " The waiter list is full, so that event will not mention you.";
+		return "Held by '" + held.ownerAgentId() + "'. Wait for the LOCK_RELEASED event for '" + held.lockKey()
+				+ "', and call acquireLock again whenever your wait times out." + listed;
+	}
+
+	/**
+	 * Returns the recorded outcome of the active request id if this lock call already ran, without
+	 * touching the lock. The pointer is all that is replicated, so it carries the whole outcome: a
+	 * positive value is the sequence number of the acquisition or release event, a negative one is
+	 * a renewal of that generation, and zero means the call changed nothing. The result's
+	 * {@code held} is read from the lock as it is now, so a replay never claims a lock that has
+	 * since changed hands.
+	 */
+	private LockResult replayLockRequestInTx(
+		Connection conn, String op, String channel, String lockKey, String callerId, long nowMs) throws SQLException {
+		ProcessedRequestRecord dup = findProcessedRequestInTx(conn, activeRequestId(), op);
+		if (dup == null) {
+			return null;
+		}
+		if (!channel.equals(dup.channel()) || !lockRequestTarget(callerId, lockKey).equals(dup.targetId())) {
+			// The pointer describes another caller's call or another lock. Answering from it would report that
+			// outcome as this one's.
+			throw new IllegalArgumentException(
+					"Request ID '" + dup.requestId() + "' already used for another lock call ('" + dup.targetId()
+							+ "' in channel '" + dup.channel() + "')");
+		}
+		String nowIso = Instant.ofEpochMilli(nowMs).toString();
+		long pointer = dup.resultVersion();
+		LockRow current = findLockRow(conn, channel, lockKey);
+		boolean heldNow = current != null && current.ownerAgentId().equals(callerId) && current.expiresMs() > nowMs;
+		boolean acquire = "acquireLock".equals(op);
+		if (pointer > 0) {
+			if (acquire) {
+				ChannelLock lock = (current != null && current.acquiredSeq() == pointer) ? current.view(nowMs)
+						: lockFromEvent(findEventBySeqInTx(conn, pointer));
+				return new LockResult(true, false, false, false, true, heldNow, lock, nowIso, LOCK_REPLAY_HINT);
+			}
+			return new LockResult(false, false, false, true, true, heldNow,
+					lockFromEvent(findEventBySeqInTx(conn, pointer)), nowIso, LOCK_REPLAY_HINT);
+		}
+		if (pointer < 0) {
+			ChannelLock lock = (current != null && current.acquiredSeq() == -pointer) ? current.view(nowMs) : null;
+			return new LockResult(acquire, acquire, true, false, true, heldNow, lock, nowIso, LOCK_REPLAY_HINT);
+		}
+		return new LockResult(false, false, false, false, true, heldNow, current != null ? current.view(nowMs) : null,
+				nowIso, LOCK_REPLAY_HINT);
+	}
+
+	/**
+	 * What a lock call stores as the target of its replay record: the caller and the lock. Neither
+	 * can contain the separator.
+	 */
+	private static String lockRequestTarget(String callerId, String lockKey) {
+		return callerId + '|' + lockKey;
+	}
+
+	private static void recordLockRequestInTx(
+		Connection conn, String op, String channel, String callerId, String lockKey, long pointer, long nowMs)
+			throws SQLException {
+		recordProcessedRequestInTx(conn, op, channel, lockRequestTarget(callerId, lockKey), pointer, nowMs);
+	}
+
+	/** The lock as a lock event describes it. Historical: it reports no remaining time. */
+	private static ChannelLock lockFromEvent(ChannelEvent ev) {
+		if (ev == null || !ev.type().isLockEvent()) {
+			return null;
+		}
+		Map<String, Object> d = ev.details();
+		long generation = ev.type() == EventType.LOCK_ACQUIRED ? ev.seq() : longOf(d.get("acquiredSeq"));
+		List<String> waiters = new ArrayList<>();
+		if (d.get("waiters") instanceof List<?> raw) {
+			for (Object w : raw) {
+				waiters.add(String.valueOf(w));
+			}
+		}
+		return new ChannelLock(ev.channel(), textOf(d.get("lockKey")), textOf(d.get("ownerAgentId")),
+				textOf(d.get("ownerNodeId")), textOf(d.get("purpose")), generation, textOf(d.get("acquiredAt")),
+				textOf(d.get("renewedAt")), longOf(d.get("ttlSeconds")), textOf(d.get("expiresAt")), 0L, waiters);
+	}
+
+	private static long longOf(Object value) {
+		return value instanceof Number n ? n.longValue() : 0L;
+	}
+
+	private static String textOf(Object value) {
+		return value == null ? "" : value.toString();
+	}
+
+	private static Map<String, Object> lockEventDetails(EventType type, String subject, String body, LockRow row) {
+		Map<String, Object> details = new LinkedHashMap<>();
+		// kind, eventType, subject and body make the row a readable message for a protocol 1 node.
+		details.put("kind", TigerTeamModel.LOCK_EVENT_KIND);
+		details.put(TigerTeamModel.LOCK_EVENT_TYPE_KEY, type.name());
+		details.put("subject", subject);
+		details.put("body", body);
+		details.put("lockKey", row.lockKey());
+		details.put("ownerAgentId", row.ownerAgentId());
+		details.put("ownerNodeId", row.ownerNodeId());
+		details.put("purpose", row.purpose());
+		if (row.acquiredSeq() > 0) {
+			details.put("acquiredSeq", row.acquiredSeq());
+		}
+		details.put("acquiredAt", row.acquiredAt());
+		details.put("renewedAt", row.renewedAt());
+		details.put("ttlSeconds", row.ttlSeconds());
+		details.put("expiresAt", Instant.ofEpochMilli(row.expiresMs()).toString());
+		details.put("waiters", row.waiters());
+		return details;
+	}
+
+	private LockRow insertLockInTx(
+		Connection conn, String channel, String lockKey, ChannelMember owner, String purpose, long ttlSeconds,
+		long nowMs, String nowIso, List<StoreMutation> emitted) throws SQLException {
+		LockRow draft = new LockRow(channel, lockKey, owner.agentId(), owner.ownerNodeId(), purpose, 0L, nowIso, nowIso,
+				ttlSeconds, nowMs + ttlSeconds * 1000L, List.of());
+		String text = owner.agentId() + " acquired lock '" + lockKey + "' in #" + channel + " for " + ttlSeconds + " s"
+				+ (purpose.isEmpty() ? "" : ": " + purpose);
+		ChannelEvent ev = insertEvent(conn, channel, EventType.LOCK_ACQUIRED, owner.agentId(), lockKey, text,
+				lockEventDetails(EventType.LOCK_ACQUIRED, "Lock acquired: " + lockKey, text, draft),
+				List.of("coordinator"), nowIso);
+		try (PreparedStatement ps = conn.prepareStatement("""
+				INSERT INTO channel_locks (
+					channel, lock_key, owner_agent_id, owner_node_id, purpose, acquired_seq, acquired_at, renewed_at,
+					ttl_seconds, expires_ms, waiters_json, replica_copy
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', 0)
+				""")) {
+			ps.setString(1, channel);
+			ps.setString(2, lockKey);
+			ps.setString(3, draft.ownerAgentId());
+			ps.setString(4, draft.ownerNodeId());
+			ps.setString(5, purpose);
+			ps.setLong(6, ev.seq());
+			ps.setString(7, nowIso);
+			ps.setString(8, nowIso);
+			ps.setLong(9, ttlSeconds);
+			ps.setLong(10, draft.expiresMs());
+			ps.executeUpdate();
+		}
+		touchChannel(conn, channel, nowIso);
+		emitted.add(new StoreMutation(ev, false, null));
+		return new LockRow(channel, lockKey, draft.ownerAgentId(), draft.ownerNodeId(), purpose, ev.seq(), nowIso,
+				nowIso, ttlSeconds, draft.expiresMs(), List.of());
+	}
+
+	private LockRow renewLockInTx(
+		Connection conn, LockRow row, long ttlSeconds, String newPurpose, long nowMs, String nowIso)
+			throws SQLException {
+		String purpose = (newPurpose == null || newPurpose.isEmpty()) ? row.purpose() : newPurpose;
+		long expiresMs = nowMs + ttlSeconds * 1000L;
+		try (PreparedStatement ps = conn.prepareStatement("""
+				UPDATE channel_locks
+				SET renewed_at = ?, ttl_seconds = ?, expires_ms = ?, purpose = ?, replica_copy = 0
+				WHERE channel = ? AND lock_key = ? AND acquired_seq = ?
+				""")) {
+			ps.setString(1, nowIso);
+			ps.setLong(2, ttlSeconds);
+			ps.setLong(3, expiresMs);
+			ps.setString(4, purpose);
+			ps.setString(5, row.channel());
+			ps.setString(6, row.lockKey());
+			ps.setLong(7, row.acquiredSeq());
+			ps.executeUpdate();
+		}
+		return row.with(purpose, nowIso, ttlSeconds, expiresMs, row.waiters());
+	}
+
+	private LockRow addLockWaiterInTx(Connection conn, LockRow row, String agentId) throws SQLException {
+		if (row.waiters().contains(agentId) || row.waiters().size() >= MAX_LOCK_WAITERS) {
+			return row;
+		}
+		List<String> next = new ArrayList<>(row.waiters());
+		next.add(agentId);
+		try (PreparedStatement ps = conn.prepareStatement(
+				"UPDATE channel_locks SET waiters_json = ? WHERE channel = ? AND lock_key = ? AND acquired_seq = ?")) {
+			ps.setString(1, toJson(next));
+			ps.setString(2, row.channel());
+			ps.setString(3, row.lockKey());
+			ps.setLong(4, row.acquiredSeq());
+			ps.executeUpdate();
+		}
+		return row.with(row.purpose(), row.renewedAt(), row.ttlSeconds(), row.expiresMs(), List.copyOf(next));
+	}
+
+	/**
+	 * Deletes the lock and emits {@code LOCK_RELEASED} in the caller's transaction. {@code reason}
+	 * is {@code released}, {@code forced}, {@code expired}, {@code owner-left} or
+	 * {@code owner-offline}. System releases use the operator as actor so the previous owner is
+	 * notified too.
+	 */
+	private ChannelEvent releaseLockInTx(
+		Connection conn, LockRow row, String reason, String actorId, String forceReason, String nowIso,
+		List<StoreMutation> emitted) throws SQLException {
+		try (PreparedStatement ps = conn.prepareStatement(
+				"DELETE FROM channel_locks WHERE channel = ? AND lock_key = ? AND acquired_seq = ?")) {
+			ps.setString(1, row.channel());
+			ps.setString(2, row.lockKey());
+			ps.setLong(3, row.acquiredSeq());
+			ps.executeUpdate();
+		}
+		boolean voluntary = "released".equals(reason);
+		boolean forced = "forced".equals(reason);
+		Set<String> mentions = new LinkedHashSet<>();
+		if (!voluntary) {
+			mentions.add(row.ownerAgentId());
+		}
+		mentions.addAll(row.waiters());
+		if (!forced) {
+			mentions.add("coordinator");
+		}
+		String text = "Lock '" + row.lockKey() + "' in #" + row.channel() + " released (" + reason
+				+ (voluntary ? " by " : ", was held by ") + row.ownerAgentId()
+				+ (forced ? ", forced by " + actorId + ": " + forceReason : "") + ")"
+				+ (row.waiters().isEmpty() ? "" : " — waiting: " + String.join(", ", row.waiters()));
+		Map<String, Object> details = lockEventDetails(EventType.LOCK_RELEASED, "Lock released: " + row.lockKey(), text,
+				row);
+		details.put("reason", reason);
+		details.put("releasedBy", actorId);
+		details.put("forced", forced);
+		if (forceReason != null) {
+			details.put("forceReason", forceReason);
+		}
+		ChannelEvent ev = insertEvent(conn, row.channel(), EventType.LOCK_RELEASED, actorId, row.lockKey(), text,
+				details, new ArrayList<>(mentions), nowIso);
+		touchChannel(conn, row.channel(), nowIso);
+		emitted.add(new StoreMutation(ev, false, null));
+		return ev;
+	}
+
+	private String systemReleaseReason(Connection conn, LockRow row) throws SQLException {
+		ChannelMember owner = findMember(conn, row.channel(), row.ownerAgentId());
+		if (owner == null) {
+			return "owner-left";
+		}
+		return owner.presence() == AgentPresence.OFFLINE ? "owner-offline" : "expired";
+	}
+
+	/**
+	 * Releases lapsed locks and locks whose owner is no longer a member. Hub only, every heartbeat.
+	 */
+	private int sweepLocksInTx(Connection conn, long nowMs, String nowIso, List<StoreMutation> emitted)
+			throws SQLException {
+		// A lock without its channel has nobody to tell. The cascade removes such rows; this covers a database
+		// last written by a binary that did not enforce it, so one stray row cannot fail every sweep.
+		try (Statement st = conn.createStatement()) {
+			st.executeUpdate("DELETE FROM channel_locks WHERE NOT EXISTS ("
+					+ "SELECT 1 FROM channels c WHERE c.name = channel_locks.channel)");
+		}
+		List<LockRow> due = new ArrayList<>();
+		String sql = "SELECT " + LOCK_COLUMNS + " FROM channel_locks WHERE expires_ms <= ? OR NOT EXISTS ("
+				+ "SELECT 1 FROM channel_members m WHERE m.channel = channel_locks.channel"
+				+ " AND m.agent_id = channel_locks.owner_agent_id) ORDER BY channel ASC, lock_key ASC";
+		try (PreparedStatement ps = conn.prepareStatement(sql)) {
+			ps.setLong(1, nowMs);
+			try (ResultSet rs = ps.executeQuery()) {
+				while (rs.next()) {
+					due.add(readLockRow(rs));
+				}
+			}
+		}
+		for (LockRow row : due) {
+			releaseLockInTx(conn, row, systemReleaseReason(conn, row), TigerTeamModel.OPERATOR_ACTOR, null, nowIso,
+					emitted);
+		}
+		return due.size();
+	}
+
+	private List<LockRow> listLockRowsOfOwnerInTx(Connection conn, String channel, String agentId) throws SQLException {
+		List<LockRow> out = new ArrayList<>();
+		try (PreparedStatement ps = conn.prepareStatement("SELECT " + LOCK_COLUMNS
+				+ " FROM channel_locks WHERE channel = ? AND owner_agent_id = ? ORDER BY lock_key ASC")) {
+			ps.setString(1, channel);
+			ps.setString(2, agentId);
+			try (ResultSet rs = ps.executeQuery()) {
+				while (rs.next()) {
+					out.add(readLockRow(rs));
+				}
+			}
+		}
+		return out;
+	}
+
+	private void releaseLocksOfOwnerInTx(
+		Connection conn, String channel, String agentId, String reason, String nowIso, List<StoreMutation> emitted)
+			throws SQLException {
+		for (LockRow row : listLockRowsOfOwnerInTx(conn, channel, agentId)) {
+			releaseLockInTx(conn, row, reason, TigerTeamModel.OPERATOR_ACTOR, null, nowIso, emitted);
+		}
+	}
+
+	/**
+	 * The owner just went {@code OFFLINE}: shorten its leases to the grace period. The normal sweep
+	 * then releases them unless the owner rejoins first. Never extends a lease.
+	 */
+	private void clampLocksOfOfflineOwnerInTx(
+		Connection conn, String channel, String agentId, String nowIso, List<StoreMutation> emitted)
+			throws SQLException {
+		long graceSeconds = Math.max(0, config.lockOfflineGraceSeconds());
+		if (graceSeconds == 0) {
+			releaseLocksOfOwnerInTx(conn, channel, agentId, "owner-offline", nowIso, emitted);
+			return;
+		}
+		try (PreparedStatement ps = conn.prepareStatement("""
+				UPDATE channel_locks
+				SET expires_ms = MIN(expires_ms, ?)
+				WHERE channel = ? AND owner_agent_id = ?
+				""")) {
+			ps.setLong(1, Instant.parse(nowIso).toEpochMilli() + graceSeconds * 1000L);
+			ps.setString(2, channel);
+			ps.setString(3, agentId);
+			ps.executeUpdate();
+		}
+	}
+
+	/**
+	 * The owner is demonstrably alive again (it rejoined, its node reported it, or it made a call):
+	 * undo the offline clamp on locks that are still running, and follow the owner to its current
+	 * node. A lock gets back the end its last acquire or renewal gave it and nothing more; a lapsed
+	 * lock is left to the sweep.
+	 */
+	private void restoreLocksOfLiveOwnerInTx(Connection conn, String channel, String agentId, long nowMs)
+			throws SQLException {
+		List<LockRow> rows = listLockRowsOfOwnerInTx(conn, channel, agentId);
+		if (rows.isEmpty()) {
+			return;
+		}
+		ChannelMember owner = findMember(conn, channel, agentId);
+		if (owner == null || owner.presence() == AgentPresence.OFFLINE) {
+			return;
+		}
+		for (LockRow row : rows) {
+			if (row.expiresMs() <= nowMs) {
+				continue;
+			}
+			long leaseEndMs;
+			try {
+				leaseEndMs = Instant.parse(row.renewedAt()).toEpochMilli() + row.ttlSeconds() * 1000L;
+			} catch (DateTimeParseException e) {
+				leaseEndMs = row.expiresMs();
+			}
+			if (leaseEndMs > row.expiresMs() || !owner.ownerNodeId().equals(row.ownerNodeId())) {
+				try (PreparedStatement ps = conn.prepareStatement("""
+						UPDATE channel_locks SET expires_ms = ?, owner_node_id = ?
+						WHERE channel = ? AND lock_key = ? AND acquired_seq = ?
+						""")) {
+					ps.setLong(1, Math.max(leaseEndMs, row.expiresMs()));
+					ps.setString(2, owner.ownerNodeId());
+					ps.setString(3, row.channel());
+					ps.setString(4, row.lockKey());
+					ps.setLong(5, row.acquiredSeq());
+					ps.executeUpdate();
+				}
+			}
+		}
+	}
+
+	private static boolean hasLocksInTx(Connection conn) throws SQLException {
+		try (Statement st = conn.createStatement();
+				ResultSet rs = st.executeQuery("SELECT 1 FROM channel_locks LIMIT 1")) {
+			return rs.next();
+		}
+	}
+
+	private LockRow findLockRow(Connection conn, String channel, String lockKey) throws SQLException {
+		try (PreparedStatement ps = conn.prepareStatement(
+				"SELECT " + LOCK_COLUMNS + " FROM channel_locks WHERE channel = ? AND lock_key = ?")) {
+			ps.setString(1, channel);
+			ps.setString(2, lockKey);
+			try (ResultSet rs = ps.executeQuery()) {
+				return rs.next() ? readLockRow(rs) : null;
+			}
+		}
+	}
+
+	private static int countLocksInTx(Connection conn, String channel) throws SQLException {
+		try (PreparedStatement ps = conn.prepareStatement("SELECT COUNT(*) FROM channel_locks WHERE channel = ?")) {
+			ps.setString(1, channel);
+			try (ResultSet rs = ps.executeQuery()) {
+				return rs.next() ? rs.getInt(1) : 0;
+			}
+		}
+	}
+
+	private List<ChannelLock> listActiveLocksInTx(
+		Connection conn, String channel, String ownerAgentId, String keyPrefix, long nowMs) throws SQLException {
+		List<ChannelLock> out = new ArrayList<>();
+		try (PreparedStatement ps = conn.prepareStatement("SELECT " + LOCK_COLUMNS
+				+ " FROM channel_locks WHERE channel = ? AND expires_ms > ? ORDER BY lock_key ASC")) {
+			ps.setString(1, channel);
+			ps.setLong(2, nowMs);
+			try (ResultSet rs = ps.executeQuery()) {
+				while (rs.next()) {
+					LockRow row = readLockRow(rs);
+					if ((ownerAgentId == null || ownerAgentId.equals(row.ownerAgentId()))
+							&& (keyPrefix == null || row.lockKey().startsWith(keyPrefix))) {
+						out.add(row.view(nowMs));
+					}
+				}
+			}
+		}
+		return out;
+	}
+
+	private List<ChannelLock> exportLocksInTx(Connection conn, long nowMs) throws SQLException {
+		List<ChannelLock> out = new ArrayList<>();
+		try (PreparedStatement ps = conn
+				.prepareStatement("SELECT " + LOCK_COLUMNS + " FROM channel_locks ORDER BY channel ASC, lock_key ASC");
+				ResultSet rs = ps.executeQuery()) {
+			while (rs.next()) {
+				out.add(readLockRow(rs).view(nowMs));
+			}
+		}
+		return out;
+	}
+
+	/**
+	 * Replaces all local locks with the Hub's. A protocol 1 snapshot has none, which clears them.
+	 */
+	private void importLocksInTx(Connection conn, ClusterSnapshot snapshot) throws SQLException {
+		try (Statement st = conn.createStatement()) {
+			st.execute("DELETE FROM channel_locks");
+		}
+		Set<String> channels = new LinkedHashSet<>();
+		for (ReplicatedChannelDump ch : snapshot.channels()) {
+			channels.add(normalizeChannelName(ch.name()));
+		}
+		for (ChannelLock lock : snapshot.locks()) {
+			if (lock == null || lock.channel() == null || lock.lockKey() == null || lock.ownerAgentId() == null) {
+				continue;
+			}
+			String channel = normalizeChannelName(lock.channel());
+			if (!channels.contains(channel)) {
+				continue;
+			}
+			if (lock.expiresAt() == null) {
+				continue;
+			}
+			long expiresMs;
+			try {
+				expiresMs = Instant.parse(lock.expiresAt()).toEpochMilli();
+			} catch (DateTimeParseException e) {
+				continue;
+			}
+			try (PreparedStatement ps = conn.prepareStatement(
+					"""
+							INSERT OR REPLACE INTO channel_locks (
+								channel, lock_key, owner_agent_id, owner_node_id, purpose, acquired_seq, acquired_at, renewed_at,
+								ttl_seconds, expires_ms, waiters_json, replica_copy
+							) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+							""")) {
+				ps.setString(1, channel);
+				ps.setString(2, normalizeLockKey(lock.lockKey()));
+				ps.setString(3, validateAgentId(lock.ownerAgentId(), false));
+				ps.setString(4, lock.ownerNodeId());
+				ps.setString(5, lock.purpose());
+				ps.setLong(6, lock.acquiredSeq());
+				ps.setString(7, nonBlankOr(lock.acquiredAt(), ""));
+				ps.setString(8, nonBlankOr(lock.renewedAt(), nonBlankOr(lock.acquiredAt(), "")));
+				// No configuration can ask for more than an int of seconds. The bound keeps a corrupt value from
+				// overflowing when the lease is re-based, and never changes a value a Hub really granted.
+				ps.setLong(9, Math.max(1L, Math.min(lock.ttlSeconds(), Integer.MAX_VALUE)));
+				ps.setLong(10, expiresMs);
+				ps.setString(11, toJson(lock.waiters()));
+				ps.executeUpdate();
+			}
+		}
+	}
+
+	/** Writes the snapshot's replay records. The caller has emptied the table. */
+	private static void insertProcessedRequestsInTx(Connection conn, ClusterSnapshot snapshot) throws SQLException {
+		if (snapshot.processedRequests() == null) {
+			return;
+		}
+		for (ProcessedRequestRecord pr : snapshot.processedRequests()) {
+			if (pr == null || pr.requestId() == null || pr.requestId().isBlank()) {
+				continue;
+			}
+			try (PreparedStatement ps = conn.prepareStatement("""
+					INSERT OR REPLACE INTO processed_requests (
+						request_id, op, channel, target_id, result_version, response_json, created_ms
+					) VALUES (?, ?, ?, ?, ?, '', ?)
+					""")) {
+				ps.setString(1, pr.requestId());
+				ps.setString(2, pr.op() != null ? pr.op() : "");
+				ps.setString(3, pr.channel() != null ? pr.channel() : "");
+				ps.setString(4, pr.targetId() != null ? pr.targetId() : "");
+				ps.setLong(5, pr.resultVersion());
+				ps.setLong(6, pr.createdAtMs());
+				ps.executeUpdate();
+			}
+		}
+	}
+
+	private static List<ProcessedRequestRecord> readProcessedRequestsInTx(Connection conn) throws SQLException {
+		List<ProcessedRequestRecord> out = new ArrayList<>();
+		try (PreparedStatement ps = conn.prepareStatement(
+				"SELECT request_id, op, channel, target_id, result_version, created_ms FROM processed_requests");
+				ResultSet rs = ps.executeQuery()) {
+			while (rs.next()) {
+				out.add(new ProcessedRequestRecord(rs.getString(1), rs.getString(2), rs.getString(3), rs.getString(4),
+						rs.getLong(5), rs.getLong(6)));
+			}
+		}
+		return out;
+	}
+
+	/**
+	 * Replay records as sorted text, with the defaults {@link #insertProcessedRequestsInTx}
+	 * applies, so a stored set and the snapshot it came from compare equal.
+	 */
+	private static List<String> processedRequestSignatures(List<ProcessedRequestRecord> records) {
+		List<String> out = new ArrayList<>();
+		if (records != null) {
+			for (ProcessedRequestRecord pr : records) {
+				if (pr != null && pr.requestId() != null && !pr.requestId().isBlank()) {
+					out.add(pr.requestId() + '|' + Objects.toString(pr.op(), "") + '|'
+							+ Objects.toString(pr.channel(), "") + '|' + Objects.toString(pr.targetId(), "") + '|'
+							+ pr.resultVersion() + '|' + pr.createdAtMs());
+				}
+			}
+		}
+		Collections.sort(out);
+		return out;
+	}
+
+	private static List<String> lockSignatures(List<ChannelLock> locks) {
+		List<String> out = new ArrayList<>();
+		for (ChannelLock lock : locks) {
+			if (lock != null) {
+				out.add(lock.channel() + '|' + lock.lockKey() + '|' + lock.ownerAgentId() + '|' + lock.ownerNodeId()
+						+ '|' + lock.acquiredSeq() + '|' + lock.renewedAt() + '|' + lock.ttlSeconds() + '|'
+						+ lock.expiresAt() + '|' + lock.waiters() + '|' + lock.purpose());
+			}
+		}
+		Collections.sort(out);
+		return out;
+	}
+
+	private LockRow readLockRow(ResultSet rs) throws SQLException {
+		List<String> waiters;
+		try {
+			waiters = mapper.readValue(rs.getString("waiters_json"), LIST_STRING_TYPE);
+		} catch (Exception e) {
+			waiters = List.of();
+		}
+		return new LockRow(rs.getString("channel"), rs.getString("lock_key"), rs.getString("owner_agent_id"),
+				rs.getString("owner_node_id"), rs.getString("purpose"), rs.getLong("acquired_seq"),
+				rs.getString("acquired_at"), rs.getString("renewed_at"), rs.getLong("ttl_seconds"),
+				rs.getLong("expires_ms"), waiters != null ? List.copyOf(waiters) : List.of());
+	}
+
 	// ── Internal transactional helpers ─────────────────────────────────────
 
 	private void createChannelInternal(
@@ -2681,7 +3646,8 @@ public class TigerTeamStore {
 			}
 		}
 		Collections.reverse(events);
-		return new ChannelState(summary, caller, members, docs, events);
+		return new ChannelState(summary, caller, members, docs, events,
+				listActiveLocksInTx(conn, channel, null, null, System.currentTimeMillis()), true);
 	}
 
 	private List<ChannelMember> listMembersInternal(Connection conn, String channel) throws SQLException {
@@ -2855,6 +3821,13 @@ public class TigerTeamStore {
 			ps.setString(4, agentId);
 			ps.executeUpdate();
 		}
+		long seenMs;
+		try {
+			seenMs = Instant.parse(now).toEpochMilli();
+		} catch (DateTimeParseException e) {
+			seenMs = System.currentTimeMillis();
+		}
+		restoreLocksOfLiveOwnerInTx(conn, channel, agentId, seenMs);
 	}
 
 	private ChannelEvent insertEvent(
@@ -2869,7 +3842,7 @@ public class TigerTeamStore {
 				) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 				""", Statement.RETURN_GENERATED_KEYS)) {
 			ps.setString(1, channel);
-			ps.setString(2, type.name());
+			ps.setString(2, type.storageName());
 			ps.setString(3, actorId);
 			ps.setString(4, targetId);
 			ps.setString(5, summary);
@@ -3572,6 +4545,15 @@ public class TigerTeamStore {
 								ps.executeUpdate();
 							}
 						}
+						// A member this node reports live keeps its locks, even if a late heartbeat had it OFFLINE.
+						if (hasLocksInTx(conn)) {
+							for (ChannelAgentRef ref : active) {
+								if (ref != null && ref.channel() != null && ref.agentId() != null) {
+									restoreLocksOfLiveOwnerInTx(conn, normalizeChannelName(ref.channel()),
+											validateAgentId(ref.agentId(), false), nowMs);
+								}
+							}
+						}
 					}
 
 					conn.commit();
@@ -3683,6 +4665,9 @@ public class TigerTeamStore {
 							}
 						}
 					}
+
+					// 3. Advisory locks: lapsed leases and locks whose owner is no longer a member.
+					transitions += sweepLocksInTx(conn, nowMs, nowIso, emitted);
 
 					conn.commit();
 				} catch (Exception e) {
@@ -3834,6 +4819,7 @@ public class TigerTeamStore {
 		ChannelEvent ev = insertEvent(conn, channel, EventType.MEMBER_OFFLINE, agentId, agentId, summaryText, details,
 				mentions, nowIso);
 		emitted.add(new StoreMutation(ev, false, null));
+		clampLocksOfOfflineOwnerInTx(conn, channel, agentId, nowIso, emitted);
 		return true;
 	}
 
@@ -4047,10 +5033,12 @@ public class TigerTeamStore {
 					}
 				}
 
+				List<ChannelLock> locks = exportLocksInTx(conn, System.currentTimeMillis());
+
 				conn.rollback();
 				return new ClusterSnapshot(hubNodeId, hubEpoch, maxSeq, dataDirPath.toString(), exportedClusterId,
 						exportedStorageId, channels, members, memberTokenHashes, documents, events, voters,
-						processedReqs, localProtocolVersion, localMinProtocolVersion);
+						processedReqs, localProtocolVersion, localMinProtocolVersion, locks);
 			} catch (Exception e) {
 				conn.rollback();
 				throw e;
@@ -4155,11 +5143,32 @@ public class TigerTeamStore {
 							&& snapshot.hubEpoch() == lastImportedEpoch && snapshot.globalLastSeq() == lastImportedSeq
 							&& localChannelCount == snapshot.channels().size() && localVoterCount == incomingVoterCount
 							&& localReqCount == incomingReqCount) {
-						conn.rollback();
+						// Equal counts are not equal contents. A lock call can complete without an event (a renewal, a
+						// refused acquire, a release that found nothing), and the Hub drops old replay records as it
+						// adds new ones. So both the locks and the replay records can differ at an equal sequence.
+						boolean locksCurrent = lockSignatures(exportLocksInTx(conn, 0L))
+								.equals(lockSignatures(snapshot.locks()));
+						boolean requestsCurrent = processedRequestSignatures(readProcessedRequestsInTx(conn))
+								.equals(processedRequestSignatures(snapshot.processedRequests()));
+						if (locksCurrent && requestsCurrent) {
+							conn.rollback();
+						} else {
+							if (!locksCurrent) {
+								importLocksInTx(conn, snapshot);
+							}
+							if (!requestsCurrent) {
+								try (Statement st = conn.createStatement()) {
+									st.execute("DELETE FROM processed_requests");
+								}
+								insertProcessedRequestsInTx(conn, snapshot);
+							}
+							conn.commit();
+						}
 						return SnapshotImportOutcome.ALREADY_CURRENT;
 					}
 
 					try (Statement st = conn.createStatement()) {
+						st.execute("DELETE FROM channel_locks");
 						st.execute("DELETE FROM channel_events");
 						st.execute("DELETE FROM document_revisions");
 						st.execute("DELETE FROM document_agent_permissions");
@@ -4361,7 +5370,7 @@ public class TigerTeamStore {
 										""")) {
 							ps.setLong(1, ev.seq());
 							ps.setString(2, safeCh);
-							ps.setString(3, ev.type().name());
+							ps.setString(3, ev.type().storageName());
 							ps.setString(4, ev.actorId());
 							ps.setString(5, ev.targetId());
 							ps.setString(6, ev.summary());
@@ -4372,6 +5381,8 @@ public class TigerTeamStore {
 						}
 					}
 
+					importLocksInTx(conn, snapshot);
+
 					if (snapshot.voters() != null) {
 						for (ClusterVoter v : snapshot.voters()) {
 							if (v != null && v.storageInstanceId() != null && !v.storageInstanceId().isBlank()) {
@@ -4381,26 +5392,7 @@ public class TigerTeamStore {
 						}
 					}
 
-					if (snapshot.processedRequests() != null) {
-						for (ProcessedRequestRecord pr : snapshot.processedRequests()) {
-							if (pr == null || pr.requestId() == null || pr.requestId().isBlank()) {
-								continue;
-							}
-							try (PreparedStatement ps = conn.prepareStatement("""
-									INSERT OR REPLACE INTO processed_requests (
-										request_id, op, channel, target_id, result_version, response_json, created_ms
-									) VALUES (?, ?, ?, ?, ?, '', ?)
-									""")) {
-								ps.setString(1, pr.requestId());
-								ps.setString(2, pr.op() != null ? pr.op() : "");
-								ps.setString(3, pr.channel() != null ? pr.channel() : "");
-								ps.setString(4, pr.targetId() != null ? pr.targetId() : "");
-								ps.setLong(5, pr.resultVersion());
-								ps.setLong(6, pr.createdAtMs());
-								ps.executeUpdate();
-							}
-						}
-					}
+					insertProcessedRequestsInTx(conn, snapshot);
 
 					if (adoptingExistingClusterIntoEmptyStore) {
 						try (PreparedStatement metaUpd = conn.prepareStatement("""

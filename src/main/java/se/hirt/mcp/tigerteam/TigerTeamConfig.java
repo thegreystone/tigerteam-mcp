@@ -124,6 +124,24 @@ public interface TigerTeamConfig {
 	@WithDefault("10")
 	int leaseTimeoutSeconds();
 
+	/**
+	 * Lifetime in seconds of an advisory lock when {@code acquireLock} or {@code renewLock} names
+	 * none. Long on purpose: an agent in a long build makes no tool calls and cannot renew.
+	 */
+	@WithDefault("1800")
+	int lockDefaultTtlSeconds();
+
+	/** Longest lifetime in seconds an agent may ask for. Requests above it are clamped. */
+	@WithDefault("86400")
+	int lockMaxTtlSeconds();
+
+	/**
+	 * Seconds an advisory lock survives after its owner goes {@code OFFLINE}. The owner keeps the
+	 * lock if it rejoins within this time. {@code 0} releases at once.
+	 */
+	@WithDefault("30")
+	int lockOfflineGraceSeconds();
+
 	Mdns mdns();
 
 	interface Mdns {
