@@ -41,7 +41,7 @@ mvn -B test-compile failsafe:integration-test failsafe:verify -Dit.test=NativeIm
 
 ## Signing the macOS Binary (CI)
 
-Pushing a `v<version>` tag triggers [`.github/workflows/release.yml`](../.github/workflows/release.yml), which signs the macOS `aarch64` binary with Developer ID (`--timestamp --options runtime`), runs `NativeImageSanityIT` against the signed binary, submits it to Apple `notarytool`, and packs the `.mcpb` bundle. Configure the same six repository secrets used in `email-mcp`, `rpg-mcp`, and `diskspace`:
+Pushing a `v<version>` tag triggers [`.github/workflows/release.yml`](../.github/workflows/release.yml), which signs the macOS `aarch64` binary with Developer ID (`--timestamp --options runtime --entitlements scripts/macos-entitlements.plist`, enabling `com.apple.security.cs.disable-library-validation` so `sqlite-jdbc` can load its extracted `libsqlitejdbc.dylib` under Hardened Runtime), runs `NativeImageSanityIT` against the signed binary, submits it to Apple `notarytool`, and packs the `.mcpb` bundle. Configure the same six repository secrets used in `email-mcp`, `rpg-mcp`, and `diskspace`:
 
 | Secret | Value |
 |--------|-------|
