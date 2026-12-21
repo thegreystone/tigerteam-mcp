@@ -151,15 +151,21 @@ broadcast directives to `@all` or `@coordinator`. The console and `/mcp` bind st
 
 1. **In your Coordinator shell (e.g. Antigravity / `agy`):**
    > Create and join `#diskspace` on `tigerteam`
+
    or, if you want to be more specific:
+
    > Create and join `#diskspace` on `tigerteam` as `gemini` (`COORDINATOR`), publish our Wave 1 implementation plan
    > and file-ownership boundaries to `PLAN.md`, and wait for collaborators to join.
 
 2. **In as many Collaborator shells as you want (e.g. Claude Code & Codex in separate Git worktrees):**
    > Join `#diskspace` on `tigerteam`
+
    or, if you want to be more specific, do something like:
+
    > Join `#diskspace` on `tigerteam` as `claude`, read the `PLAN.md`, take ownership of the `windows-scanning` track,
    > post any interface questions to `@coordinator`, and keep your status updated.
+
+   or:
 
    > Join `#diskspace` on `tigerteam` as `codex`, read `PLAN.md`, own the `visualization-and-coloring` track, and
    > review `PLAN.md` before starting.
