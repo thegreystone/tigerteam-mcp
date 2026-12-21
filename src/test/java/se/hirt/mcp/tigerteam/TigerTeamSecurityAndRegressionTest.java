@@ -1161,6 +1161,7 @@ class TigerTeamSecurityAndRegressionTest {
 
 		// 3. ClusterSnapshot protocol compatibility check in TigerTeamStore
 		TigerTeamStore v1Store = newIsolatedStore(tempRoot.resolve("proto-v1-store"));
+		v1Store.setProtocolVersionForTest(1, 1);
 		String adoptedClusterId = v1Store.clusterId();
 		ClusterSnapshot additiveV2Snap = new ClusterSnapshot("hub-v2-add", 2L, 0L, "/remote", adoptedClusterId,
 				"remote-storage-v2-add", List.of(), List.of(), Map.of(), List.of(), List.of(), List.of(), List.of(), 2,
@@ -1249,6 +1250,66 @@ class TigerTeamSecurityAndRegressionTest {
 		return RestAssured.given().header("Content-Type", "application/json")
 				.header(TigerTeamTlsAndAuth.HEADER_AUTH_TS, ts).header(TigerTeamTlsAndAuth.HEADER_AUTH_NONCE, nonce)
 				.header(TigerTeamTlsAndAuth.HEADER_AUTH_SIG, sig).body(bodyBytes).post("/api/cluster/rpc");
+	}
+
+	private static TigerTeamModel.NodeHeartbeatRequest activityBeat(
+		String node, String channel, String agent, boolean waiting, String lastToolCallAt) {
+		return new TigerTeamModel.NodeHeartbeatRequest(node, TigerTeamModel.ClusterMode.SPOKE, 1L, "", "Linux",
+				"x86_64", List.of(new TigerTeamModel.ChannelAgentRef(channel, agent, true, waiting, lastToolCallAt)),
+				List.of());
+	}
+
+	@Test
+	void activitySamplesSurviveMigrationAndSnapshotButWaitsNeverRevive(
+		@TempDir
+		Path root) throws Exception {
+		Path db = root.resolve("activity");
+		TigerTeamStore legacy = newIsolatedStoreWithSchemaBounds(db, 1, 1, 1);
+		legacy.setProtocolVersionForTest(1, 1);
+		String ch = "activity-lease";
+		var joined = legacy.joinChannel(ch, "worker", null, null, "", "", null, false, null, "old", true);
+		// Remove the additive columns to simulate the physical schema of a real v1 store.
+		try (var conn = java.sql.DriverManager.getConnection("jdbc:sqlite:" + db.resolve("tigerteam.db"));
+				var stmt = conn.createStatement()) {
+			stmt.execute("ALTER TABLE channel_members DROP COLUMN last_tool_call_at");
+			stmt.execute("ALTER TABLE channel_members DROP COLUMN waiting_until_ms");
+		}
+		TigerTeamStore hub = newIsolatedStore(db);
+		assertEquals("", hub.getChannelState(ch, "worker", 1).caller().lastToolCallAt());
+		var v2 = hub.joinChannel(ch, "worker", null, null, null, null, null, null, null, null, null, false, null,
+				"current", true, joined.reconnectToken(), null, null, null, "0.2", 2);
+		assertFalse(v2.member().lastToolCallAt().isEmpty());
+		long cursor = hub.latestEventSeq(ch);
+		long now = System.currentTimeMillis() + 100;
+		String call = TigerTeamStore.activityTimestamp(now);
+		hub.recordNodeHeartbeat(activityBeat("current", ch, "worker", true, call), now, 10000);
+		var waiting = hub.getChannelState(ch, "worker", 1).caller();
+		assertTrue(waiting.waitingForEvents());
+		assertEquals(call, waiting.lastToolCallAt());
+		hub.recordNodeHeartbeat(activityBeat("current", ch, "worker", true, ""), now + 10, 10000);
+		var newer = hub.getChannelState(ch, "worker", 1).caller();
+		assertEquals(call, newer.lastToolCallAt());
+		assertFalse(newer.lastSeenAt().equals(waiting.lastSeenAt()));
+		hub.recordNodeHeartbeat(activityBeat("old", ch, "worker", false, ""), now + 20, 10000);
+		assertEquals(newer, hub.getChannelState(ch, "worker", 1).caller(), "a former owner must not reclaim a session");
+		assertEquals(cursor, hub.latestEventSeq(ch));
+		TigerTeamStore standby = newIsolatedStore(root.resolve("standby-activity"));
+		assertTrue(standby.importClusterSnapshot(hub.exportClusterSnapshot("test-hub", 3L)));
+		var restored = standby.getChannelState(ch, "worker", 1).caller();
+		assertFalse(restored.waitingForEvents());
+		assertFalse(restored.lastToolCallAt().isEmpty());
+		hub.recordNodeHeartbeat(activityBeat("current", ch, "worker", false, v2.member().lastToolCallAt()), now + 30,
+				10000);
+		var reopened = newIsolatedStore(db).getChannelState(ch, "worker", 1).caller();
+		assertFalse(reopened.waitingForEvents());
+		assertEquals(call, reopened.lastToolCallAt(), "older activity must not roll the timestamp back");
+		hub.recordNodeHeartbeat(activityBeat("current", ch, "worker", true, call), now + 40, 10000);
+		hub.expireStaleLeases(now + 11000, "test-hub");
+		assertFalse(hub.getChannelState(ch, "worker", 1).caller().waitingForEvents());
+		var v1 = hub.joinChannel(ch, "worker", null, null, null, null, null, null, null, null, null, false, null, "old",
+				true, v2.reconnectToken(), null, null, null, "0.1", 1);
+		assertEquals("", v1.member().lastToolCallAt());
+		assertFalse(v1.member().waitingForEvents());
 	}
 
 	private TigerTeamStore newIsolatedStore(Path dir) {

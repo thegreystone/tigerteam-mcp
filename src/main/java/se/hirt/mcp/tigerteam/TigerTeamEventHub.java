@@ -72,6 +72,8 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 
 /**
@@ -162,7 +164,9 @@ public class TigerTeamEventHub {
 			String effectiveToken = (reconnectToken != null && !reconnectToken.isBlank()) ? reconnectToken.trim()
 					: (prev != null && validAgent.equals(prev.agentId()) ? prev.reconnectToken() : null);
 			McpLog effectiveLog = log != null ? log : (prev != null ? prev.log() : null);
-			return new BoundSession(connection, effectiveLog, normChannel, validAgent, persistent, effectiveToken);
+			Activity activity = prev != null && validAgent.equals(prev.agentId()) ? prev.activity() : new Activity();
+			return new BoundSession(connection, effectiveLog, normChannel, validAgent, persistent, effectiveToken,
+					activity);
 		});
 	}
 
@@ -291,16 +295,63 @@ public class TigerTeamEventHub {
 		return active;
 	}
 
+	Activity recordToolCall(McpConnection connection, String channel, String agentId) {
+		if (connection == null || connection.id() == null || agentId == null) {
+			return null;
+		}
+		BoundSession session = sessionsByKey
+				.get(sessionKey(connection.id(), TigerTeamStore.normalizeChannelName(channel)));
+		if (session == null || !session.agentId().equals(agentId)
+				|| connection.status() == McpConnection.Status.CLOSED) {
+			return null;
+		}
+		session.activity().lastCall.accumulateAndGet(System.currentTimeMillis(), Math::max);
+		return session.activity();
+	}
+
+	void recordGlobalToolCall(McpConnection connection, String channel) {
+		if (connection == null || connection.id() == null || connection.status() == McpConnection.Status.CLOSED) {
+			return;
+		}
+		String filter = channel == null || channel.isBlank() ? null : TigerTeamStore.normalizeChannelName(channel);
+		long now = System.currentTimeMillis();
+		for (BoundSession session : sessionsByKey.values()) {
+			if (connection.id().equals(session.connection().id())
+					&& (filter == null || filter.equals(session.channel()))) {
+				session.activity().lastCall.accumulateAndGet(now, Math::max);
+			}
+		}
+	}
+
+	private static ChannelAgentRef sample(BoundSession session, ChannelAgentRef previous) {
+		boolean waiting = session.activity().waits.get() > 0 || (previous != null && previous.waitingForEvents());
+		boolean persistent = session.persistent() || (previous != null && previous.persistentSession());
+		String last = TigerTeamStore.activityTimestamp(session.activity().lastCall.get());
+		if (previous != null && previous.lastToolCallAt().compareTo(last) > 0) {
+			last = previous.lastToolCallAt();
+		}
+		return new ChannelAgentRef(session.channel(), session.agentId(), persistent, waiting, last);
+	}
+
+	// Called while materializing a local member. Never reap sessions or call back into the store here.
+	ChannelAgentRef localActivity(String channel, String agentId) {
+		ChannelAgentRef result = null;
+		for (BoundSession session : sessionsByKey.values()) {
+			if (session.channel().equals(channel) && session.agentId().equals(agentId)
+					&& session.connection().status() != McpConnection.Status.CLOSED) {
+				result = sample(session, result);
+			}
+		}
+		return result;
+	}
+
 	public List<ChannelAgentRef> activeLocalSessions() {
 		reapClosedSessions();
 		Map<String, ChannelAgentRef> activeByAgent = new LinkedHashMap<>();
 		for (BoundSession s : sessionsByKey.values()) {
 			if (s.connection().status() != McpConnection.Status.CLOSED) {
 				String key = s.channel() + "::" + s.agentId();
-				ChannelAgentRef prev = activeByAgent.get(key);
-				if (prev == null || (!prev.persistentSession() && s.persistent())) {
-					activeByAgent.put(key, new ChannelAgentRef(s.channel(), s.agentId(), s.persistent()));
-				}
+				activeByAgent.put(key, sample(s, activeByAgent.get(key)));
 			}
 		}
 		return List.copyOf(activeByAgent.values());
@@ -316,7 +367,8 @@ public class TigerTeamEventHub {
 					if (disconnected == null) {
 						disconnected = new ArrayList<>();
 					}
-					disconnected.add(new ChannelAgentRef(s.channel(), s.agentId(), true));
+					disconnected.add(new ChannelAgentRef(s.channel(), s.agentId(), true, false,
+							TigerTeamStore.activityTimestamp(s.activity().lastCall.get())));
 				}
 			}
 		}
@@ -351,6 +403,13 @@ public class TigerTeamEventHub {
 	public Uni<PollResult> waitForEvents(
 		String rawChannel, long afterSeq, int limit, int timeoutSeconds, Set<EventType> typeFilter,
 		String mentionTargetAgentId, Cancellation cancellation, Progress progress) {
+		return waitForEvents(rawChannel, afterSeq, limit, timeoutSeconds, typeFilter, mentionTargetAgentId,
+				cancellation, progress, null);
+	}
+
+	Uni<PollResult> waitForEvents(
+		String rawChannel, long afterSeq, int limit, int timeoutSeconds, Set<EventType> typeFilter,
+		String mentionTargetAgentId, Cancellation cancellation, Progress progress, Activity activity) {
 		String channel = TigerTeamStore.normalizeChannelName(rawChannel);
 		PollResult immediate = store.pollEventsWithCursor(channel, afterSeq, limit, typeFilter, mentionTargetAgentId);
 		if (!immediate.events().isEmpty()) {
@@ -367,7 +426,18 @@ public class TigerTeamEventHub {
 					cancellation, emitter);
 			CopyOnWriteArrayList<EventWaiter> channelWaiters = waitersByChannel.computeIfAbsent(channel,
 					k -> new CopyOnWriteArrayList<>());
+			if (activity != null) {
+				activity.waits.incrementAndGet();
+			}
 			channelWaiters.add(waiter);
+			emitter.onTermination(() -> {
+				waiter.completed.set(true);
+				waiter.cancelFutures();
+				channelWaiters.remove(waiter);
+				if (activity != null) {
+					activity.waits.decrementAndGet();
+				}
+			});
 
 			// Re-check immediately after registration so no event between the initial check and add() is missed.
 			PollResult postReg = store.pollEventsWithCursor(channel, afterSeq, limit, typeFilter, mentionTargetAgentId);
@@ -388,10 +458,7 @@ public class TigerTeamEventHub {
 			}, clampedTimeout, TimeUnit.SECONDS);
 
 			waiter.attachFutures(heartbeatTask, timeoutTask);
-			emitter.onTermination(() -> {
-				waiter.cancelFutures();
-				channelWaiters.remove(waiter);
-			});
+
 		});
 	}
 
@@ -734,7 +801,13 @@ public class TigerTeamEventHub {
 	}
 
 	private record BoundSession(McpConnection connection, McpLog log, String channel, String agentId,
-			boolean persistent, String reconnectToken) {
+			boolean persistent, String reconnectToken, Activity activity) {
+	}
+
+	// A refresh of the same binding retains its counters. Rebinding another identity must never inherit them.
+	static final class Activity {
+		final AtomicLong lastCall = new AtomicLong();
+		final AtomicInteger waits = new AtomicInteger();
 	}
 
 	private static final class EventWaiter {

@@ -203,6 +203,13 @@ public class TigerTeamClusterService {
 	@org.eclipse.microprofile.config.inject.ConfigProperty(name = "quarkus.application.version", defaultValue = "")
 	String applicationVersion;
 
+	@org.eclipse.microprofile.config.inject.ConfigProperty(name = "quarkus.mcp.server.server-info.instructions")
+	String workerInstructions;
+
+	private String workerLoopHint() {
+		return workerInstructions + " Maximum wait: " + config.maxWaitSeconds() + " seconds.";
+	}
+
 	private final String nodeId = buildNodeId();
 	private final String hostLabel = resolveHostLabel();
 	private final String startedAt = Instant.now().toString();
@@ -403,6 +410,7 @@ public class TigerTeamClusterService {
 			return t;
 		});
 
+		store.setLocalActivitySource(nodeId, eventHub::localActivity);
 		eventHub.addDisconnectListener(this::onLocalSessionClosed);
 
 		if (config.lanEnabled().orElse(false) && configuredAuthToken().isEmpty()) {
@@ -880,7 +888,8 @@ public class TigerTeamClusterService {
 					resolvedAgentVersion, resolvedMcpProto, myServerVersion, myProtoVersion);
 			eventHub.rememberAgentToken(localJoin.member().channel(), localJoin.member().agentId(),
 					localJoin.reconnectToken());
-			return localJoin;
+			return new JoinResult(localJoin.createdChannel(), localJoin.member(), localJoin.state(),
+					localJoin.reconnectToken(), workerLoopHint());
 		}
 		boolean hasProvidedToken = reconnectToken != null && !reconnectToken.isBlank();
 		String spokeMintedToken = hasProvidedToken ? null : TigerTeamTlsAndAuth.randomHex(24);
@@ -926,7 +935,8 @@ public class TigerTeamClusterService {
 				proposedTokenHash, resolvedAgentVersion, resolvedMcpProto, myServerVersion, myProtoVersion)));
 		String finalToken = (res.reconnectToken() != null && !res.reconnectToken().isBlank()) ? res.reconnectToken()
 				: (hasProvidedToken ? reconnectToken.trim() : spokeMintedToken);
-		JoinResult finalRes = new JoinResult(res.createdChannel(), res.member(), res.state(), finalToken);
+		JoinResult finalRes = new JoinResult(res.createdChannel(), res.member(), res.state(), finalToken,
+				workerLoopHint());
 		eventHub.rememberAgentToken(finalRes.member().channel(), finalRes.member().agentId(), finalToken);
 		syncSnapshotFromActiveHubAsync();
 		return finalRes;
@@ -1194,7 +1204,7 @@ public class TigerTeamClusterService {
 			args.put("typeFilter", typeFilter.stream().map(Enum::name).toList());
 		}
 		args.put("mentionTargetAgentId", mentionTargetAgentId);
-		attachAgentToken(args, channel, mentionTargetAgentId);
+		// A mention filter narrows a public event stream. It never needs a member credential.
 		return callHubRpc("pollEventsWithCursor", args, POLL_RESULT_TYPE,
 				id -> store.pollEventsWithCursor(channel, afterSeq, limit, typeFilter, mentionTargetAgentId));
 	}
@@ -1771,7 +1781,7 @@ public class TigerTeamClusterService {
 		if (mode == ClusterMode.HUB) {
 			try {
 				store.markAgentOffline(disconnected.channel(), disconnected.agentId(), nodeId, "MCP session closed",
-						System.currentTimeMillis());
+						System.currentTimeMillis(), disconnected.lastToolCallAt());
 			} catch (Exception e) {
 				LOG.debug("Could not mark closed local session offline", e);
 			}

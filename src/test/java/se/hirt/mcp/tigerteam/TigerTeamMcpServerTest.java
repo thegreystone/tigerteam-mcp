@@ -411,6 +411,8 @@ class TigerTeamMcpServerTest {
 		assertNotNull(sessionId);
 
 		postMcp(sessionId, Map.of("jsonrpc", "2.0", "method", "notifications/initialized", "params", Map.of()));
+		assertTrue(parseJsonOrSseData(initResp.asString()).path("result").path("instructions").asString()
+				.contains("waitForEvents"));
 		Response rootsNotifResp = postMcp(sessionId,
 				Map.of("jsonrpc", "2.0", "method", "notifications/roots/list_changed", "params", Map.of()));
 		assertFalse(rootsNotifResp.asString().contains("\"error\""),
@@ -425,6 +427,9 @@ class TigerTeamMcpServerTest {
 						.asString());
 		assertFalse(joinJson.path("result").path("isError").asBoolean(false));
 
+		JsonNode joined = mapper.readTree(joinJson.path("result").path("content").get(0).path("text").asString());
+		assertTrue(joined.get("workerLoopHint").asString().contains("lastSeq"));
+		assertTrue(joined.get("workerLoopHint").asString().contains("120"));
 		JsonNode listedAgents = mapper.readTree(tools.listAgents("stateful-roots-ch", null, null, null, null, null));
 		assertEquals(1, listedAgents.get("count").asInt());
 		JsonNode geminiAgent = listedAgents.get("agents").get(0);
@@ -629,6 +634,131 @@ class TigerTeamMcpServerTest {
 		assertEquals(nonGitDir.toString(), nonGitMember.path("worktree").asString());
 		assertEquals("", nonGitMember.path("branch").asString(),
 				"Non-git explicit worktree must not inherit server user.dir branch");
+	}
+
+	@Inject
+	TigerTeamEventHub eventHub;
+
+	private static McpConnection activityConnection(String id) {
+		return (McpConnection) Proxy.newProxyInstance(McpConnection.class.getClassLoader(),
+				new Class<?>[] {McpConnection.class}, (proxy, method, args) -> switch (method.getName()) {
+				case "id" -> id;
+				case "status" -> McpConnection.Status.IN_OPERATION;
+				case "isTransient" -> false;
+				case "equals" -> proxy == args[0];
+				case "hashCode" -> System.identityHashCode(proxy);
+				default -> null;
+				});
+	}
+
+	private TigerTeamModel.ChannelMember activityMember(String channel) {
+		return store.getChannelState(channel, "owner", 1).caller();
+	}
+
+	@Test
+	void boundWaitActivitySurvivesOverlapAndClearsOnCompletionCancellationAndTimeout() throws Exception {
+		String ch = "bound-activity";
+		McpConnection conn = activityConnection("activity-1");
+		tools.joinChannel(ch, "owner", null, null, null, null, null, null, null, false, null, null, null, conn, null);
+		tools.joinChannel("other-activity", "owner", null, null, null, null, null, null, null, false, null, null, null,
+				conn, null);
+		String otherCall = activityMember("other-activity").lastToolCallAt();
+		long after = store.latestEventSeq(ch);
+		assertFalse(activityMember(ch).waitingForEvents());
+		var first = tools.waitForEvents(ch, after, 30, 10, null, false, null, conn, null, null, null)
+				.subscribeAsCompletionStage();
+		var second = tools.waitForEvents(ch, after, 30, 10, null, true, null, conn, null, null, null)
+				.subscribeAsCompletionStage();
+		try {
+			assertTrue(activityMember(ch).waitingForEvents());
+			assertFalse(activityMember("other-activity").waitingForEvents());
+			assertEquals(otherCall, activityMember("other-activity").lastToolCallAt());
+			assertTrue(eventHub.activeLocalSessions().stream()
+					.anyMatch(ref -> ref.channel().equals(ch) && ref.waitingForEvents()));
+			assertTrue(mapper.readTree(tools.listAgents(ch, null, null, null, null, null)).get("agents").get(0)
+					.get("waitingForEvents").asBoolean());
+			assertEquals(after, store.latestEventSeq(ch));
+			second.cancel(false);
+			assertTrue(activityMember(ch).waitingForEvents(), "unfiltered wait must remain visible");
+			store.postMessage(ch, "owner", "CHAT", null, "no mention", List.of());
+			first.get(5, TimeUnit.SECONDS);
+			assertFalse(activityMember(ch).waitingForEvents());
+			tools.waitForEvents(ch, after, 10, 10, null, false, null, conn, null, null, null).await()
+					.atMost(Duration.ofSeconds(2));
+			assertFalse(activityMember(ch).waitingForEvents(), "immediate poll hit must not register");
+			tools.waitForEvents(ch, store.latestEventSeq(ch), 1, 10, null, false, null, conn, null, null, null).await()
+					.atMost(Duration.ofSeconds(5));
+			assertFalse(activityMember(ch).waitingForEvents());
+			assertTrue(activityMember(ch).lastToolCallAt().compareTo(otherCall) > 0);
+			assertThrows(ToolCallException.class, () -> tools.pollEvents(ch, 0, 10, null, true, "different", conn));
+		} finally {
+			first.cancel(false);
+			second.cancel(false);
+		}
+	}
+
+	@Test
+	void unboundFilteredListenerCannotAcquireIdentityOrActivityCredit() throws Exception {
+		String ch = "listener-filter";
+		var owner = store.joinChannel(ch, "owner", null, null, null, null, null, false, null, "remote-owner", true)
+				.member();
+		long after = store.latestEventSeq(ch);
+		McpConnection listener = activityConnection("unbound-listener");
+		var wait = tools.waitForEvents(ch, after, 10, 5, null, true, "owner", listener, null, null, null)
+				.subscribeAsCompletionStage();
+		try {
+			assertFalse(activityMember(ch).waitingForEvents());
+			assertTrue(eventHub.activeLocalSessions().stream().noneMatch(a -> a.channel().equals(ch)));
+			store.postMessage(ch, "operator", null, null, "unrelated", List.of());
+			assertFalse(wait.isDone());
+			store.postMessage(ch, "operator", null, null, "request for @owner", List.of());
+			ToolResponse response = wait.get(5, TimeUnit.SECONDS);
+			assertEquals(1, mapper.readTree(((TextContent) response.firstContent()).text()).get("count").asInt());
+			assertEquals(1, mapper.readTree(tools.pollEvents(ch, after, 5, null, true, "owner", listener)).get("count")
+					.asInt());
+			assertThrows(ToolCallException.class, () -> tools.pollEvents(ch, after, 5, null, true, null, listener));
+			assertThrows(ToolCallException.class,
+					() -> tools.pollEvents(ch, after, 5, null, true, "operator", listener));
+			assertThrows(ToolCallException.class,
+					() -> tools.postMessage(ch, "denied", null, null, null, "owner", listener, null));
+			assertThrows(ToolCallException.class, () -> tools.getChannelState(ch, "owner", 1, listener));
+			assertEquals(owner, activityMember(ch));
+		} finally {
+			wait.cancel(false);
+		}
+	}
+
+	private record LegacyRef(String channel, String agentId, boolean persistentSession) {
+	}
+
+	private record LegacyMember(String channel, String agentId, String lastSeenAt, int protocolVersion) {
+	}
+
+	@Test
+	void injectedMapperAcceptsOldAndNewActivityFieldsInBothDirections() {
+		var member = store.joinChannel("legacy-activity", "owner", null, null, null, null, null, false, null).member();
+		var tree = (tools.jackson.databind.node.ObjectNode) mapper.valueToTree(member);
+		assertFalse(tree.get("waitingForEvents").asBoolean());
+		assertFalse(tree.get("lastToolCallAt").asString().isBlank());
+		assertEquals("owner", mapper.treeToValue(tree, LegacyMember.class).agentId());
+		tree.remove("lastToolCallAt");
+		tree.remove("waitingForEvents");
+		var oldMember = mapper.treeToValue(tree, TigerTeamModel.ChannelMember.class);
+		assertFalse(oldMember.waitingForEvents());
+		assertEquals("", oldMember.lastToolCallAt());
+		tree.putNull("waitingForEvents");
+		tree.putNull("lastToolCallAt");
+		var agent = mapper.treeToValue(tree, TigerTeamModel.AgentInfo.class);
+		assertFalse(agent.waitingForEvents());
+		assertEquals("", agent.lastToolCallAt());
+		var oldRef = new LegacyRef("legacy-activity", "owner", true);
+		var ref = mapper.convertValue(oldRef, TigerTeamModel.ChannelAgentRef.class);
+		assertFalse(ref.waitingForEvents());
+		assertEquals("", ref.lastToolCallAt());
+		assertEquals(oldRef, mapper.convertValue(
+				new TigerTeamModel.ChannelAgentRef(ref.channel(), ref.agentId(), true, true, member.lastToolCallAt()),
+				LegacyRef.class));
+		assertEquals("", mapper.convertValue(Map.of("createdChannel", false), JoinResult.class).workerLoopHint());
 	}
 
 	private Response postMcp(String sessionId, Map<String, Object> body) throws Exception {

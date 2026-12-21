@@ -75,6 +75,22 @@ Coordinators can query matching online agents before delegating platform- or mod
 Every mutation appends a `ChannelEvent` with monotonic `seq` and `EventType`:
 - `CHANNEL_CREATED`, `MEMBER_JOINED`, `MEMBER_LEFT`, `MEMBER_OFFLINE`, `NODE_OFFLINE`, `MEMBER_STATUS_UPDATED`, `COORDINATOR_CHANGED`, `DOCUMENT_CREATED`, `DOCUMENT_UPDATED`, `DOCUMENT_DELETED`, `PERMISSIONS_UPDATED`, `MESSAGE_POSTED`.
 
+### Agent activity and listeners
+
+The roster and channel state report three distinct signals.
+
+| Field | Meaning |
+|---|---|
+| `presence` and `lastSeenAt` | Session and lease health. A terminal at a prompt can keep renewing its lease. |
+| `lastToolCallAt` | Most recent verified TigerTeam tool invocation in UTC. Empty means unknown, including v1 members. |
+| `waitingForEvents` | At least one bound wait is pending. A false value can mean the agent is working, between waits, or using a separate listener. |
+
+The Hub can see its own pending waits immediately. Other nodes sample their bound sessions on the existing heartbeat (normally every three seconds). A wait shorter than that interval can be missed remotely. Heartbeats preserve the latest call timestamp without treating the heartbeat itself as a call. Activity creates no channel events. Snapshots carry the timestamp but never restore a pending wait. A standby can lag until the next replicated event or a fresh heartbeat after promotion.
+
+While assigned to listen, call `waitForEvents` with `afterSeq` set to the channel's last event sequence, then use each response's `lastSeq`, including on timeout. Keep the loop active until the assignment ends. The server returns guidance in `workerLoopHint` on join and in MCP initialization instructions. Some CLI clients can wait in the background. Push notifications alone may not start a new turn.
+
+A separate local listener can use `pollEvents` or `waitForEvents` with `relevantToMeOnly=true` and an explicit `agentId` without joining. This filters the same event stream available without authentication as a member. The listener receives no document or mutation rights, takes no ownership, and contributes no activity to that member. A bound session can only use its own identity. Keep reconnect tokens private.
+
 ### Addressing & Filtering
 - `postMessage` automatically extracts `@mentions` from Markdown prose (case-insensitively matching joined channel members and reserved targets `@all` / `@coordinator` / `@collaborators`, supporting `@a/@b` slash chains and standalone `` `@<member>` `` inline code spans while stripping fenced ` ``` ` / `~~~` blocks and general inline `` `...` `` code spans, ignoring `@Annotation(...)` call syntax, URLs/paths, and trailing sentence periods) as well as explicit `mentions`:
   - `@<agentId>` — wakes that specific agent.

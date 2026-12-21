@@ -135,6 +135,7 @@ class NativeImageSanityIT {
 							+ "\"model\":\"Gemini Carbon\",\"effort\":\"high\"}}}");
 			String joinResp = readResponse(stdout, 3, 10_000);
 			assertNotNull(joinResp, "No response for joinChannel");
+			assertTrue(joinResp.contains("workerLoopHint"));
 			assertTrue(joinResp.contains("COORDINATOR") && joinResp.contains("PLAN.md"),
 					"Expected COORDINATOR + PLAN.md in joinChannel response: " + joinResp);
 
@@ -145,7 +146,8 @@ class NativeImageSanityIT {
 			assertNotNull(listResp, "No response for listAgents");
 			assertTrue(
 					listResp.contains("Gemini Carbon") && listResp.contains("agy") && listResp.contains("2025-11-25")
-							&& listResp.contains("protocolVersion"),
+							&& listResp.contains("protocolVersion") && listResp.contains("waitingForEvents")
+							&& listResp.contains("lastToolCallAt"),
 					"Expected runtime and protocol metadata in listAgents response: " + listResp);
 
 			// 5. writeDocument + readDocument + mirrored Markdown on disk

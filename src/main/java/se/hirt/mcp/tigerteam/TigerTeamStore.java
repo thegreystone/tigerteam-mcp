@@ -76,6 +76,10 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.time.Instant;
+import java.time.format.DateTimeFormatter;
+import java.time.format.DateTimeFormatterBuilder;
+import java.time.format.DateTimeParseException;
+import java.util.function.BiFunction;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -127,6 +131,34 @@ public class TigerTeamStore {
 	String applicationVersion;
 
 	private final Object writeLock = new Object();
+
+	// Fixed precision UTC strings sort chronologically, including on exact second boundaries.
+	private static final DateTimeFormatter ACTIVITY_TIME = new DateTimeFormatterBuilder().appendInstant(3)
+			.toFormatter();
+
+	static String activityTimestamp(long timeMs) {
+		return timeMs > 0 ? ACTIVITY_TIME.format(Instant.ofEpochMilli(timeMs)) : "";
+	}
+
+	private static String boundedActivity(String timestamp, long nowMs) {
+		if (timestamp == null || timestamp.isEmpty()) {
+			return "";
+		}
+		try {
+			return activityTimestamp(Math.min(nowMs, Instant.parse(timestamp).toEpochMilli()));
+		} catch (DateTimeParseException | ArithmeticException ignored) {
+			return "";
+		}
+	}
+
+	private volatile String localActivityNode;
+	private volatile BiFunction<String, String, ChannelAgentRef> localActivity;
+
+	void setLocalActivitySource(String nodeId, BiFunction<String, String, ChannelAgentRef> source) {
+		localActivity = source;
+		localActivityNode = nodeId;
+	}
+
 	private final List<Consumer<StoreMutation>> listeners = new CopyOnWriteArrayList<>();
 
 	private Path dataDirPath;
@@ -732,6 +764,8 @@ public class TigerTeamStore {
 				ensureColumn(conn, "channel_members", "mcp_protocol_version", "TEXT NOT NULL DEFAULT ''");
 				ensureColumn(conn, "channel_members", "server_version", "TEXT NOT NULL DEFAULT ''");
 				ensureColumn(conn, "channel_members", "protocol_version", "INTEGER NOT NULL DEFAULT 1");
+				ensureColumn(conn, "channel_members", "last_tool_call_at", "TEXT NOT NULL DEFAULT ''");
+				ensureColumn(conn, "channel_members", "waiting_until_ms", "INTEGER NOT NULL DEFAULT 0");
 
 				st.execute("""
 						CREATE TABLE IF NOT EXISTS cluster_meta (
@@ -1275,15 +1309,16 @@ public class TigerTeamStore {
 						} else {
 							effectiveBranch = nonBlankOr(autoBranch, "");
 						}
-						try (PreparedStatement ps = conn.prepareStatement("""
-								UPDATE channel_members
-								SET display_name = ?, role = ?, presence = 'ONLINE', owner_node_id = ?,
-								    persistent_session = ?, lease_expires_ms = ?, harness = ?, model = ?, effort = ?,
-								    os = ?, arch = ?, worktree = ?, branch = ?, status = ?, last_seen_at = ?,
-								    session_token_hash = ?, agent_version = ?, mcp_protocol_version = ?,
-								    server_version = ?, protocol_version = ?
-								WHERE channel = ? AND agent_id = ?
-								""")) {
+						try (PreparedStatement ps = conn.prepareStatement(
+								"""
+										UPDATE channel_members
+										SET display_name = ?, role = ?, presence = 'ONLINE', owner_node_id = ?,
+										    persistent_session = ?, lease_expires_ms = ?, harness = ?, model = ?, effort = ?,
+										    os = ?, arch = ?, worktree = ?, branch = ?, status = ?, last_seen_at = ?,
+										    session_token_hash = ?, agent_version = ?, mcp_protocol_version = ?,
+										    server_version = ?, protocol_version = ?, last_tool_call_at = ?, waiting_until_ms = 0
+										WHERE channel = ? AND agent_id = ?
+										""")) {
 							ps.setString(1, nonBlankOr(displayName, existing.displayName()));
 							ps.setString(2, assignedRole.name());
 							ps.setString(3, nextOwnerNode);
@@ -1303,8 +1338,9 @@ public class TigerTeamStore {
 							ps.setString(17, nextMcpProto);
 							ps.setString(18, nextServerVersion);
 							ps.setInt(19, nextProtoVersion);
-							ps.setString(20, channel);
-							ps.setString(21, agentId);
+							ps.setString(20, nextProtoVersion >= 2 ? activityTimestamp(nowMs) : "");
+							ps.setString(21, channel);
+							ps.setString(22, agentId);
 							ps.executeUpdate();
 						}
 					} else {
@@ -1331,8 +1367,8 @@ public class TigerTeamStore {
 											channel, agent_id, display_name, role, presence, owner_node_id,
 											persistent_session, lease_expires_ms, harness, model, effort, os, arch,
 											worktree, branch, status, active_milestone, files_touched, joined_at, last_seen_at,
-											session_token_hash, agent_version, mcp_protocol_version, server_version, protocol_version
-										) VALUES (?, ?, ?, ?, 'ONLINE', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+											session_token_hash, agent_version, mcp_protocol_version, server_version, protocol_version, last_tool_call_at
+										) VALUES (?, ?, ?, ?, 'ONLINE', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 										""")) {
 							ps.setString(1, channel);
 							ps.setString(2, agentId);
@@ -1358,6 +1394,7 @@ public class TigerTeamStore {
 							ps.setString(22, nextMcpProto);
 							ps.setString(23, nextServerVersion);
 							ps.setInt(24, nextProtoVersion);
+							ps.setString(25, nextProtoVersion >= 2 ? activityTimestamp(nowMs) : "");
 							ps.executeUpdate();
 						}
 					}
@@ -1565,7 +1602,7 @@ public class TigerTeamStore {
 					try (PreparedStatement ps = conn.prepareStatement("""
 							UPDATE channel_members
 							SET session_token_hash = '', presence = 'OFFLINE', persistent_session = 0,
-							    lease_expires_ms = 0, last_seen_at = ?
+							    lease_expires_ms = 0, waiting_until_ms = 0, last_seen_at = ?
 							WHERE channel = ? AND agent_id = ?
 							""")) {
 						ps.setString(1, now);
@@ -2649,14 +2686,15 @@ public class TigerTeamStore {
 
 	private List<ChannelMember> listMembersInternal(Connection conn, String channel) throws SQLException {
 		List<ChannelMember> out = new ArrayList<>();
-		try (PreparedStatement ps = conn.prepareStatement("""
-				SELECT channel, agent_id, display_name, role, presence, owner_node_id, harness, model, effort, os, arch,
-				       worktree, branch, status, active_milestone, files_touched, joined_at, last_seen_at,
-				       agent_version, mcp_protocol_version, server_version, protocol_version
-				FROM channel_members
-				WHERE channel = ?
-				ORDER BY CASE WHEN role = 'COORDINATOR' THEN 0 ELSE 1 END, joined_at ASC, agent_id ASC
-				""")) {
+		try (PreparedStatement ps = conn.prepareStatement(
+				"""
+						SELECT channel, agent_id, display_name, role, presence, owner_node_id, harness, model, effort, os, arch,
+						       worktree, branch, status, active_milestone, files_touched, joined_at, last_seen_at,
+						       agent_version, mcp_protocol_version, server_version, protocol_version, last_tool_call_at, waiting_until_ms
+						FROM channel_members
+						WHERE channel = ?
+						ORDER BY CASE WHEN role = 'COORDINATOR' THEN 0 ELSE 1 END, joined_at ASC, agent_id ASC
+						""")) {
 			ps.setString(1, channel);
 			try (ResultSet rs = ps.executeQuery()) {
 				while (rs.next()) {
@@ -2723,13 +2761,14 @@ public class TigerTeamStore {
 	}
 
 	private ChannelMember findMember(Connection conn, String channel, String agentId) throws SQLException {
-		try (PreparedStatement ps = conn.prepareStatement("""
-				SELECT channel, agent_id, display_name, role, presence, owner_node_id, harness, model, effort, os, arch,
-				       worktree, branch, status, active_milestone, files_touched, joined_at, last_seen_at,
-				       agent_version, mcp_protocol_version, server_version, protocol_version
-				FROM channel_members
-				WHERE channel = ? AND agent_id = ?
-				""")) {
+		try (PreparedStatement ps = conn.prepareStatement(
+				"""
+						SELECT channel, agent_id, display_name, role, presence, owner_node_id, harness, model, effort, os, arch,
+						       worktree, branch, status, active_milestone, files_touched, joined_at, last_seen_at,
+						       agent_version, mcp_protocol_version, server_version, protocol_version, last_tool_call_at, waiting_until_ms
+						FROM channel_members
+						WHERE channel = ? AND agent_id = ?
+						""")) {
 			ps.setString(1, channel);
 			ps.setString(2, agentId);
 			try (ResultSet rs = ps.executeQuery()) {
@@ -2912,7 +2951,7 @@ public class TigerTeamStore {
 				rs.getString("updated_at"));
 	}
 
-	private static ChannelMember readMember(ResultSet rs) throws SQLException {
+	private ChannelMember readMember(ResultSet rs) throws SQLException {
 		String rawPresence = rs.getString("presence");
 		AgentPresence presence;
 		try {
@@ -2929,13 +2968,25 @@ public class TigerTeamStore {
 		String mcpProto = rs.getString("mcp_protocol_version");
 		String serverVersion = rs.getString("server_version");
 		int protoVersion = rs.getInt("protocol_version");
-		return new ChannelMember(rs.getString("channel"), rs.getString("agent_id"), rs.getString("display_name"),
+		String channel = rs.getString("channel");
+		String agentId = rs.getString("agent_id");
+		String lastCall = rs.getString("last_tool_call_at");
+		boolean waiting = rs.getLong("waiting_until_ms") > System.currentTimeMillis();
+		if (ownerNode != null && ownerNode.equals(localActivityNode)) {
+			ChannelAgentRef sample = localActivity.apply(channel, agentId);
+			waiting = sample != null && sample.waitingForEvents();
+			if (sample != null && sample.lastToolCallAt().compareTo(lastCall) > 0) {
+				lastCall = sample.lastToolCallAt();
+			}
+		}
+		return new ChannelMember(channel, agentId, rs.getString("display_name"),
 				ChannelRole.valueOf(rs.getString("role")), presence, ownerNode != null ? ownerNode : "",
 				rs.getString("harness"), model != null ? model : "", effort != null ? effort : "", os != null ? os : "",
 				arch != null ? arch : "", rs.getString("worktree"), rs.getString("branch"), rs.getString("status"),
 				rs.getString("active_milestone"), rs.getString("files_touched"), rs.getString("joined_at"),
 				rs.getString("last_seen_at"), agentVersion != null ? agentVersion : "",
-				mcpProto != null ? mcpProto : "", serverVersion != null ? serverVersion : "", protoVersion);
+				mcpProto != null ? mcpProto : "", serverVersion != null ? serverVersion : "", protoVersion,
+				protoVersion >= 2 && presence == AgentPresence.ONLINE && waiting, protoVersion >= 2 ? lastCall : "");
 	}
 
 	private static RawDocRow readRawDoc(ResultSet rs) throws SQLException {
@@ -3390,6 +3441,11 @@ public class TigerTeamStore {
 
 	public void markAgentOffline(
 		String rawChannel, String rawAgentId, String expectedOwnerNodeId, String reason, long nowMs) {
+		markAgentOffline(rawChannel, rawAgentId, expectedOwnerNodeId, reason, nowMs, "");
+	}
+
+	void markAgentOffline(
+		String rawChannel, String rawAgentId, String expectedOwnerNodeId, String reason, long nowMs, String lastCall) {
 		String channel = normalizeChannelName(rawChannel);
 		String agentId = validateAgentId(rawAgentId, false);
 		String nowIso = Instant.ofEpochMilli(nowMs).toString();
@@ -3400,7 +3456,8 @@ public class TigerTeamStore {
 				conn.setAutoCommit(false);
 				try {
 					markMemberOfflineInternal(conn, channel, agentId, expectedOwnerNodeId,
-							nonBlankOr(reason, "MCP session closed"), nowIso, emitted);
+							nonBlankOr(reason, "MCP session closed"), nowIso, emitted,
+							boundedActivity(lastCall, nowMs));
 					conn.commit();
 				} catch (Exception e) {
 					conn.rollback();
@@ -3477,7 +3534,7 @@ public class TigerTeamStore {
 						if (disc != null && disc.channel() != null && disc.agentId() != null) {
 							markMemberOfflineInternal(conn, normalizeChannelName(disc.channel()),
 									validateAgentId(disc.agentId(), false), nodeId, "MCP session closed", nowIso,
-									emitted);
+									emitted, boundedActivity(disc.lastToolCallAt(), nowMs));
 						}
 					}
 
@@ -3490,8 +3547,10 @@ public class TigerTeamStore {
 								    lease_expires_ms = ?,
 								    last_seen_at = ?,
 								    server_version = CASE WHEN ? <> '' THEN ? ELSE server_version END,
-								    protocol_version = ?
-								WHERE channel = ? AND agent_id = ?
+								    protocol_version = ?,
+								    last_tool_call_at = MAX(last_tool_call_at, ?),
+								    waiting_until_ms = ?
+								WHERE channel = ? AND agent_id = ? AND (owner_node_id = ? OR owner_node_id = '')
 								""")) {
 							for (ChannelAgentRef ref : active) {
 								if (ref == null || ref.channel() == null || ref.agentId() == null) {
@@ -3504,8 +3563,12 @@ public class TigerTeamStore {
 								ps.setString(5, nodeServerVersion);
 								ps.setString(6, nodeServerVersion);
 								ps.setInt(7, nodeProtoVersion);
-								ps.setString(8, normalizeChannelName(ref.channel()));
-								ps.setString(9, validateAgentId(ref.agentId(), false));
+								ps.setString(8,
+										nodeProtoVersion >= 2 ? boundedActivity(ref.lastToolCallAt(), nowMs) : "");
+								ps.setLong(9, nodeProtoVersion >= 2 && ref.waitingForEvents() ? expiresAt : 0L);
+								ps.setString(10, normalizeChannelName(ref.channel()));
+								ps.setString(11, validateAgentId(ref.agentId(), false));
+								ps.setString(12, nodeId);
 								ps.executeUpdate();
 							}
 						}
@@ -3611,7 +3674,7 @@ public class TigerTeamStore {
 						} else {
 							try (PreparedStatement ps = conn.prepareStatement("""
 									UPDATE channel_members
-									SET presence = 'IDLE'
+									SET presence = 'IDLE', waiting_until_ms = 0
 									WHERE channel = ? AND agent_id = ? AND presence = 'ONLINE'
 									""")) {
 								ps.setString(1, row.channel());
@@ -3729,6 +3792,12 @@ public class TigerTeamStore {
 	private boolean markMemberOfflineInternal(
 		Connection conn, String channel, String agentId, String expectedOwnerNodeId, String reason, String nowIso,
 		List<StoreMutation> emitted) throws SQLException {
+		return markMemberOfflineInternal(conn, channel, agentId, expectedOwnerNodeId, reason, nowIso, emitted, "");
+	}
+
+	private boolean markMemberOfflineInternal(
+		Connection conn, String channel, String agentId, String expectedOwnerNodeId, String reason, String nowIso,
+		List<StoreMutation> emitted, String finalCall) throws SQLException {
 		ChannelMember existing = findMember(conn, channel, agentId);
 		if (existing == null || existing.presence() == AgentPresence.OFFLINE) {
 			return false;
@@ -3741,11 +3810,13 @@ public class TigerTeamStore {
 
 		try (PreparedStatement ps = conn.prepareStatement("""
 				UPDATE channel_members
-				SET presence = 'OFFLINE', lease_expires_ms = 0
+				SET presence = 'OFFLINE', lease_expires_ms = 0, waiting_until_ms = 0,
+				    last_tool_call_at = MAX(last_tool_call_at, ?)
 				WHERE channel = ? AND agent_id = ?
 				""")) {
-			ps.setString(1, channel);
-			ps.setString(2, agentId);
+			ps.setString(1, existing.protocolVersion() >= 2 ? finalCall : "");
+			ps.setString(2, channel);
+			ps.setString(3, agentId);
 			ps.executeUpdate();
 		}
 		touchChannel(conn, channel, nowIso);
@@ -3786,13 +3857,14 @@ public class TigerTeamStore {
 		ChannelRole roleFilter = ChannelRole.parse(rawOptionalRole, null);
 		Set<String> connected = connectedChannelAgentKeys != null ? connectedChannelAgentKeys : Set.of();
 
-		StringBuilder sql = new StringBuilder("""
-				SELECT channel, agent_id, display_name, role, presence, owner_node_id, harness, model, effort, os, arch,
-				       worktree, branch, status, active_milestone, files_touched, joined_at, last_seen_at,
-				       agent_version, mcp_protocol_version, server_version, protocol_version
-				FROM channel_members
-				WHERE 1 = 1
-				""");
+		StringBuilder sql = new StringBuilder(
+				"""
+						SELECT channel, agent_id, display_name, role, presence, owner_node_id, harness, model, effort, os, arch,
+						       worktree, branch, status, active_milestone, files_touched, joined_at, last_seen_at,
+						       agent_version, mcp_protocol_version, server_version, protocol_version, last_tool_call_at, waiting_until_ms
+						FROM channel_members
+						WHERE 1 = 1
+						""");
 		List<String> params = new ArrayList<>();
 		if (channelFilter != null) {
 			sql.append(" AND channel = ?");
@@ -3824,7 +3896,8 @@ public class TigerTeamStore {
 					out.add(new AgentInfo(m.channel(), m.agentId(), m.displayName(), m.role(), presence,
 							m.ownerNodeId(), m.harness(), m.model(), m.effort(), m.os(), m.arch(), m.worktree(),
 							m.branch(), m.status(), m.activeMilestone(), m.filesTouched(), m.joinedAt(), m.lastSeenAt(),
-							m.agentVersion(), m.mcpProtocolVersion(), m.serverVersion(), m.protocolVersion()));
+							m.agentVersion(), m.mcpProtocolVersion(), m.serverVersion(), m.protocolVersion(),
+							m.waitingForEvents(), m.lastToolCallAt()));
 				}
 			}
 			return out;
@@ -3883,7 +3956,7 @@ public class TigerTeamStore {
 						"""
 								SELECT channel, agent_id, display_name, role, presence, owner_node_id, harness, model, effort, os, arch,
 								       worktree, branch, status, active_milestone, files_touched, joined_at, last_seen_at, session_token_hash,
-								       agent_version, mcp_protocol_version, server_version, protocol_version
+								       agent_version, mcp_protocol_version, server_version, protocol_version, last_tool_call_at, waiting_until_ms
 								FROM channel_members
 								ORDER BY channel ASC, agent_id ASC
 								""");
@@ -4152,8 +4225,8 @@ public class TigerTeamStore {
 											channel, agent_id, display_name, role, presence, owner_node_id,
 											persistent_session, lease_expires_ms, harness, model, effort, os, arch,
 											worktree, branch, status, active_milestone, files_touched, joined_at, last_seen_at,
-											session_token_hash, agent_version, mcp_protocol_version, server_version, protocol_version
-										) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+											session_token_hash, agent_version, mcp_protocol_version, server_version, protocol_version, last_tool_call_at
+										) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 										""")) {
 							ps.setString(1, safeCh);
 							ps.setString(2, safeAgent);
@@ -4180,6 +4253,8 @@ public class TigerTeamStore {
 							ps.setString(23, PlatformInfo.normalizeMcpProtocolVersion(m.mcpProtocolVersion()));
 							ps.setString(24, PlatformInfo.normalizeVersion(m.serverVersion()));
 							ps.setInt(25, TigerTeamModel.normalizeProtocolVersion(m.protocolVersion()));
+							// A wait is local to a live connection. Never revive one from snapshot data.
+							ps.setString(26, boundedActivity(m.lastToolCallAt(), System.currentTimeMillis()));
 							ps.executeUpdate();
 						}
 					}

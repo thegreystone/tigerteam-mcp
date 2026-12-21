@@ -130,13 +130,13 @@ class TigerTeamMdnsAndFailoverTest {
 		assertEquals("Linux", peer.os());
 		assertEquals("x86_64", peer.arch());
 		assertEquals(120, peer.ttlSeconds());
-		assertEquals(1, peer.protocolVersion());
+		assertEquals(TigerTeamModel.CLUSTER_PROTOCOL_VERSION, peer.protocolVersion());
 		assertEquals(1, peer.minProtocolVersion());
 		assertFalse(peer.goodbye());
 		assertFalse(peer.isExpired(Instant.now()));
 		assertTrue(peer.isExpired(Instant.now().plusSeconds(125)));
 
-		// Explicit future protocol range (pv=2, minpv=2) round-trips through mDNS TXT, while legacy <=0 normalizes to v1
+		// Explicit strict protocol range (pv=2, minpv=2) round-trips through mDNS TXT, while legacy <=0 normalizes to v1
 		AdvertisedHub v2Hub = new AdvertisedHub("v2-hub-node", "linux-box", "https", 9443, 7L, 12L, "Linux", "x86_64",
 				true, 2, 2);
 		byte[] v2Announce = TigerTeamMdnsService.encodeAnnouncementPacket(v2Hub, sender, 120);

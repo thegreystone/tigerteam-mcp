@@ -103,19 +103,38 @@ public class TigerTeamTools {
 				throw new ToolCallException(
 						operation + ": provide 'agentId' (or call joinChannel first on this MCP connection)");
 			}
+			eventHub.recordToolCall(connection, channel, resolved);
 			return resolved;
 		} catch (Exception e) {
 			throw failure(operation, e);
 		}
 	}
 
-	@Tool(description = "Returns the TigerTeam MCP Server version.", annotations = @Tool.Annotations(readOnlyHint = true, destructiveHint = false, idempotentHint = true))
 	public String getVersion() {
+		return getVersion(null);
+	}
+
+	public String getClusterStatus() {
+		return getClusterStatus(null);
+	}
+
+	public String listChannels() {
+		return listChannels(null);
+	}
+
+	public String listAgents(String channel, String role, String os, String arch, String harness, String model) {
+		return listAgents(channel, role, os, arch, harness, model, null);
+	}
+
+	@Tool(description = "Returns the TigerTeam MCP Server version.", annotations = @Tool.Annotations(readOnlyHint = true, destructiveHint = false, idempotentHint = true))
+	public String getVersion(McpConnection connection) {
+		eventHub.recordGlobalToolCall(connection, null);
 		return "tigerteam-mcp-server " + applicationVersion;
 	}
 
 	@Tool(description = "Returns this node's cluster status (HUB or SPOKE), active Hub URL/epoch, live node heartbeat leases, and LAN peers discovered via mDNS (_tigerteam-mcp._tcp.local.).", annotations = @Tool.Annotations(readOnlyHint = true, destructiveHint = false, idempotentHint = true))
-	public String getClusterStatus() {
+	public String getClusterStatus(McpConnection connection) {
+		eventHub.recordGlobalToolCall(connection, null);
 		try {
 			return toJson(cluster.getClusterStatus());
 		} catch (Exception e) {
@@ -124,7 +143,8 @@ public class TigerTeamTools {
 	}
 
 	@Tool(description = "Lists all active collaboration channels, their current coordinator, member/document counts, and latest event sequence.", annotations = @Tool.Annotations(readOnlyHint = true, destructiveHint = false, idempotentHint = true))
-	public String listChannels() {
+	public String listChannels(McpConnection connection) {
+		eventHub.recordGlobalToolCall(connection, null);
 		try {
 			List<ChannelSummary> channels = cluster.listChannels();
 			return toJson(Map.of("count", channels.size(), "channels", channels));
@@ -133,7 +153,7 @@ public class TigerTeamTools {
 		}
 	}
 
-	@Tool(description = "Lists participating agents (across a specific channel, or across all channels when 'channel' is omitted), including their COORDINATOR/COLLABORATOR role, ONLINE/IDLE/OFFLINE liveness, model/effort/harness (e.g. 'Gemini Carbon', 'high', 'agy'), harness/client agentVersion, negotiated mcpProtocolVersion (e.g. '2025-11-25'), hosting TigerTeam serverVersion (e.g. '0.1.0') and cluster protocolVersion (e.g. 1), OS and CPU architecture (e.g. 'Windows', 'x86_64'), hosting MCP nodeId, branch, worktree, status, active milestone, and touched files. Supports filtering by channel, role, OS, architecture, harness, and model.", annotations = @Tool.Annotations(readOnlyHint = true, destructiveHint = false, idempotentHint = true))
+	@Tool(description = "Lists participating agents (across a specific channel, or across all channels when 'channel' is omitted), including their COORDINATOR/COLLABORATOR role, ONLINE/IDLE/OFFLINE liveness, lastToolCallAt (verified use, empty if unknown), waitingForEvents (a known bound wait, false does not imply unreachable), model/effort/harness (e.g. 'Gemini Carbon', 'high', 'agy'), harness/client agentVersion, negotiated mcpProtocolVersion (e.g. '2025-11-25'), hosting TigerTeam serverVersion (e.g. '0.1.0') and cluster protocolVersion (e.g. 1), OS and CPU architecture (e.g. 'Windows', 'x86_64'), hosting MCP nodeId, branch, worktree, status, active milestone, and touched files. Supports filtering by channel, role, OS, architecture, harness, and model.", annotations = @Tool.Annotations(readOnlyHint = true, destructiveHint = false, idempotentHint = true))
 	public String listAgents(
 		@ToolArg(description = "Optional channel filter (e.g. 'diskspace'); omit to list agents across all channels", required = false)
 		String channel,
@@ -146,8 +166,9 @@ public class TigerTeamTools {
 		@ToolArg(description = "Optional harness filter (e.g. 'agy', 'claude-code', 'codex')", required = false)
 		String harness,
 		@ToolArg(description = "Optional model substring filter (e.g. 'Gemini Carbon', 'Opus', 'Codex')", required = false)
-		String model) {
+		String model, McpConnection connection) {
 		try {
+			eventHub.recordGlobalToolCall(connection, channel);
 			List<AgentInfo> agents = cluster.listAgents(channel, role, os, arch, harness, model);
 			Map<String, Object> out = new LinkedHashMap<>();
 			if (channel != null && !channel.isBlank()) {
@@ -201,6 +222,7 @@ public class TigerTeamTools {
 				creator = (agentId != null && !agentId.isBlank()) ? TigerTeamStore.validateAgentId(agentId, false)
 						: "mcp-client";
 			}
+			eventHub.recordToolCall(connection, channel, creator);
 			ChannelSummary summary = cluster.createChannel(channel, description, creator, initialPlan);
 			List<Content> contents = new ArrayList<>();
 			contents.add(new TextContent(toJson(summary)));
@@ -280,6 +302,7 @@ public class TigerTeamTools {
 					persistentSession, effectiveToken, effectiveAgentVersion, effectiveMcpProtocol);
 			eventHub.bindSession(connection, mcpLog, res.member().channel(), res.member().agentId(),
 					res.reconnectToken());
+			eventHub.recordToolCall(connection, channel, res.member().agentId());
 
 			List<Content> contents = new ArrayList<>();
 			contents.add(new TextContent(toJson(res)));
@@ -482,6 +505,7 @@ public class TigerTeamTools {
 		Integer recentEventLimit, McpConnection connection) {
 		try {
 			String viewer = eventHub.resolveViewerId(agentId, connection, channel);
+			eventHub.recordToolCall(connection, channel, viewer);
 			int limit = recentEventLimit != null ? recentEventLimit : 25;
 			return toJson(cluster.getChannelState(channel, viewer, limit));
 		} catch (Exception e) {
@@ -497,6 +521,7 @@ public class TigerTeamTools {
 		String agentId, McpConnection connection) {
 		try {
 			String viewer = eventHub.resolveViewerId(agentId, connection, channel);
+			eventHub.recordToolCall(connection, channel, viewer);
 			List<DocumentSummary> docs = cluster.listDocuments(channel, viewer);
 			List<Content> contents = new ArrayList<>();
 			contents.add(new TextContent(toJson(Map.of("channel", channel, "documents", docs))));
@@ -523,6 +548,7 @@ public class TigerTeamTools {
 		String agentId, McpConnection connection) {
 		try {
 			String viewer = eventHub.resolveViewerId(agentId, connection, channel);
+			eventHub.recordToolCall(connection, channel, viewer);
 			DocumentSnapshot snap = cluster.readDocument(channel, docName, viewer, version);
 			return toJson(snap);
 		} catch (Exception e) {
@@ -605,6 +631,7 @@ public class TigerTeamTools {
 		String agentId, McpConnection connection) {
 		try {
 			String viewer = eventHub.resolveViewerId(agentId, connection, channel);
+			eventHub.recordToolCall(connection, channel, viewer);
 			List<DocumentRevision> revisions = cluster.listDocumentRevisions(channel, docName, viewer,
 					limit != null ? limit : 25);
 			return toJson(Map.of("channel", channel, "document", docName, "revisions", revisions));
@@ -655,6 +682,19 @@ public class TigerTeamTools {
 		}
 	}
 
+	private record EventAudience(String target, TigerTeamEventHub.Activity activity) {
+	}
+
+	// A listener may narrow the public event stream without joining. Never turn a filter into a session binding.
+	private EventAudience eventAudience(String channel, String agentId, McpConnection connection, boolean filtered) {
+		String bound = eventHub.resolveViewerId(null, connection, channel);
+		if (filtered && bound == null) {
+			return new EventAudience(TigerTeamStore.validateAgentId(agentId, false), null);
+		}
+		String viewer = eventHub.resolveViewerId(agentId, connection, channel);
+		return new EventAudience(filtered ? viewer : null, eventHub.recordToolCall(connection, channel, viewer));
+	}
+
 	@Tool(description = "Polls channel events strictly after 'afterSeq' without waiting. Returns events in ascending sequence order along with 'lastSeq' to pass into the next pollEvents or waitForEvents call.", annotations = @Tool.Annotations(readOnlyHint = true, destructiveHint = false, idempotentHint = true))
 	public String pollEvents(
 		@ToolArg(description = "Channel name")
@@ -667,15 +707,12 @@ public class TigerTeamTools {
 		String eventTypes,
 		@ToolArg(description = "If true, only return events mentioning this agent, @all, its role, PLAN.md updates, or coordinator changes (default false)", required = false, defaultValue = "false")
 		Boolean relevantToMeOnly,
-		@ToolArg(description = "Caller agentId (used when relevantToMeOnly=true; optional if bound via joinChannel)", required = false)
+		@ToolArg(description = "Agent to filter for when relevantToMeOnly=true. Unbound listeners may filter without joining.", required = false)
 		String agentId, McpConnection connection) {
 		try {
 			Set<EventType> types = parseEventTypes(eventTypes);
 			boolean onlyMe = relevantToMeOnly != null && relevantToMeOnly;
-			String targetAgent = onlyMe ? requireActor(agentId, connection, channel, "pollEvents") : null;
-			if (!onlyMe && agentId != null && !agentId.isBlank()) {
-				eventHub.resolveViewerId(agentId, connection, channel);
-			}
+			String targetAgent = eventAudience(channel, agentId, connection, onlyMe).target();
 			int max = limit != null ? limit : 50;
 			PollResult poll = cluster.pollEventsWithCursor(channel, afterSeq, max, types, targetAgent);
 			List<ChannelEvent> events = poll.events();
@@ -701,25 +738,16 @@ public class TigerTeamTools {
 		String eventTypes,
 		@ToolArg(description = "If true, wake only on events mentioning this agent/@all/role, PLAN.md updates, or coordinator changes (default false)", required = false, defaultValue = "false")
 		Boolean relevantToMeOnly,
-		@ToolArg(description = "Caller agentId (optional if bound via joinChannel)", required = false)
+		@ToolArg(description = "Agent to filter for when relevantToMeOnly=true. Unbound listeners may filter without joining.", required = false)
 		String agentId, McpConnection connection, McpLog mcpLog, Cancellation cancellation, Progress progress) {
 		final Set<EventType> types;
-		final String targetAgent;
+		final EventAudience audience;
 		final String normChannel;
 		try {
 			normChannel = TigerTeamStore.normalizeChannelName(channel);
 			types = parseEventTypes(eventTypes);
 			boolean onlyMe = relevantToMeOnly != null && relevantToMeOnly;
-			if (onlyMe) {
-				targetAgent = requireActor(agentId, connection, normChannel, "waitForEvents");
-				eventHub.bindSession(connection, mcpLog, normChannel, targetAgent);
-			} else {
-				String viewer = eventHub.resolveViewerId(agentId, connection, normChannel);
-				if (viewer != null) {
-					eventHub.bindSession(connection, mcpLog, normChannel, viewer);
-				}
-				targetAgent = null;
-			}
+			audience = eventAudience(normChannel, agentId, connection, onlyMe);
 		} catch (Exception e) {
 			return Uni.createFrom().failure(failure("waitForEvents failed", e));
 		}
@@ -732,8 +760,8 @@ public class TigerTeamTools {
 			return null;
 		}).runSubscriptionOn(Infrastructure.getDefaultWorkerPool()) : Uni.createFrom().voidItem();
 
-		return preSync.chain(() -> eventHub.waitForEvents(normChannel, afterSeq, max, timeout, types, targetAgent,
-				cancellation, progress)).map(poll -> {
+		return preSync.chain(() -> eventHub.waitForEvents(normChannel, afterSeq, max, timeout, types, audience.target(),
+				cancellation, progress, audience.activity())).map(poll -> {
 					List<ChannelEvent> events = poll.events();
 					Map<String, Object> payload = new LinkedHashMap<>();
 					payload.put("channel", normChannel);

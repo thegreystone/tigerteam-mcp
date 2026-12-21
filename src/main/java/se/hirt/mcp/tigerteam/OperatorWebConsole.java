@@ -127,8 +127,7 @@ public class OperatorWebConsole {
 				String arch = ctx.request().getParam("arch");
 				String harness = ctx.request().getParam("harness");
 				String model = ctx.request().getParam("model");
-				List<AgentInfo> agents = store.listAgents(channel, role, os, arch, harness, model,
-						eventHub.activeChannelAgentKeys());
+				List<AgentInfo> agents = cluster.listAgents(channel, role, os, arch, harness, model);
 				writeJson(ctx, 200, Map.of("count", agents.size(), "agents", agents));
 			});
 		});
@@ -689,6 +688,7 @@ public class OperatorWebConsole {
 			  const pres = m.presence || 'ONLINE';
 			  const presClass = (pres === 'ONLINE' || pres === 'IDLE' || pres === 'OFFLINE') ? pres : 'ONLINE';
 			  left.appendChild(makeEl('span', 'badge ' + presClass, pres));
+			  if (m.waitingForEvents) left.appendChild(makeEl('span', 'badge ONLINE', 'Listening'));
 
 			  const harnessLabel = [m.harness, m.agentVersion].filter(Boolean).join(' ');
 			  const runtime = [m.model, m.effort, harnessLabel].filter(Boolean).join(', ');
@@ -732,6 +732,8 @@ public class OperatorWebConsole {
 			    statusLine.appendChild(document.createTextNode(' · ' + extras.join(' · ')));
 			  }
 			  card.appendChild(statusLine);
+			  card.appendChild(makeEl('div', 'muted', 'Last tool call: ' + (m.lastToolCallAt || 'unknown')
+			    + ' · Last seen: ' + (m.lastSeenAt || 'unknown')));
 
 			  if (m.filesTouched) {
 			    card.appendChild(makeEl('div', 'muted', 'Files: ' + m.filesTouched));
@@ -856,6 +858,25 @@ public class OperatorWebConsole {
 			  }
 			  feed.prepend(div);
 			}
+
+			// Waiting and tool activity change independently of the event feed. Leave open editor drafts alone.
+			async function refreshRoster() {
+			  const name = currentChannel;
+			  const revision = channelLoadSeq;
+			  try {
+			    if (!name || document.hidden) return;
+			    const roster = await api('/api/agents?channel=' + encodeURIComponent(name));
+			    if (name !== currentChannel || revision !== channelLoadSeq) return;
+			    const list = document.getElementById('memberList');
+			    list.replaceChildren(...roster.agents.map(renderMemberCard));
+			    if (!roster.agents.length) list.appendChild(makeEl('div', 'muted', 'No agents joined yet.'));
+			  } catch (e) {
+			    console.warn('Could not refresh activity', e);
+			  } finally {
+			    setTimeout(refreshRoster, 3000);
+			  }
+			}
+			setTimeout(refreshRoster, 3000);
 
 			const es = new EventSource('/api/events/stream');
 			es.addEventListener('tigerteam', e => {

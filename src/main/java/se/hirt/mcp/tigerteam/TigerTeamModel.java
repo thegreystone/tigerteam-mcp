@@ -44,7 +44,7 @@ public final class TigerTeamModel {
 	public static final String OPERATOR_ACTOR = "operator";
 
 	/** Current inter-node cluster wire &amp; snapshot protocol version. */
-	public static final int CLUSTER_PROTOCOL_VERSION = 1;
+	public static final int CLUSTER_PROTOCOL_VERSION = 2;
 	/**
 	 * Minimum peer cluster protocol version accepted by this binary (raise when dropping older
 	 * versions).
@@ -55,7 +55,7 @@ public final class TigerTeamModel {
 	 * Current SQLite schema format version recorded in {@code PRAGMA user_version} and
 	 * {@code cluster_meta}.
 	 */
-	public static final int SQLITE_SCHEMA_VERSION = 1;
+	public static final int SQLITE_SCHEMA_VERSION = 2;
 	/**
 	 * Minimum SQLite schema version this binary can open/migrate (raise when retiring legacy DB
 	 * schemas).
@@ -191,9 +191,21 @@ public final class TigerTeamModel {
 			AgentPresence presence, String ownerNodeId, String harness, String model, String effort, String os,
 			String arch, String worktree, String branch, String status, String activeMilestone, String filesTouched,
 			String joinedAt, String lastSeenAt, String agentVersion, String mcpProtocolVersion, String serverVersion,
-			int protocolVersion) {
+			int protocolVersion, Boolean waitingForEvents, String lastToolCallAt) {
+
+		public ChannelMember(String channel, String agentId, String displayName, ChannelRole role,
+				AgentPresence presence, String ownerNodeId, String harness, String model, String effort, String os,
+				String arch, String worktree, String branch, String status, String activeMilestone, String filesTouched,
+				String joinedAt, String lastSeenAt, String agentVersion, String mcpProtocolVersion,
+				String serverVersion, int protocolVersion) {
+			this(channel, agentId, displayName, role, presence, ownerNodeId, harness, model, effort, os, arch, worktree,
+					branch, status, activeMilestone, filesTouched, joinedAt, lastSeenAt, agentVersion,
+					mcpProtocolVersion, serverVersion, protocolVersion, false, "");
+		}
 
 		public ChannelMember {
+			waitingForEvents = Boolean.TRUE.equals(waitingForEvents);
+			lastToolCallAt = lastToolCallAt == null ? "" : lastToolCallAt;
 			agentVersion = agentVersion != null ? agentVersion : "";
 			mcpProtocolVersion = mcpProtocolVersion != null ? mcpProtocolVersion : "";
 			serverVersion = serverVersion != null ? serverVersion : "";
@@ -215,9 +227,21 @@ public final class TigerTeamModel {
 			AgentPresence presence, String ownerNodeId, String harness, String model, String effort, String os,
 			String arch, String worktree, String branch, String status, String activeMilestone, String filesTouched,
 			String joinedAt, String lastSeenAt, String agentVersion, String mcpProtocolVersion, String serverVersion,
-			int protocolVersion) {
+			int protocolVersion, Boolean waitingForEvents, String lastToolCallAt) {
+
+		public AgentInfo(String channel, String agentId, String displayName, ChannelRole role, AgentPresence presence,
+				String ownerNodeId, String harness, String model, String effort, String os, String arch,
+				String worktree, String branch, String status, String activeMilestone, String filesTouched,
+				String joinedAt, String lastSeenAt, String agentVersion, String mcpProtocolVersion,
+				String serverVersion, int protocolVersion) {
+			this(channel, agentId, displayName, role, presence, ownerNodeId, harness, model, effort, os, arch, worktree,
+					branch, status, activeMilestone, filesTouched, joinedAt, lastSeenAt, agentVersion,
+					mcpProtocolVersion, serverVersion, protocolVersion, false, "");
+		}
 
 		public AgentInfo {
+			waitingForEvents = Boolean.TRUE.equals(waitingForEvents);
+			lastToolCallAt = lastToolCallAt == null ? "" : lastToolCallAt;
 			agentVersion = agentVersion != null ? agentVersion : "";
 			mcpProtocolVersion = mcpProtocolVersion != null ? mcpProtocolVersion : "";
 			serverVersion = serverVersion != null ? serverVersion : "";
@@ -235,7 +259,16 @@ public final class TigerTeamModel {
 	}
 
 	@RegisterForReflection
-	public record ChannelAgentRef(String channel, String agentId, boolean persistentSession) {
+	public record ChannelAgentRef(String channel, String agentId, boolean persistentSession, Boolean waitingForEvents,
+			String lastToolCallAt) {
+		public ChannelAgentRef {
+			waitingForEvents = Boolean.TRUE.equals(waitingForEvents);
+			lastToolCallAt = lastToolCallAt == null ? "" : lastToolCallAt;
+		}
+
+		public ChannelAgentRef(String channel, String agentId, boolean persistentSession) {
+			this(channel, agentId, persistentSession, false, "");
+		}
 	}
 
 	@RegisterForReflection
@@ -338,7 +371,15 @@ public final class TigerTeamModel {
 	}
 
 	@RegisterForReflection
-	public record JoinResult(boolean createdChannel, ChannelMember member, ChannelState state, String reconnectToken) {
+	public record JoinResult(boolean createdChannel, ChannelMember member, ChannelState state, String reconnectToken,
+			String workerLoopHint) {
+		public JoinResult {
+			workerLoopHint = workerLoopHint == null ? "" : workerLoopHint;
+		}
+
+		public JoinResult(boolean createdChannel, ChannelMember member, ChannelState state, String reconnectToken) {
+			this(createdChannel, member, state, reconnectToken, "");
+		}
 
 		public JoinResult(boolean createdChannel, ChannelMember member, ChannelState state) {
 			this(createdChannel, member, state, null);
