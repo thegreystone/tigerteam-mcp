@@ -3000,6 +3000,69 @@ public class TigerTeamStore {
 		}
 	}
 
+	public record BeforeEventsPage(List<ChannelEvent> events, boolean hasMore) {
+		public BeforeEventsPage {
+			events = events == null ? List.of() : List.copyOf(events);
+		}
+	}
+
+	public BeforeEventsPage pollEventsBeforeSeq(
+		String rawChannel, long beforeSeq, int limit, Set<EventType> typeFilter) {
+		return pollEventsBeforeSeq(rawChannel, beforeSeq, limit, typeFilter, true);
+	}
+
+	public BeforeEventsPage pollEventsBeforeSeq(
+		String rawChannel, long beforeSeq, int limit, Set<EventType> typeFilter, boolean includeThreadReplies) {
+		if (beforeSeq <= 0L) {
+			throw new IllegalArgumentException("beforeSeq must be positive");
+		}
+		String channel = normalizeChannelName(rawChannel);
+		int fetchLimit = Math.max(1, Math.min(200, limit));
+
+		try (Connection conn = openConnection()) {
+			conn.setAutoCommit(false);
+			try {
+				requireChannelSummary(conn, channel);
+				List<ChannelEvent> out = new ArrayList<>();
+				boolean hasMore = false;
+				try (PreparedStatement ps = conn.prepareStatement(
+						"""
+								SELECT seq, channel, event_type, actor_id, target_id, summary, details_json, mentions_json, created_at, channel_seq
+								FROM channel_events
+								WHERE channel = ? AND seq < ?
+								ORDER BY seq DESC
+								""")) {
+					ps.setString(1, channel);
+					ps.setLong(2, beforeSeq);
+					try (ResultSet rs = ps.executeQuery()) {
+						while (rs.next()) {
+							ChannelEvent ev = readEvent(rs);
+							if (!includeThreadReplies && ev.threadSeq() > 0L && !ev.threadBroadcast()) {
+								continue;
+							}
+							if (typeFilter != null && !typeFilter.isEmpty() && !typeFilter.contains(ev.type())) {
+								continue;
+							}
+							if (out.size() >= fetchLimit) {
+								hasMore = true;
+								break;
+							}
+							out.add(ev);
+						}
+					}
+				}
+				Collections.reverse(out);
+				conn.rollback();
+				return new BeforeEventsPage(out, hasMore);
+			} catch (Exception e) {
+				conn.rollback();
+				throw e;
+			}
+		} catch (SQLException e) {
+			throw new IllegalStateException("Failed to poll backward events on channel " + channel, e);
+		}
+	}
+
 	private static final class ThreadAccumulator {
 		int replyCount;
 		final Set<String> replyActors = new LinkedHashSet<>();

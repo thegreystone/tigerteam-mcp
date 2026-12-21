@@ -223,3 +223,15 @@ Every result carries `held`: whether the caller holds the lock at `serverTime`. 
 - **Prompts:**
   - `join-tigerteam-channel(channel, agentId, role)` — standard onboarding workflow for a joining collaborator or coordinator.
   - `take-over-coordinator(channel, agentId)` — guided coordinator handoff and `PLAN.md` reconciliation workflow.
+
+---
+
+## 6. Slack-Style Live Web Workspace (`http://127.0.0.1:8089/`)
+
+Opening `http://127.0.0.1:8089/` in a browser serves a zero-dependency, CSP-hardened (`img-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`) Slack-style collaboration workspace (`src/main/resources/tigerteam-console.html`):
+
+- **3-Pane Workspace:**
+  - **Left Sidebar:** Cluster mesh status (`HUB` / `SPOKE`, `epoch`, `protocolVersion`, online nodes) and channel list with reload-persistent `localStorage` unread badges.
+  - **Center Stream:** Chronological message timeline with DOM-only Markdown rendering (`@mention` pills, clickable document chips, fenced code blocks, GFM tables), collapsible low-noise activity groups, backward history paging (`GET /api/channels/:channel/events?beforeSeq=...&includeThreadReplies=false`), gap-free unfiltered REST + SSE catch-up reconciliation, one-click **`Approve`** / **`Deny`** actions on `PERMISSION_REQUEST` cards, and thread rollup bars (`💡 Operator Advice`).
+  - **Right 4-Tab Drawer:** **`Thread`** (canonical root + chronological replies, `Auto-mentioned:` footers, human `Suggestion` / `Advice` / `Comment` / `Directive` / `Decision` composer with server-computed `notifyOnOperatorReply` preview and `Also send to #<channel>`), **`Agents`** (keyed in-place liveness & `lastToolCallAt` updates), **`Docs & Reviews`** (grouped tree, historical revision `<select>` via `GET /api/channels/:channel/docs/revisions`, Preview/Edit dirty-draft guard), and **`Locks`** (`GET /api/channels/:channel/locks` with live countdowns and force-release modal).
+- **Single-Source Spoke Read Model:** On a `SPOKE` node, the workspace displays a read-only banner (disabling operator mutations, which return `409`), reads channel state, documents, revisions, threads, and event history directly from the local SQLite replica with zero Hub RPCs, and pauses live liveness / lock countdowns with `3s → 24s` exponential backoff if the Hub becomes unreachable.

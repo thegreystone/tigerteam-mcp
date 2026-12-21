@@ -351,6 +351,21 @@ class NativeImageSanityIT {
 			assertTrue(threadViewJson.path("notifyOnOperatorReply").toString().contains("gemini"),
 					"Expected gemini in notifyOnOperatorReply: " + threadViewResp.body());
 
+			HttpResponse<String> eventsPageResp = http.send(
+					HttpRequest.newBuilder(URI.create(loopbackBaseUrl + "/api/channels/native-smoke/events?afterSeq=0"))
+							.timeout(Duration.ofSeconds(5)).GET().build(),
+					HttpResponse.BodyHandlers.ofString());
+			assertEquals(200, eventsPageResp.statusCode(), "GET /events?afterSeq=0 must return 200 in native mode");
+			assertTrue(mapper.readTree(eventsPageResp.body()).path("count").asInt() >= 2,
+					"Expected events from /api/channels/native-smoke/events: " + eventsPageResp.body());
+
+			HttpResponse<String> docRevsResp = http.send(HttpRequest
+					.newBuilder(URI.create(loopbackBaseUrl + "/api/channels/native-smoke/docs/revisions?name=PLAN.md"))
+					.timeout(Duration.ofSeconds(5)).GET().build(), HttpResponse.BodyHandlers.ofString());
+			assertEquals(200, docRevsResp.statusCode(), "GET /docs/revisions must return 200 in native mode");
+			assertTrue(mapper.readTree(docRevsResp.body()).path("revisions").size() >= 2,
+					"Expected >=2 PLAN.md revisions in native mode: " + docRevsResp.body());
+
 			HttpResponse<String> mcpHttpInit = http.send(HttpRequest.newBuilder(URI.create(loopbackBaseUrl + "/mcp"))
 					.timeout(Duration.ofSeconds(5)).header("Content-Type", "application/json")
 					.header("Accept", "application/json, text/event-stream")

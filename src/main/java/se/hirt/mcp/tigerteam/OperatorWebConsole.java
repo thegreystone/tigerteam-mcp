@@ -28,8 +28,6 @@
  */
 package se.hirt.mcp.tigerteam;
 
-import tools.jackson.core.type.TypeReference;
-import tools.jackson.databind.ObjectMapper;
 import io.vertx.core.http.HttpServerResponse;
 import io.vertx.ext.web.Router;
 import io.vertx.ext.web.RoutingContext;
@@ -41,25 +39,41 @@ import se.hirt.mcp.tigerteam.TigerTeamModel.AgentInfo;
 import se.hirt.mcp.tigerteam.TigerTeamModel.ChannelEvent;
 import se.hirt.mcp.tigerteam.TigerTeamModel.ChannelState;
 import se.hirt.mcp.tigerteam.TigerTeamModel.ChannelSummary;
+import se.hirt.mcp.tigerteam.TigerTeamModel.ClusterMode;
+import se.hirt.mcp.tigerteam.TigerTeamModel.DocumentRevision;
 import se.hirt.mcp.tigerteam.TigerTeamModel.DocumentSnapshot;
 import se.hirt.mcp.tigerteam.TigerTeamModel.DocumentSummary;
+import se.hirt.mcp.tigerteam.TigerTeamModel.EventType;
+import se.hirt.mcp.tigerteam.TigerTeamModel.LockListing;
+import se.hirt.mcp.tigerteam.TigerTeamModel.PollResult;
 import se.hirt.mcp.tigerteam.TigerTeamModel.ThreadSummary;
 import se.hirt.mcp.tigerteam.TigerTeamModel.ThreadView;
+import se.hirt.mcp.tigerteam.TigerTeamStore.BeforeEventsPage;
+import tools.jackson.core.type.TypeReference;
+import tools.jackson.databind.ObjectMapper;
 
+import java.io.IOException;
+import java.io.InputStream;
+import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Base64;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 
 /**
- * Lightweight zero-dependency localhost Operator Console ({@code http://127.0.0.1:8089/}) and REST
- * + SSE API allowing the user to monitor channels live, reassign the {@code COORDINATOR} role at
- * any time, inspect or edit {@code PLAN.md} and channel documents, and send directives to all
- * connected agent harnesses.
+ * Zero-dependency localhost Slack-style Operator Workspace ({@code http://127.0.0.1:8089/}) and
+ * REST + SSE API allowing the human operator to monitor multi-agent channels live, participate in
+ * 1-level message threads with comments/suggestions/advice, review {@code PERMISSION_REQUEST}s,
+ * inspect or edit {@code PLAN.md} and channel documents (including historical revisions), and
+ * manage coordinator assignments and advisory locks.
  * <p>
  * Security boundary: strictly gated to direct loopback connections (with DNS-rebinding {@code Host}
  * and browser {@code Origin}/{@code Sec-Fetch-Site} CSRF checks), or authenticated via
@@ -71,6 +85,23 @@ public class OperatorWebConsole {
 
 	private static final TypeReference<Map<String, Object>> JSON_MAP = new TypeReference<>() {
 	};
+
+	private static final String CONSOLE_CSP = "default-src 'self'; style-src 'unsafe-inline'; "
+			+ "script-src 'unsafe-inline'; img-src 'none'; connect-src 'self'; "
+			+ "frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
+
+	private static final String INDEX_HTML = loadConsoleIndexHtml();
+
+	private static String loadConsoleIndexHtml() {
+		try (InputStream in = OperatorWebConsole.class.getResourceAsStream("/tigerteam-console.html")) {
+			if (in == null) {
+				throw new IllegalStateException("Missing classpath resource /tigerteam-console.html");
+			}
+			return new String(in.readAllBytes(), StandardCharsets.UTF_8);
+		} catch (IOException e) {
+			throw new IllegalStateException("Failed to load /tigerteam-console.html", e);
+		}
+	}
 
 	public record OperatorAuthDecision(boolean allowed, int statusCode, String reason, boolean challengeBasicAuth) {
 		public static OperatorAuthDecision ok() {
@@ -103,10 +134,8 @@ public class OperatorWebConsole {
 				return;
 			}
 			ctx.response().putHeader("Content-Type", "text/html; charset=utf-8").putHeader("X-Frame-Options", "DENY")
-					.putHeader("X-Content-Type-Options", "nosniff")
-					.putHeader("Content-Security-Policy",
-							"default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'")
-					.end(INDEX_HTML);
+					.putHeader("X-Content-Type-Options", "nosniff").putHeader("Referrer-Policy", "no-referrer")
+					.putHeader("Content-Security-Policy", CONSOLE_CSP).end(INDEX_HTML);
 		});
 
 		router.get("/api/channels").handler(ctx -> {
@@ -154,7 +183,9 @@ public class OperatorWebConsole {
 			}
 			runBlocking(ctx, () -> {
 				String channel = ctx.pathParam("channel");
-				ChannelState state = store.getChannelState(channel, TigerTeamModel.OPERATOR_ACTOR, 60);
+				int recentLimit = parseNonNegativeBoundedIntParam(ctx.request().getParam("recentEventLimit"),
+						"recentEventLimit", 60, 200);
+				ChannelState state = store.getChannelState(channel, TigerTeamModel.OPERATOR_ACTOR, recentLimit);
 				writeJson(ctx, 200, state);
 			});
 		});
@@ -189,6 +220,29 @@ public class OperatorWebConsole {
 			});
 		});
 
+		router.get("/api/channels/:channel/locks").handler(ctx -> {
+			if (!authorizeOperator(ctx, false)) {
+				return;
+			}
+			runBlocking(ctx, () -> {
+				String channel = ctx.pathParam("channel");
+				String ownerAgentId = ctx.request().getParam("ownerAgentId");
+				String keyPrefix = ctx.request().getParam("keyPrefix");
+				// Validate channel & parameters locally first so unknown channel / bad args return 400 with zero Hub RPCs.
+				LockListing local = store.lockListing(channel, ownerAgentId, keyPrefix);
+				if (cluster.mode() == ClusterMode.HUB) {
+					writeJson(ctx, 200, local);
+					return;
+				}
+				try {
+					writeJson(ctx, 200, cluster.listLocks(channel, ownerAgentId, keyPrefix));
+				} catch (IllegalStateException hubUnavailable) {
+					writeJson(ctx, 200, new LockListing(local.locks(), local.locksAvailable(), local.serverTime(),
+							"Hub unreachable — showing local replica (countdowns paused)"));
+				}
+			});
+		});
+
 		router.post("/api/channels/:channel/locks/force-release").handler(bodyHandler).handler(ctx -> {
 			if (!authorizeOperator(ctx, true)) {
 				return;
@@ -210,12 +264,40 @@ public class OperatorWebConsole {
 			runBlocking(ctx, () -> {
 				String channel = ctx.pathParam("channel");
 				String docName = ctx.request().getParam("name");
+				String versionRaw = ctx.request().getParam("version");
 				if (docName == null || docName.isBlank()) {
+					if (versionRaw != null && !versionRaw.isBlank()) {
+						throw new IllegalArgumentException("version requires a document name");
+					}
 					writeJson(ctx, 200, store.listDocuments(channel, TigerTeamModel.OPERATOR_ACTOR));
 				} else {
-					DocumentSnapshot snap = store.readDocument(channel, docName, TigerTeamModel.OPERATOR_ACTOR, null);
+					Long version = (versionRaw != null && !versionRaw.isBlank())
+							? parsePositiveLongParam(versionRaw, "version") : null;
+					if (versionRaw != null && versionRaw.isBlank()) {
+						throw new IllegalArgumentException("version must be a positive integer");
+					}
+					DocumentSnapshot snap = store.readDocument(channel, docName, TigerTeamModel.OPERATOR_ACTOR,
+							version);
 					writeJson(ctx, 200, snap);
 				}
+			});
+		});
+
+		router.get("/api/channels/:channel/docs/revisions").handler(ctx -> {
+			if (!authorizeOperator(ctx, false)) {
+				return;
+			}
+			runBlocking(ctx, () -> {
+				String channel = ctx.pathParam("channel");
+				String docName = ctx.request().getParam("name");
+				if (docName == null || docName.isBlank()) {
+					throw new IllegalArgumentException("Document 'name' query parameter is required");
+				}
+				int limit = parsePositiveBoundedIntParam(ctx.request().getParam("limit"), "limit", 50, 200);
+				List<DocumentRevision> revisions = store.listDocumentRevisions(channel, docName,
+						TigerTeamModel.OPERATOR_ACTOR, limit);
+				writeJson(ctx, 200, Map.of("channel", TigerTeamStore.normalizeChannelName(channel), "document",
+						TigerTeamStore.normalizeDocName(docName), "revisions", revisions));
 			});
 		});
 
@@ -234,6 +316,78 @@ public class OperatorWebConsole {
 						str(body.get("summary")), str(body.get("coordinatorAccess")),
 						str(body.get("collaboratorAccess")), null);
 				writeJson(ctx, 200, saved);
+			});
+		});
+
+		router.get("/api/channels/:channel/events").handler(ctx -> {
+			if (!authorizeOperator(ctx, false)) {
+				return;
+			}
+			runBlocking(ctx, () -> {
+				String channel = ctx.pathParam("channel");
+				String normChannel = TigerTeamStore.normalizeChannelName(channel);
+				String beforeRaw = ctx.request().getParam("beforeSeq");
+				String afterRaw = ctx.request().getParam("afterSeq");
+				if (beforeRaw != null && afterRaw != null) {
+					throw new IllegalArgumentException("Specify either beforeSeq or afterSeq, not both");
+				}
+				Set<EventType> types = parseEventTypesParam(ctx.request().getParam("types"));
+				boolean includeThreadReplies = parseBooleanParam(ctx.request().getParam("includeThreadReplies"),
+						"includeThreadReplies", true);
+				String threadSeqRaw = ctx.request().getParam("threadSeq");
+
+				if (beforeRaw != null) {
+					if (threadSeqRaw != null) {
+						throw new IllegalArgumentException("threadSeq is only supported with forward afterSeq queries");
+					}
+					long beforeSeq = parsePositiveLongParam(beforeRaw, "beforeSeq");
+					int limit = parsePositiveBoundedIntParam(ctx.request().getParam("limit"), "limit", 50, 200);
+					BeforeEventsPage page = store.pollEventsBeforeSeq(normChannel, beforeSeq, limit, types,
+							includeThreadReplies);
+					List<ChannelEvent> events = page.events();
+					long oldestSeq = events.isEmpty() ? beforeSeq : events.getFirst().seq();
+					long oldestChannelSeq = events.isEmpty() ? 0L : events.getFirst().channelSeq();
+					Map<String, Object> resp = new LinkedHashMap<>();
+					resp.put("channel", normChannel);
+					resp.put("mode", "before");
+					resp.put("beforeSeq", beforeSeq);
+					resp.put("oldestSeq", oldestSeq);
+					resp.put("oldestChannelSeq", oldestChannelSeq);
+					resp.put("hasMore", page.hasMore());
+					resp.put("count", events.size());
+					resp.put("replicaLocal", cluster.mode() == ClusterMode.SPOKE);
+					resp.put("events", events);
+					writeJson(ctx, 200, resp);
+				} else {
+					long afterSeq = parseNonNegativeLongParam(afterRaw, "afterSeq", 0L);
+					int limit = parsePositiveBoundedIntParam(ctx.request().getParam("limit"), "limit", 100, 200);
+					Long threadSeq = threadSeqRaw != null ? parsePositiveLongParam(threadSeqRaw, "threadSeq") : null;
+					PollResult poll = store.pollEventsWithCursor(normChannel, afterSeq, limit + 1, types, null,
+							threadSeq, includeThreadReplies);
+					List<ChannelEvent> all = poll.events();
+					boolean hasMore = all.size() > limit;
+					List<ChannelEvent> trimmed = hasMore ? List.copyOf(all.subList(0, limit)) : all;
+					long lastSeq;
+					long lastChannelSeq;
+					if (hasMore) {
+						ChannelEvent lastRow = trimmed.get(trimmed.size() - 1);
+						lastSeq = lastRow.seq();
+						lastChannelSeq = lastRow.channelSeq();
+					} else {
+						lastSeq = poll.scannedThroughSeq();
+						lastChannelSeq = poll.scannedThroughChannelSeq();
+					}
+					Map<String, Object> resp = new LinkedHashMap<>();
+					resp.put("channel", normChannel);
+					resp.put("mode", "after");
+					resp.put("afterSeq", afterSeq);
+					resp.put("lastSeq", lastSeq);
+					resp.put("lastChannelSeq", lastChannelSeq);
+					resp.put("count", trimmed.size());
+					resp.put("hasMore", hasMore);
+					resp.put("events", trimmed);
+					writeJson(ctx, 200, resp);
+				}
 			});
 		});
 
@@ -295,8 +449,9 @@ public class OperatorWebConsole {
 		resp.setChunked(true);
 		resp.putHeader("Content-Type", "text/event-stream; charset=utf-8");
 		resp.putHeader("Cache-Control", "no-cache");
-		resp.write(": connected\n\n");
 
+		// C1: Register subscriber BEFORE writing `: connected\n\n` so no event committed right as the client
+		// observes stream readiness can slip between response headers and listener registration.
 		Runnable unsubscribe = eventHub.subscribeSse(ev -> {
 			if (channelFilter != null && !channelFilter.isBlank()
 					&& !ev.channel().equalsIgnoreCase(channelFilter.trim())) {
@@ -313,6 +468,11 @@ public class OperatorWebConsole {
 		});
 		resp.closeHandler(v -> unsubscribe.run());
 		resp.exceptionHandler(t -> unsubscribe.run());
+		if (resp.closed()) {
+			unsubscribe.run();
+			return;
+		}
+		resp.write(": connected\n\n");
 	}
 
 	private boolean authorizeOperator(RoutingContext ctx, boolean stateChanging) {
@@ -423,7 +583,7 @@ public class OperatorWebConsole {
 	}
 
 	private void requireLocalHubForOperatorWrite() {
-		if (cluster.mode() != TigerTeamModel.ClusterMode.HUB) {
+		if (cluster.mode() != ClusterMode.HUB) {
 			throw new IllegalStateException(
 					"This node is a SPOKE; perform operator mutations on the active Hub console ("
 							+ cluster.activeHubUrl() + ")");
@@ -479,13 +639,32 @@ public class OperatorWebConsole {
 		if (raw == null) {
 			return null;
 		}
-		if (raw instanceof Number n) {
-			if (raw instanceof Double || raw instanceof Float) {
-				double d = n.doubleValue();
-				if (!Double.isFinite(d) || d != Math.rint(d)) {
-					throw new IllegalArgumentException(fieldName + " must be a positive integer");
-				}
+		if (raw instanceof BigInteger bi) {
+			if (bi.compareTo(BigInteger.ONE) < 0 || bi.compareTo(BigInteger.valueOf(Long.MAX_VALUE)) > 0) {
+				throw new IllegalArgumentException(fieldName + " must be a positive 64-bit integer");
 			}
+			return bi.longValueExact();
+		}
+		if (raw instanceof BigDecimal bd) {
+			final long exact;
+			try {
+				exact = bd.longValueExact();
+			} catch (ArithmeticException e) {
+				throw new IllegalArgumentException(fieldName + " must be a positive 64-bit integer");
+			}
+			if (exact <= 0L) {
+				throw new IllegalArgumentException(fieldName + " must be positive");
+			}
+			return exact;
+		}
+		if (raw instanceof Double || raw instanceof Float) {
+			double d = ((Number) raw).doubleValue();
+			if (!Double.isFinite(d) || d != Math.rint(d) || d < 1.0 || d >= 9007199254740992.0) {
+				throw new IllegalArgumentException(fieldName + " must be a positive integer");
+			}
+			return (long) d;
+		}
+		if (raw instanceof Number n) {
 			long v = n.longValue();
 			if (v <= 0L) {
 				throw new IllegalArgumentException(fieldName + " must be positive");
@@ -494,7 +673,7 @@ public class OperatorWebConsole {
 		}
 		String s = raw.toString().trim();
 		if (s.isEmpty()) {
-			return null;
+			throw new IllegalArgumentException(fieldName + " cannot be blank");
 		}
 		return parsePositiveLongParam(s, fieldName);
 	}
@@ -517,6 +696,34 @@ public class OperatorWebConsole {
 			return Boolean.FALSE;
 		}
 		throw new IllegalArgumentException(fieldName + " must be a boolean");
+	}
+
+	private static boolean parseBooleanParam(String raw, String paramName, boolean defaultValue) {
+		if (raw == null || raw.isBlank()) {
+			return defaultValue;
+		}
+		String s = raw.trim();
+		if ("true".equalsIgnoreCase(s)) {
+			return true;
+		}
+		if ("false".equalsIgnoreCase(s)) {
+			return false;
+		}
+		throw new IllegalArgumentException(paramName + " must be 'true' or 'false'");
+	}
+
+	private static Set<EventType> parseEventTypesParam(String rawCsv) {
+		if (rawCsv == null || rawCsv.isBlank()) {
+			return Set.of();
+		}
+		Set<EventType> types = new LinkedHashSet<>();
+		for (String part : rawCsv.split(",")) {
+			String trimmed = part.trim();
+			if (!trimmed.isEmpty()) {
+				types.add(EventType.valueOf(trimmed.toUpperCase(Locale.ROOT).replace('-', '_')));
+			}
+		}
+		return Set.copyOf(types);
 	}
 
 	private static List<String> parseOptionalMentionsField(Object raw) {
@@ -571,7 +778,7 @@ public class OperatorWebConsole {
 			}
 			return v;
 		} catch (NumberFormatException e) {
-			throw new IllegalArgumentException(paramName + " must be a valid integer");
+			throw new IllegalArgumentException(paramName + " cannot be negative or non-numeric");
 		}
 	}
 
@@ -590,6 +797,21 @@ public class OperatorWebConsole {
 		}
 	}
 
+	private static int parseNonNegativeBoundedIntParam(String raw, String paramName, int defaultValue, int maxValue) {
+		if (raw == null || raw.isBlank()) {
+			return defaultValue;
+		}
+		try {
+			int v = Integer.parseInt(raw.trim());
+			if (v < 0) {
+				throw new IllegalArgumentException(paramName + " cannot be negative");
+			}
+			return Math.min(maxValue, v);
+		} catch (NumberFormatException e) {
+			throw new IllegalArgumentException(paramName + " must be a valid integer");
+		}
+	}
+
 	@FunctionalInterface
 	private interface ThrowingRunnable {
 		void run() throws Exception;
@@ -598,502 +820,4 @@ public class OperatorWebConsole {
 	static String consoleIndexHtml() {
 		return INDEX_HTML;
 	}
-
-	private static final String INDEX_HTML = """
-			<!DOCTYPE html>
-			<html lang="en">
-			<head>
-			<meta charset="UTF-8">
-			<title>TigerTeam MCP — Live Operator Console</title>
-			<style>
-			  :root { --bg:#0f1419; --panel:#18202a; --border:#2a3748; --fg:#e6edf3; --muted:#8b949e; --accent:#58a6ff; --coord:#d29922; --ok:#3fb950; --warn:#f0883e; }
-			  * { box-sizing:border-box; }
-			  body { margin:0; font-family:system-ui,-apple-system,Segoe UI,sans-serif; background:var(--bg); color:var(--fg); display:grid; grid-template-columns:250px 1fr 420px; height:100vh; }
-			  aside, main, section { padding:14px; overflow:auto; border-right:1px solid var(--border); }
-			  section { border-right:none; display:flex; flex-direction:column; gap:10px; }
-			  h2, h3 { margin:0 0 10px; font-size:15px; }
-			  button { background:#212c3b; color:var(--fg); border:1px solid var(--border); border-radius:6px; padding:5px 10px; cursor:pointer; font-size:12px; }
-			  button:hover { border-color:var(--accent); }
-			  button.primary { background:#1f6feb; border-color:#388bfd; }
-			  input, textarea, select { width:100%; background:#0d1117; color:var(--fg); border:1px solid var(--border); border-radius:6px; padding:6px 8px; font-family:inherit; font-size:12px; }
-			  textarea.doc { height:320px; font-family:ui-monospace,Consolas,monospace; }
-			  .card { background:var(--panel); border:1px solid var(--border); border-radius:8px; padding:10px; margin-bottom:8px; }
-			  .banner { display:none; background:rgba(240,136,62,0.16); border:1px solid var(--warn); color:var(--fg); border-radius:6px; padding:8px 10px; margin-bottom:8px; font-size:12px; }
-			  .badge { display:inline-block; padding:2px 6px; border-radius:4px; font-size:11px; font-weight:600; margin-left:4px; }
-			  .badge.COORDINATOR { background:rgba(210,153,34,0.2); color:var(--coord); border:1px solid var(--coord); }
-			  .badge.COLLABORATOR { background:rgba(88,166,255,0.15); color:var(--accent); }
-			  .badge.ONLINE { background:rgba(63,185,80,0.18); color:var(--ok); }
-			  .badge.IDLE { background:rgba(210,153,34,0.15); color:var(--coord); }
-			  .badge.OFFLINE { background:rgba(248,81,73,0.18); color:#f85149; }
-			  .muted { color:var(--muted); font-size:11px; }
-			  .ch-item { cursor:pointer; padding:8px; border-radius:6px; margin-bottom:4px; }
-			  .ch-item.active, .ch-item:hover { background:var(--panel); }
-			  .ev { font-size:12px; border-left:3px solid var(--accent); padding:6px 8px; background:var(--panel); border-radius:0 6px 6px 0; }
-			  .row { display:flex; gap:6px; align-items:center; justify-content:space-between; }
-			</style>
-			</head>
-			<body>
-			<aside>
-			  <div class="row"><h2>Channels</h2><button id="newChannelBtn" type="button">+ New</button></div>
-			  <div class="muted" style="margin-bottom:10px">MCP: <code id="mcpEndpointLabel"></code></div>
-			  <div id="channelList"></div>
-			</aside>
-			<main>
-			  <div class="row">
-			    <h2 id="chTitle">Select or create a channel</h2>
-			    <div class="row">
-			      <input id="preassignInput" placeholder="Pre-assign agentId..." style="width:150px">
-			      <button id="assignCoordBtn" type="button">Set Coordinator</button>
-			    </div>
-			  </div>
-			  <h3>Agents &amp; Roles</h3>
-			  <div id="memberList" class="muted">No channel selected.</div>
-			  <h3 style="margin-top:14px">Advisory Locks</h3>
-			  <div id="lockList" class="muted">No channel selected.</div>
-			  <h3 style="margin-top:14px">Channel Documents &amp; ACLs</h3>
-			  <div id="docList" style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px"></div>
-			  <div id="docMeta" class="muted" style="margin-bottom:6px"></div>
-			  <div id="docConflictBanner" class="banner"></div>
-			  <textarea id="docEditor" class="doc" placeholder="Select a document (e.g. PLAN.md)..."></textarea>
-			  <div class="row" style="margin-top:6px">
-			    <input id="docSummary" placeholder="Revision summary...">
-			    <button id="discardDraftBtn" type="button" style="display:none">Discard Draft</button>
-			    <button id="saveDocBtn" class="primary" type="button">Save Document</button>
-			  </div>
-			</main>
-			<section>
-			  <h2>Live Event Feed</h2>
-			  <div class="card">
-			    <div class="row" style="margin-bottom:6px">
-			      <select id="msgKind" style="width:140px">
-			        <option value="DIRECTIVE">DIRECTIVE</option>
-			        <option value="DECISION">DECISION</option>
-			        <option value="CHAT">CHAT</option>
-			      </select>
-			      <input id="msgSubject" placeholder="Subject (optional)">
-			    </div>
-			    <textarea id="msgBody" rows="3" placeholder="Send instruction to @all, @coordinator, or @agent..."></textarea>
-			    <div style="text-align:right;margin-top:6px"><button id="sendMsgBtn" class="primary" type="button">Post to Channel</button></div>
-			  </div>
-			  <div id="eventFeed" style="display:flex;flex-direction:column;gap:6px;overflow:auto;flex:1"></div>
-			</section>
-			<script>
-			let currentChannel = null;
-			let currentDoc = null;
-			let currentDocVersion = null;
-			let loadedDocContent = '';
-			let editorDirty = false;
-			let remoteDocVersion = null;
-			let remoteDocDeleted = false;
-			let docLoadSeq = 0;
-			let channelLoadSeq = 0;
-			let editGeneration = 0;
-
-			document.getElementById('mcpEndpointLabel').textContent = window.location.origin + '/mcp';
-			document.getElementById('newChannelBtn').addEventListener('click', promptCreateChannel);
-			document.getElementById('assignCoordBtn').addEventListener('click', assignTypedCoordinator);
-			document.getElementById('saveDocBtn').addEventListener('click', saveDoc);
-			document.getElementById('discardDraftBtn').addEventListener('click', () => {
-			  editorDirty = false;
-			  if (remoteDocDeleted) {
-			    remoteDocDeleted = false;
-			    openDoc('PLAN.md', true);
-			  } else if (currentDoc) {
-			    openDoc(currentDoc, true);
-			  }
-			});
-			document.getElementById('sendMsgBtn').addEventListener('click', sendMsg);
-			document.getElementById('docEditor').addEventListener('input', () => {
-			  editGeneration++;
-			  editorDirty = remoteDocDeleted || document.getElementById('docEditor').value !== loadedDocContent;
-			  updateDraftControls();
-			});
-
-			async function api(path, opts) {
-			  const init = Object.assign({}, opts || {});
-			  init.headers = Object.assign({'Content-Type': 'application/json', 'X-TigerTeam-Operator': '1'}, init.headers || {});
-			  const res = await fetch(path, init);
-			  const data = await res.json();
-			  if (!res.ok) throw new Error(data.error || res.statusText);
-			  return data;
-			}
-
-			function makeEl(tag, className, text) {
-			  const el = document.createElement(tag);
-			  if (className) el.className = className;
-			  if (text !== undefined && text !== null) el.textContent = String(text);
-			  return el;
-			}
-
-			function updateDraftControls() {
-			  const discardBtn = document.getElementById('discardDraftBtn');
-			  const banner = document.getElementById('docConflictBanner');
-			  discardBtn.style.display = editorDirty ? 'inline-block' : 'none';
-			  banner.replaceChildren();
-			  if (editorDirty && remoteDocDeleted) {
-			    banner.style.display = 'block';
-			    const msg = makeEl('div', null,
-			      `Document '${currentDoc}' was deleted remotely while editing. Your draft was preserved — click Save Document to recreate it, or Discard Draft to switch to PLAN.md.`);
-			    banner.appendChild(msg);
-			  } else if (editorDirty && remoteDocVersion !== null && currentDocVersion !== null && remoteDocVersion > currentDocVersion) {
-			    banner.style.display = 'block';
-			    const msg = makeEl('div', null,
-			      `Newer version v${remoteDocVersion} arrived while editing your draft (base v${currentDocVersion}). Your draft was preserved.`);
-			    const actions = makeEl('div', 'row');
-			    actions.style.marginTop = '6px';
-			    const reloadBtn = makeEl('button', null, `Reload v${remoteDocVersion} (discard draft)`);
-			    reloadBtn.type = 'button';
-			    reloadBtn.addEventListener('click', () => openDoc(currentDoc, true));
-			    const rebaseBtn = makeEl('button', null, `Use v${remoteDocVersion} as save target`);
-			    rebaseBtn.type = 'button';
-			    rebaseBtn.addEventListener('click', () => {
-			      currentDocVersion = remoteDocVersion;
-			      updateDraftControls();
-			    });
-			    actions.append(reloadBtn, rebaseBtn);
-			    banner.append(msg, actions);
-			  } else {
-			    banner.style.display = 'none';
-			  }
-			}
-
-			async function loadChannels() {
-			  const data = await api('/api/channels');
-			  const list = document.getElementById('channelList');
-			  list.replaceChildren();
-			  data.channels.forEach(c => {
-			    const el = makeEl('div', 'ch-item' + (c.name === currentChannel ? ' active' : ''));
-			    const titleRow = makeEl('div');
-			    titleRow.appendChild(makeEl('strong', null, '#' + c.name));
-			    const metaRow = makeEl('div', 'muted',
-			      `coord: ${c.coordinatorId || 'vacant'} · ${c.memberCount} agents · seq ${c.lastEventSeq}`);
-			    el.append(titleRow, metaRow);
-			    el.addEventListener('click', () => selectChannel(c.name, false));
-			    list.appendChild(el);
-			  });
-			  if (!currentChannel && data.channels.length > 0) {
-			    await selectChannel(data.channels[0].name, true);
-			  }
-			}
-
-			async function selectChannel(name, liveRefreshOnly) {
-			  const switchingChannel = currentChannel !== name;
-			  if (switchingChannel && editorDirty && !liveRefreshOnly) {
-			    if (!confirm('Discard unsaved document draft on #' + currentChannel + '?')) return;
-			    editorDirty = false;
-			    remoteDocDeleted = false;
-			  }
-			  currentChannel = name;
-			  const chReqSeq = ++channelLoadSeq;
-			  const state = await api('/api/channels/' + encodeURIComponent(name));
-			  if (chReqSeq !== channelLoadSeq || currentChannel !== name) return;
-			  document.getElementById('chTitle').textContent =
-			    '#' + state.channel.name + ' — Coordinator: ' + (state.channel.coordinatorId || '(vacant)');
-
-			  const membersEl = document.getElementById('memberList');
-			  membersEl.replaceChildren();
-			  if (!state.members.length) {
-			    membersEl.appendChild(makeEl('div', 'muted', 'No agents joined yet.'));
-			  } else {
-			    state.members.forEach(m => membersEl.appendChild(renderMemberCard(m)));
-			  }
-
-			  const locksEl = document.getElementById('lockList');
-			  locksEl.replaceChildren();
-			  const locks = state.locks || [];
-			  if (!locks.length) {
-			    locksEl.appendChild(makeEl('div', 'muted', 'No locks held.'));
-			  } else {
-			    locks.forEach(l => locksEl.appendChild(renderLockCard(l)));
-			  }
-
-			  const docsEl = document.getElementById('docList');
-			  docsEl.replaceChildren();
-			  const currentExistsRemotely = state.documents.some(d => d.name === currentDoc);
-			  const preserveDeletedDraft = !switchingChannel && editorDirty && currentDoc && !currentExistsRemotely;
-			  const targetDoc = currentExistsRemotely ? currentDoc
-			    : (preserveDeletedDraft ? currentDoc : (state.documents.length > 0 ? 'PLAN.md' : null));
-			  state.documents.forEach(d => {
-			    const b = makeEl('button', d.name === targetDoc ? 'primary' : '', `${d.name} (v${d.version})`);
-			    b.type = 'button';
-			    b.addEventListener('click', () => {
-			      if (editorDirty && d.name !== currentDoc) {
-			        if (!confirm('Discard unsaved edits to ' + currentDoc + '?')) return;
-			      }
-			      remoteDocDeleted = false;
-			      openDoc(d.name, true);
-			    });
-			    docsEl.appendChild(b);
-			  });
-
-			  if (preserveDeletedDraft) {
-			    remoteDocDeleted = true;
-			    currentDocVersion = 0;
-			    remoteDocVersion = null;
-			    updateDraftControls();
-			  } else if (targetDoc) {
-			    remoteDocDeleted = false;
-			    const docSummary = state.documents.find(d => d.name === targetDoc);
-			    remoteDocVersion = docSummary ? docSummary.version : null;
-			    if (switchingChannel || currentDoc !== targetDoc) {
-			      await openDoc(targetDoc, true);
-			    } else if (!editorDirty && remoteDocVersion !== null && remoteDocVersion !== currentDocVersion) {
-			      await openDoc(targetDoc, true);
-			    } else {
-			      updateDraftControls();
-			    }
-			  }
-
-			  const feed = document.getElementById('eventFeed');
-			  feed.replaceChildren();
-			  state.recentEvents.slice().reverse().forEach(renderEvent);
-			  await loadChannels();
-			}
-
-			function renderMemberCard(m) {
-			  const card = makeEl('div', 'card');
-			  const topRow = makeEl('div', 'row');
-			  const left = makeEl('div');
-			  left.appendChild(makeEl('strong', null, m.agentId));
-
-			  const roleClass = m.role === 'COORDINATOR' ? 'COORDINATOR' : 'COLLABORATOR';
-			  left.appendChild(makeEl('span', 'badge ' + roleClass, m.role));
-
-			  const pres = m.presence || 'ONLINE';
-			  const presClass = (pres === 'ONLINE' || pres === 'IDLE' || pres === 'OFFLINE') ? pres : 'ONLINE';
-			  left.appendChild(makeEl('span', 'badge ' + presClass, pres));
-			  if (m.waitingForEvents) left.appendChild(makeEl('span', 'badge ONLINE', 'Listening'));
-
-			  const harnessLabel = [m.harness, m.agentVersion].filter(Boolean).join(' ');
-			  const runtime = [m.model, m.effort, harnessLabel].filter(Boolean).join(', ');
-			  const plat = [m.os, m.arch].filter(Boolean).join(', ');
-			  const protoParts = ['proto v' + (m.protocolVersion || 1)];
-			  if (m.serverVersion) protoParts.unshift('tt ' + m.serverVersion);
-			  if (m.mcpProtocolVersion) protoParts.push('mcp ' + m.mcpProtocolVersion);
-			  const infoParts = [];
-			  if (runtime) infoParts.push(runtime);
-			  if (plat) infoParts.push('[' + plat + ']');
-			  infoParts.push('(' + protoParts.join(', ') + ')');
-			  if (m.ownerNodeId) infoParts.push('@ ' + m.ownerNodeId);
-			  if (infoParts.length) {
-			    const metaSpan = makeEl('span', 'muted', ' ' + infoParts.join(' '));
-			    left.appendChild(metaSpan);
-			  }
-			  topRow.appendChild(left);
-
-			  const actions = makeEl('div', 'row');
-			  const resetBtn = makeEl('button', null, 'Unlock Reconnect');
-			  resetBtn.type = 'button';
-			  resetBtn.addEventListener('click', () => resetMemberSession(m.agentId));
-			  actions.appendChild(resetBtn);
-			  if (m.role !== 'COORDINATOR') {
-			    const btn = makeEl('button', null, 'Make Coordinator');
-			    btn.type = 'button';
-			    btn.addEventListener('click', () => makeCoord(m.agentId));
-			    actions.appendChild(btn);
-			  }
-			  topRow.appendChild(actions);
-			  card.appendChild(topRow);
-
-			  const statusLine = makeEl('div', 'muted');
-			  statusLine.style.marginTop = '4px';
-			  statusLine.appendChild(document.createTextNode('Status: '));
-			  statusLine.appendChild(makeEl('strong', null, m.status || ''));
-			  const extras = [];
-			  if (m.activeMilestone) extras.push(m.activeMilestone);
-			  if (m.branch) extras.push('branch: ' + m.branch);
-			  if (extras.length) {
-			    statusLine.appendChild(document.createTextNode(' · ' + extras.join(' · ')));
-			  }
-			  card.appendChild(statusLine);
-			  card.appendChild(makeEl('div', 'muted', 'Last tool call: ' + (m.lastToolCallAt || 'unknown')
-			    + ' · Last seen: ' + (m.lastSeenAt || 'unknown')));
-
-			  if (m.filesTouched) {
-			    card.appendChild(makeEl('div', 'muted', 'Files: ' + m.filesTouched));
-			  }
-			  return card;
-			}
-
-			function renderLockCard(l) {
-			  const card = makeEl('div', 'card');
-			  const topRow = makeEl('div', 'row');
-			  const left = makeEl('div');
-			  left.appendChild(makeEl('strong', null, l.lockKey));
-			  left.appendChild(makeEl('span', 'muted', ' held by ' + l.ownerAgentId
-			    + (l.ownerNodeId ? ' @ ' + l.ownerNodeId : '')));
-			  topRow.appendChild(left);
-			  const btn = makeEl('button', null, 'Force Release');
-			  btn.type = 'button';
-			  btn.addEventListener('click', () => forceReleaseLock(l.lockKey, l.ownerAgentId));
-			  topRow.appendChild(btn);
-			  card.appendChild(topRow);
-			  const until = l.expiresAt ? new Date(l.expiresAt).toLocaleTimeString() : 'unknown';
-			  card.appendChild(makeEl('div', 'muted', 'Until ' + until + ' · taken ' + (l.acquiredAt || 'unknown')
-			    + (l.purpose ? ' · ' + l.purpose : '')));
-			  if (l.waiters && l.waiters.length) {
-			    card.appendChild(makeEl('div', 'muted', 'Waiting: ' + l.waiters.join(', ')));
-			  }
-			  return card;
-			}
-
-			async function forceReleaseLock(lockKey, ownerAgentId) {
-			  if (!currentChannel) return;
-			  const reason = prompt('Take lock "' + lockKey + '" from ' + ownerAgentId + '? Give a reason:');
-			  if (!reason || !reason.trim()) return;
-			  await api(`/api/channels/${encodeURIComponent(currentChannel)}/locks/force-release`, {
-			    method: 'POST',
-			    body: JSON.stringify({ lockKey, reason: reason.trim() })
-			  });
-			  await selectChannel(currentChannel, true);
-			}
-
-			async function openDoc(name, forceOverwrite) {
-			  if (!currentChannel) return;
-			  if (editorDirty && !forceOverwrite) {
-			    updateDraftControls();
-			    return;
-			  }
-			  const reqChannel = currentChannel;
-			  const reqDocSeq = ++docLoadSeq;
-			  const startEditGen = editGeneration;
-			  currentDoc = name;
-			  const snap = await api(`/api/channels/${encodeURIComponent(reqChannel)}/docs?name=${encodeURIComponent(name)}`);
-			  if (reqDocSeq !== docLoadSeq || currentChannel !== reqChannel || currentDoc !== name) {
-			    return;
-			  }
-			  if (editGeneration !== startEditGen && editorDirty) {
-			    remoteDocVersion = snap.summary.version;
-			    updateDraftControls();
-			    return;
-			  }
-			  remoteDocDeleted = false;
-			  currentDocVersion = snap.summary.version;
-			  remoteDocVersion = snap.summary.version;
-			  loadedDocContent = snap.content;
-			  editorDirty = false;
-			  document.getElementById('docEditor').value = snap.content;
-			  const acl = snap.summary.acl;
-			  const overrides = Object.entries(acl.agentOverrides || {}).map(([k,v]) => `${k}=${v}`).join(', ');
-			  document.getElementById('docMeta').textContent =
-			    `${name} v${snap.summary.version} · updated by ${snap.summary.updatedBy} · Roles: COORDINATOR=${acl.coordinatorAccess}, COLLABORATOR=${acl.collaboratorAccess}`
-			    + (overrides ? ` · Agent overrides: ${overrides}` : '');
-			  updateDraftControls();
-			}
-
-			async function saveDoc() {
-			  if (!currentChannel || !currentDoc) return;
-			  try {
-			    await api(`/api/channels/${encodeURIComponent(currentChannel)}/docs`, {
-			      method: 'PUT',
-			      body: JSON.stringify({
-			        name: currentDoc,
-			        content: document.getElementById('docEditor').value,
-			        expectedVersion: currentDocVersion,
-			        summary: document.getElementById('docSummary').value || 'Edited via Operator Console'
-			      })
-			    });
-			    document.getElementById('docSummary').value = '';
-			    editorDirty = false;
-			    await openDoc(currentDoc, true);
-			    await selectChannel(currentChannel, true);
-			  } catch (err) {
-			    alert('Save failed: ' + err.message);
-			    await selectChannel(currentChannel, true);
-			  }
-			}
-
-			async function makeCoord(agentId) {
-			  if (!currentChannel) return;
-			  await api(`/api/channels/${encodeURIComponent(currentChannel)}/coordinator`, {
-			    method: 'POST',
-			    body: JSON.stringify({ agentId, reason: 'Assigned by operator via web console' })
-			  });
-			  await selectChannel(currentChannel, true);
-			}
-
-			async function resetMemberSession(agentId) {
-			  if (!currentChannel) return;
-			  await api(`/api/channels/${encodeURIComponent(currentChannel)}/members/${encodeURIComponent(agentId)}/reset-session`, {
-			    method: 'POST',
-			    body: JSON.stringify({ reason: 'Reset by operator via web console' })
-			  });
-			  await selectChannel(currentChannel, true);
-			}
-
-			async function assignTypedCoordinator() {
-			  const val = document.getElementById('preassignInput').value.trim();
-			  if (!val) return;
-			  await makeCoord(val);
-			  document.getElementById('preassignInput').value = '';
-			}
-
-			async function promptCreateChannel() {
-			  const name = prompt('New channel name (e.g. diskspace):');
-			  if (!name) return;
-			  const description = prompt('Short channel description:') || '';
-			  await api('/api/channels', { method:'POST', body: JSON.stringify({ channel: name, description }) });
-			  await selectChannel(name.trim().toLowerCase(), false);
-			}
-
-			async function sendMsg() {
-			  if (!currentChannel) return;
-			  const body = document.getElementById('msgBody').value.trim();
-			  if (!body) return;
-			  await api(`/api/channels/${encodeURIComponent(currentChannel)}/messages`, {
-			    method: 'POST',
-			    body: JSON.stringify({
-			      kind: document.getElementById('msgKind').value,
-			      subject: document.getElementById('msgSubject').value,
-			      body
-			    })
-			  });
-			  document.getElementById('msgBody').value = '';
-			  document.getElementById('msgSubject').value = '';
-			}
-
-			function renderEvent(ev) {
-			  const feed = document.getElementById('eventFeed');
-			  const div = makeEl('div', 'ev');
-			  div.appendChild(makeEl('div', 'muted', `#${ev.seq} · ${ev.type} · ${ev.createdAt}`));
-			  div.appendChild(makeEl('div', null, ev.summary || ''));
-			  if (ev.details && ev.details.body && ev.details.body !== ev.summary) {
-			    const bodyDiv = makeEl('div', null, ev.details.body);
-			    bodyDiv.style.marginTop = '4px';
-			    bodyDiv.style.whiteSpace = 'pre-wrap';
-			    div.appendChild(bodyDiv);
-			  }
-			  feed.prepend(div);
-			}
-
-			// Waiting and tool activity change independently of the event feed. Leave open editor drafts alone.
-			async function refreshRoster() {
-			  const name = currentChannel;
-			  const revision = channelLoadSeq;
-			  try {
-			    if (!name || document.hidden) return;
-			    const roster = await api('/api/agents?channel=' + encodeURIComponent(name));
-			    if (name !== currentChannel || revision !== channelLoadSeq) return;
-			    const list = document.getElementById('memberList');
-			    list.replaceChildren(...roster.agents.map(renderMemberCard));
-			    if (!roster.agents.length) list.appendChild(makeEl('div', 'muted', 'No agents joined yet.'));
-			  } catch (e) {
-			    console.warn('Could not refresh activity', e);
-			  } finally {
-			    setTimeout(refreshRoster, 3000);
-			  }
-			}
-			setTimeout(refreshRoster, 3000);
-
-			const es = new EventSource('/api/events/stream');
-			es.addEventListener('tigerteam', e => {
-			  const ev = JSON.parse(e.data);
-			  loadChannels();
-			  if (ev.channel === currentChannel) selectChannel(currentChannel, true);
-			});
-			loadChannels();
-			</script>
-			</body>
-			</html>
-			""";
 }

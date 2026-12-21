@@ -360,6 +360,49 @@ class TwoProcessReplicationAndFailoverIT {
 					"HUB".equals(failoverRoles[0]) ? sessionA : sessionB, 26, "listLocks",
 					Map.of("channel", "live-failover"));
 			assertTrue(locksOnPromotedHub.path("locks").isEmpty(), "Lock still held: " + locksOnPromotedHub);
+
+			// 10. Two-process threaded message replication & Spoke local-replica Operator Console verification
+			JsonNode firstThreadReply = callMcpTool(survivingSpokeUrl, survivingSpokeSession, 29, "postMessage",
+					Map.of("channel", "live-failover", "kind", "SUGGESTION", "replyToSeq", finalAckedSeq, "body",
+							"Two-process thread reply 1"));
+			long r1Seq = firstThreadReply.path("seq").asLong();
+			assertEquals(finalAckedSeq, firstThreadReply.path("details").path("threadSeq").asLong());
+
+			JsonNode nestedThreadReply = callMcpTool(survivingSpokeUrl, survivingSpokeSession, 30, "postMessage",
+					Map.of("channel", "live-failover", "kind", "ADVICE", "replyToSeq", r1Seq, "broadcast", true, "body",
+							"Two-process nested broadcast advice"));
+			long r2Seq = nestedThreadReply.path("seq").asLong();
+			assertEquals(finalAckedSeq, nestedThreadReply.path("details").path("threadSeq").asLong());
+			assertEquals(r1Seq, nestedThreadReply.path("details").path("replyToSeq").asLong());
+
+			awaitCondition("Spoke replicates threaded replies up to seq=" + r2Seq, Duration.ofSeconds(8), () -> {
+				JsonNode spokeHealth = signedLoopbackGetJson(survivingSpokeUrl, "/api/cluster/health");
+				return spokeHealth.path("globalLastSeq").asLong() >= r2Seq ? Boolean.TRUE : null;
+			});
+
+			HttpResponse<String> spokeThreadResp = client.send(HttpRequest
+					.newBuilder(URI.create(survivingSpokeUrl + "/api/channels/live-failover/threads/" + finalAckedSeq))
+					.timeout(Duration.ofSeconds(5)).GET().build(), HttpResponse.BodyHandlers.ofString());
+			assertEquals(200, spokeThreadResp.statusCode(),
+					"Spoke GET /threads/:seq must succeed from local replica: " + spokeThreadResp.body());
+			JsonNode spokeThread = mapper.readTree(spokeThreadResp.body());
+			assertEquals(2, spokeThread.path("replyCount").asInt());
+			JsonNode rep2 = spokeThread.path("replies").get(1);
+			assertEquals(r2Seq, rep2.path("seq").asLong());
+			assertEquals(finalAckedSeq, rep2.path("details").path("threadSeq").asLong());
+			assertEquals(r1Seq, rep2.path("details").path("replyToSeq").asLong());
+			assertEquals("Two-process nested broadcast advice", rep2.path("details").path("body").asString(""));
+
+			HttpResponse<String> spokeEventsResp = client.send(HttpRequest
+					.newBuilder(URI.create(survivingSpokeUrl + "/api/channels/live-failover/events?afterSeq=0"))
+					.timeout(Duration.ofSeconds(5)).GET().build(), HttpResponse.BodyHandlers.ofString());
+			assertEquals(200, spokeEventsResp.statusCode());
+
+			HttpResponse<String> spokeRevsResp = client.send(HttpRequest
+					.newBuilder(
+							URI.create(survivingSpokeUrl + "/api/channels/live-failover/docs/revisions?name=PLAN.md"))
+					.timeout(Duration.ofSeconds(5)).GET().build(), HttpResponse.BodyHandlers.ofString());
+			assertEquals(200, spokeRevsResp.statusCode());
 		} finally {
 			if (spokeB != null) {
 				spokeB.close();

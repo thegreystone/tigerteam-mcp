@@ -1,0 +1,4383 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>TigerTeam MCP — Live Operator Console</title>
+<style>
+  :root {
+    --bg: #0b0f14;
+    --sidebar: #10161f;
+    --panel: #151d28;
+    --panel-alt: #1a2432;
+    --panel-hover: #1f2b3c;
+    --border: #263345;
+    --border-subtle: #1d2736;
+    --fg: #e6edf3;
+    --fg-soft: #c2ccd6;
+    --muted: #8b949e;
+    --accent: #58a6ff;
+    --accent-bg: rgba(88, 166, 255, 0.14);
+    --coord: #d29922;
+    --coord-bg: rgba(210, 153, 34, 0.18);
+    --ok: #3fb950;
+    --ok-bg: rgba(63, 185, 80, 0.16);
+    --warn: #f0883e;
+    --warn-bg: rgba(240, 136, 62, 0.16);
+    --danger: #f85149;
+    --danger-bg: rgba(248, 81, 73, 0.16);
+    --teal: #39c5cf;
+    --teal-bg: rgba(57, 197, 207, 0.15);
+    --violet: #bc8cff;
+    --violet-bg: rgba(188, 140, 255, 0.16);
+    --gemini: #4da3ff;
+    --claude: #e09145;
+    --gpt: #2ec27e;
+    --operator: #a371f7;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; height: 100%; overflow: hidden; background: var(--bg); color: var(--fg); font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; font-size: 13px; }
+  button, input, textarea, select { font-family: inherit; font-size: 12px; color: var(--fg); }
+  button { background: var(--panel-alt); border: 1px solid var(--border); border-radius: 6px; padding: 5px 10px; cursor: pointer; transition: border-color 0.12s, background 0.12s; }
+  button:hover:not(:disabled) { border-color: var(--accent); background: var(--panel-hover); }
+  button:disabled { opacity: 0.48; cursor: not-allowed; }
+  button.primary { background: #1f6feb; border-color: #388bfd; color: #fff; font-weight: 600; }
+  button.primary:hover:not(:disabled) { background: #2977f5; }
+  button.danger-btn { border-color: rgba(248, 81, 73, 0.5); color: #ff7b72; }
+  button.danger-btn:hover:not(:disabled) { background: var(--danger-bg); border-color: var(--danger); }
+  button.ghost { background: transparent; border-color: transparent; padding: 4px 8px; color: var(--muted); }
+  button.ghost:hover:not(:disabled) { color: var(--fg); background: var(--panel-alt); border-color: var(--border); }
+  input, textarea, select { width: 100%; background: #0d1219; border: 1px solid var(--border); border-radius: 6px; padding: 6px 8px; outline: none; }
+  input:focus, textarea:focus, select:focus { border-color: var(--accent); }
+  code, pre { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+
+  .workspace { display: flex; flex-direction: column; height: 100vh; width: 100vw; }
+  .topbar { height: 48px; min-height: 48px; background: var(--sidebar); border-bottom: 1px solid var(--border); display: flex; align-items: center; justify-content: space-between; padding: 0 12px; gap: 10px; }
+  .topbar-left, .topbar-center, .topbar-right { display: flex; align-items: center; gap: 8px; }
+  .topbar-left { min-width: 0; flex-shrink: 0; }
+  .topbar-center { flex: 1; min-width: 0; justify-content: center; overflow-x: auto; }
+  .topbar-right { flex-shrink: 0; }
+  .brand { font-weight: 700; font-size: 14px; letter-spacing: 0.2px; display: flex; align-items: center; gap: 6px; white-space: nowrap; }
+  .brand-mark { display: inline-flex; width: 22px; height: 22px; border-radius: 5px; background: linear-gradient(135deg, #1f6feb, #39c5cf); align-items: center; justify-content: center; font-weight: 800; font-size: 11px; color: #fff; }
+  .ch-header-name { font-weight: 700; font-size: 14px; color: var(--fg); white-space: nowrap; }
+  .pill { display: inline-flex; align-items: center; gap: 5px; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 600; border: 1px solid var(--border); background: var(--panel); white-space: nowrap; }
+  .pill.coord { background: var(--coord-bg); border-color: rgba(210, 153, 34, 0.5); color: #e3b341; }
+  .pill.ok { background: var(--ok-bg); border-color: rgba(63, 185, 80, 0.45); color: var(--ok); }
+  .pill.warn { background: var(--warn-bg); border-color: rgba(240, 136, 62, 0.5); color: var(--warn); }
+  .pill.danger { background: var(--danger-bg); border-color: rgba(248, 81, 73, 0.5); color: var(--danger); }
+  .conn-dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; background: var(--muted); }
+  .conn-dot.live { background: var(--ok); box-shadow: 0 0 6px var(--ok); }
+  .conn-dot.reconnecting { background: var(--warn); }
+  .search-input { width: 170px; padding: 4px 8px; font-size: 12px; }
+  .filter-chips, .drawer-tabs { display: flex; align-items: center; gap: 4px; }
+  .chip-btn { padding: 3px 8px; border-radius: 999px; font-size: 11px; background: transparent; border: 1px solid transparent; color: var(--muted); }
+  .chip-btn.active { background: var(--accent-bg); border-color: rgba(88, 166, 255, 0.45); color: var(--accent); font-weight: 600; }
+  .drawer-tab { padding: 4px 9px; border-radius: 6px; font-size: 11px; font-weight: 600; background: var(--panel); border: 1px solid var(--border); color: var(--fg-soft); }
+  .drawer-tab.active { background: #1f6feb; border-color: #388bfd; color: #fff; }
+
+  .spoke-banner { display: none; background: rgba(210, 153, 34, 0.14); border-bottom: 1px solid var(--coord); padding: 6px 14px; font-size: 12px; color: #f2cc60; align-items: center; justify-content: space-between; gap: 10px; }
+  .spoke-banner a { color: var(--accent); font-weight: 600; }
+
+  .grid-body { flex: 1; min-height: 0; display: grid; grid-template-columns: 240px minmax(420px, 1fr) 420px; transition: grid-template-columns 0.14s ease; }
+  .grid-body.drawer-collapsed { grid-template-columns: 240px minmax(420px, 1fr) 0px; }
+  .sidebar { background: var(--sidebar); border-right: 1px solid var(--border); display: flex; flex-direction: column; min-height: 0; overflow: hidden; }
+  .sidebar-scroll { flex: 1; overflow-y: auto; padding: 10px; display: flex; flex-direction: column; gap: 12px; }
+  .mesh-card { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 9px 10px; font-size: 11px; display: flex; flex-direction: column; gap: 5px; }
+  .mesh-card summary { cursor: pointer; color: var(--muted); font-weight: 600; }
+  .row { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+  .row-wrap { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .muted { color: var(--muted); font-size: 11px; }
+  .section-label { font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.5px; color: var(--muted); }
+
+  .ch-list { display: flex; flex-direction: column; gap: 3px; }
+  .ch-item { padding: 7px 9px; border-radius: 6px; cursor: pointer; border: 1px solid transparent; display: flex; flex-direction: column; gap: 3px; }
+  .ch-item:hover { background: var(--panel); }
+  .ch-item.active { background: var(--panel-alt); border-color: rgba(88, 166, 255, 0.4); }
+  .ch-item-title { font-weight: 600; font-size: 13px; display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+  .unread-badge { background: #1f6feb; color: #fff; border-radius: 999px; padding: 1px 6px; font-size: 10px; font-weight: 700; }
+
+  .center-pane { display: flex; flex-direction: column; min-height: 0; min-width: 0; background: var(--bg); position: relative; }
+  .status-banner { display: none; background: var(--warn-bg); border-bottom: 1px solid var(--warn); padding: 7px 12px; font-size: 12px; align-items: center; justify-content: space-between; gap: 8px; }
+  .timeline-scroll { flex: 1; min-height: 0; overflow-y: auto; padding: 12px 16px; display: flex; flex-direction: column; gap: 8px; }
+  .history-bar { text-align: center; padding: 4px 0 8px; }
+  .jump-pill { display: none; position: absolute; bottom: 138px; left: 50%; transform: translateX(-50%); background: #1f6feb; color: #fff; border: 1px solid #58a6ff; border-radius: 999px; padding: 5px 14px; font-size: 12px; font-weight: 600; box-shadow: 0 4px 14px rgba(0, 0, 0, 0.45); z-index: 10; cursor: pointer; }
+
+  .msg-card { background: var(--panel); border: 1px solid var(--border-subtle); border-radius: 8px; padding: 10px 12px; display: flex; gap: 10px; transition: border-color 0.12s; }
+  .msg-card:hover { border-color: var(--border); }
+  .msg-card.perm-card { border-color: rgba(188, 140, 255, 0.55); background: linear-gradient(180deg, rgba(188, 140, 255, 0.06), var(--panel)); }
+  .msg-card.thread-root-card { border-color: rgba(88, 166, 255, 0.45); }
+  .avatar { width: 32px; height: 32px; min-width: 32px; border-radius: 7px; display: flex; align-items: center; justify-content: center; font-weight: 800; font-size: 13px; color: #fff; text-transform: uppercase; }
+  .avatar.fam-gemini { background: linear-gradient(135deg, #1f6feb, #4da3ff); }
+  .avatar.fam-claude { background: linear-gradient(135deg, #b8621b, #e09145); }
+  .avatar.fam-gpt { background: linear-gradient(135deg, #198754, #2ec27e); }
+  .avatar.fam-operator { background: linear-gradient(135deg, #6e40c9, #a371f7); }
+  .avatar.fam-other { background: #30363d; }
+  .msg-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 5px; }
+  .broadcast-strip { font-size: 11px; color: var(--accent); cursor: pointer; font-weight: 600; display: inline-flex; align-items: center; gap: 4px; }
+  .broadcast-strip:hover { text-decoration: underline; }
+  .msg-header { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+  .actor-name { font-weight: 700; font-size: 13px; color: var(--fg); }
+  .badge { display: inline-flex; align-items: center; padding: 1px 6px; border-radius: 4px; font-size: 10px; font-weight: 700; letter-spacing: 0.2px; }
+  .badge.COORDINATOR { background: var(--coord-bg); color: #e3b341; border: 1px solid rgba(210, 153, 34, 0.45); }
+  .badge.COLLABORATOR { background: var(--accent-bg); color: var(--accent); }
+  .badge.OPERATOR { background: var(--violet-bg); color: var(--violet); }
+  .badge.ONLINE { background: var(--ok-bg); color: var(--ok); }
+  .badge.IDLE { background: var(--coord-bg); color: #e3b341; }
+  .badge.OFFLINE { background: var(--danger-bg); color: var(--danger); }
+  .badge.kind-CHAT { background: #212a36; color: var(--fg-soft); }
+  .badge.kind-COMMENT { background: #243040; color: #b6c4d4; }
+  .badge.kind-SUGGESTION { background: var(--teal-bg); color: var(--teal); border: 1px solid rgba(57, 197, 207, 0.4); }
+  .badge.kind-ADVICE { background: var(--coord-bg); color: #f2cc60; border: 1px solid rgba(210, 153, 34, 0.45); }
+  .badge.kind-PERMISSION_REQUEST { background: var(--violet-bg); color: #d2a8ff; border: 1px solid rgba(188, 140, 255, 0.55); }
+  .badge.kind-PROPOSAL { background: var(--accent-bg); color: var(--accent); }
+  .badge.kind-REVIEW_REQUEST { background: var(--warn-bg); color: var(--warn); }
+  .badge.kind-APPROVED { background: var(--ok-bg); color: var(--ok); border: 1px solid rgba(63, 185, 80, 0.45); }
+  .badge.kind-CHANGES_REQUESTED { background: var(--danger-bg); color: #ff7b72; border: 1px solid rgba(248, 81, 73, 0.45); }
+  .badge.kind-DECISION { background: rgba(63, 185, 80, 0.14); color: #7ee787; }
+  .badge.kind-DIRECTIVE { background: var(--violet-bg); color: var(--violet); }
+  .badge.kind-BLOCKER { background: var(--danger-bg); color: var(--danger); border: 1px solid var(--danger); }
+  .seq-tag { color: var(--muted); font-size: 11px; font-family: ui-monospace, monospace; }
+  .msg-subject { font-weight: 700; font-size: 13px; color: #f0f6fc; }
+  .msg-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-top: 2px; }
+  .msg-actions button { padding: 2px 8px; font-size: 11px; }
+  .thread-rollup { margin-top: 4px; padding: 5px 9px; border-radius: 6px; background: var(--panel-alt); border: 1px solid var(--border); display: inline-flex; align-items: center; flex-wrap: wrap; gap: 8px; font-size: 11px; color: var(--accent); cursor: pointer; width: fit-content; }
+  .thread-rollup:hover { border-color: var(--accent); background: var(--panel-hover); }
+  .advice-pill { background: var(--coord-bg); color: #f2cc60; border: 1px solid rgba(210, 153, 34, 0.45); padding: 1px 6px; border-radius: 999px; font-size: 10px; font-weight: 700; }
+  .auto-mentioned-note { font-size: 11px; color: var(--muted); font-style: italic; }
+
+  .sys-divider { display: flex; align-items: center; gap: 8px; padding: 5px 10px; border-radius: 6px; background: rgba(210, 153, 34, 0.09); border: 1px solid rgba(210, 153, 34, 0.3); font-size: 11px; color: #e3b341; }
+  .activity-row, .activity-group { font-size: 11px; color: var(--muted); padding: 4px 10px; border-left: 2px solid var(--border); background: rgba(21, 29, 40, 0.55); border-radius: 0 6px 6px 0; }
+  .activity-group-toggle { background: transparent; border: none; color: var(--accent); padding: 0; font-size: 11px; font-weight: 600; cursor: pointer; }
+  .activity-group-items { margin-top: 5px; display: flex; flex-direction: column; gap: 3px; padding-left: 8px; border-left: 1px dashed var(--border); }
+
+  .md-body { line-height: 1.48; color: var(--fg); word-break: break-word; }
+  .md-p { margin: 0 0 6px; }
+  .md-p:last-child { margin-bottom: 0; }
+  .md-h { font-weight: 700; margin: 8px 0 4px; color: #f0f6fc; }
+  .md-h1 { font-size: 16px; border-bottom: 1px solid var(--border); padding-bottom: 3px; }
+  .md-h2 { font-size: 15px; }
+  .md-h3 { font-size: 14px; }
+  .md-h4, .md-h5, .md-h6 { font-size: 13px; }
+  .md-hr { border: none; border-top: 1px solid var(--border); margin: 8px 0; }
+  .md-quote { margin: 4px 0; padding: 4px 10px; border-left: 3px solid var(--accent); background: rgba(88, 166, 255, 0.06); color: var(--fg-soft); border-radius: 0 4px 4px 0; }
+  .md-code { background: rgba(110, 118, 129, 0.22); padding: 1px 5px; border-radius: 4px; font-size: 11.5px; }
+  .md-codewrap { margin: 6px 0; border: 1px solid var(--border); border-radius: 6px; overflow: hidden; background: #0a0e14; }
+  .md-codebar { display: flex; align-items: center; justify-content: space-between; padding: 3px 8px; background: var(--panel-alt); border-bottom: 1px solid var(--border); font-size: 10.5px; color: var(--muted); }
+  .copy-btn { padding: 1px 6px; font-size: 10px; }
+  .md-pre { margin: 0; padding: 8px 10px; overflow-x: auto; font-size: 11.5px; line-height: 1.42; }
+  .md-table-wrap { overflow-x: auto; margin: 6px 0; }
+  .md-table { border-collapse: collapse; width: 100%; font-size: 12px; }
+  .md-table th, .md-table td { border: 1px solid var(--border); padding: 4px 8px; }
+  .md-table th { background: var(--panel-alt); font-weight: 700; }
+  .align-left { text-align: left; }
+  .align-center { text-align: center; }
+  .align-right { text-align: right; }
+  .md-body ul, .md-body ol { margin: 4px 0 6px 18px; padding: 0; }
+  .md-body a { color: var(--accent); text-decoration: none; }
+  .md-body a:hover { text-decoration: underline; }
+  .mention-pill { display: inline-block; padding: 0 5px; border-radius: 4px; font-weight: 600; font-size: 11.5px; cursor: pointer; }
+  .mention-agent { background: var(--accent-bg); color: var(--accent); }
+  .mention-broadcast { background: var(--coord-bg); color: #f2cc60; }
+  .doc-chip { display: inline-flex; align-items: center; gap: 3px; padding: 1px 6px; border-radius: 4px; background: rgba(57, 197, 207, 0.14); border: 1px solid rgba(57, 197, 207, 0.38); color: var(--teal); font-family: ui-monospace, monospace; font-size: 11px; cursor: pointer; }
+  .doc-chip:hover { background: rgba(57, 197, 207, 0.24); }
+
+  .composer-box { border-top: 1px solid var(--border); background: var(--sidebar); padding: 9px 14px; display: flex; flex-direction: column; gap: 6px; }
+  .composer-box textarea { resize: vertical; min-height: 52px; max-height: 180px; }
+  .quick-chips { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+  .quick-chip { padding: 1px 6px; border-radius: 999px; font-size: 10.5px; background: var(--panel); }
+  .inline-err { display: none; color: #ff7b72; font-size: 11px; background: var(--danger-bg); border: 1px solid rgba(248, 81, 73, 0.45); padding: 4px 8px; border-radius: 5px; }
+
+  .right-drawer { background: var(--sidebar); border-left: 1px solid var(--border); display: flex; flex-direction: column; min-height: 0; min-width: 0; overflow: hidden; }
+  .grid-body.drawer-collapsed .right-drawer { border-left: none; }
+  .drawer-header { height: 40px; min-height: 40px; padding: 0 12px; border-bottom: 1px solid var(--border); display: flex; align-items: center; justify-content: space-between; gap: 8px; background: var(--panel); }
+  .drawer-pane { display: none; flex: 1; min-height: 0; flex-direction: column; overflow: hidden; }
+  .drawer-pane.active { display: flex; }
+  .drawer-scroll { flex: 1; min-height: 0; overflow-y: auto; padding: 10px 12px; display: flex; flex-direction: column; gap: 8px; }
+  .card { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 9px 10px; display: flex; flex-direction: column; gap: 5px; }
+  .card.highlighted { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+  .banner { display: none; background: var(--warn-bg); border: 1px solid var(--warn); color: var(--fg); border-radius: 6px; padding: 7px 9px; font-size: 11.5px; }
+
+  .thread-composer { border-top: 1px solid var(--border); padding: 9px 12px; background: var(--panel); display: flex; flex-direction: column; gap: 6px; }
+  .kind-pills { display: flex; gap: 4px; flex-wrap: wrap; }
+  .kind-pill { padding: 3px 8px; border-radius: 999px; font-size: 11px; font-weight: 600; }
+  .kind-pill.active { background: #1f6feb; border-color: #388bfd; color: #fff; }
+  .target-chip { display: none; align-items: center; justify-content: space-between; gap: 6px; padding: 4px 8px; border-radius: 6px; background: var(--violet-bg); border: 1px solid rgba(188, 140, 255, 0.5); color: #e2c5ff; font-size: 11px; }
+  .checkbox-row { display: inline-flex; align-items: center; gap: 6px; font-size: 11.5px; color: var(--fg-soft); cursor: pointer; }
+  .checkbox-row input { width: auto; margin: 0; }
+
+  .doc-group { display: flex; flex-direction: column; gap: 3px; }
+  .doc-item { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 5px 8px; border-radius: 5px; cursor: pointer; font-size: 12px; background: var(--panel); border: 1px solid transparent; }
+  .doc-item:hover { border-color: var(--border); }
+  .doc-item.active { background: var(--panel-alt); border-color: var(--accent); }
+  textarea.doc { min-height: 240px; flex: 1; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 12px; resize: vertical; }
+
+  dialog { background: var(--panel); color: var(--fg); border: 1px solid var(--border); border-radius: 10px; padding: 16px; width: min(440px, 92vw); box-shadow: 0 12px 36px rgba(0, 0, 0, 0.65); }
+  dialog::backdrop { background: rgba(0, 0, 0, 0.62); }
+  .dialog-body { display: flex; flex-direction: column; gap: 10px; }
+  .dialog-title { font-size: 15px; font-weight: 700; margin: 0; }
+  .field-label { font-size: 11.5px; font-weight: 600; color: var(--fg-soft); margin-bottom: 3px; display: block; }
+
+  @media (max-width: 1099px) {
+    .grid-body, .grid-body.drawer-collapsed { grid-template-columns: 210px 1fr; position: relative; }
+    .grid-body.sidebar-hidden { grid-template-columns: 0px 1fr; }
+    .right-drawer { position: absolute; top: 0; right: 0; bottom: 0; width: min(420px, 92vw); z-index: 25; box-shadow: -8px 0 24px rgba(0, 0, 0, 0.55); }
+    .grid-body.drawer-collapsed .right-drawer { display: none; }
+  }
+</style>
+</head>
+<body>
+<div class="workspace">
+  <header class="topbar">
+    <div class="topbar-left">
+      <button id="toggleSidebarBtn" class="ghost" type="button" title="Toggle channels sidebar">&#9776;</button>
+      <div class="brand"><span class="brand-mark">TT</span><span>TigerTeam</span></div>
+      <span id="chTitle" class="ch-header-name">Select a channel</span>
+      <span id="coordHeaderPill" class="pill coord">Coordinator: vacant</span>
+      <span id="connStatusPill" class="pill"><span id="connDot" class="conn-dot"></span><span id="connLabel">Connecting&#8230;</span></span>
+    </div>
+    <div class="topbar-center">
+      <input id="searchFilterInput" class="search-input" type="search" placeholder="Filter messages&#8230;">
+      <div id="kindFilterBar" class="filter-chips">
+        <button type="button" class="chip-btn active" data-filter="ALL">All</button>
+        <button type="button" class="chip-btn" data-filter="MESSAGES">Messages</button>
+        <button type="button" class="chip-btn" data-filter="REVIEWS">Reviews</button>
+        <button type="button" class="chip-btn" data-filter="DECISIONS">Decisions</button>
+        <button type="button" class="chip-btn" data-filter="BLOCKERS">Blockers</button>
+        <button type="button" class="chip-btn" data-filter="ACTIVITY">Activity</button>
+      </div>
+    </div>
+    <div class="topbar-right">
+      <div class="drawer-tabs">
+        <button type="button" id="tabBtnThread" class="drawer-tab" data-tab="thread">Thread</button>
+        <button type="button" id="tabBtnAgents" class="drawer-tab active" data-tab="agents">Agents (0/0)</button>
+        <button type="button" id="tabBtnDocs" class="drawer-tab" data-tab="docs">Docs (0)</button>
+        <button type="button" id="tabBtnLocks" class="drawer-tab" data-tab="locks">Locks (0)</button>
+      </div>
+      <button id="toggleDrawerBtn" class="ghost" type="button" title="Collapse or expand drawer">&#10095;</button>
+    </div>
+  </header>
+
+  <div id="spokeBanner" class="spoke-banner"></div>
+
+  <div id="gridBody" class="grid-body">
+    <aside class="sidebar">
+      <div class="sidebar-scroll">
+        <div class="mesh-card">
+          <div class="row">
+            <span id="clusterModePill" class="pill ok">HUB</span>
+            <span id="clusterProtoLabel" class="muted">proto v2</span>
+          </div>
+          <div id="clusterNodeLabel" class="muted">node: local</div>
+          <div class="muted">MCP: <code id="mcpEndpointLabel"></code></div>
+          <details id="clusterNodesDetails">
+            <summary id="clusterNodesSummary">Nodes (1 online)</summary>
+            <div id="clusterNodesList" style="margin-top:5px;display:flex;flex-direction:column;gap:3px"></div>
+          </details>
+        </div>
+
+        <div>
+          <div class="row" style="margin-bottom:6px">
+            <span class="section-label">Channels</span>
+            <button id="newChannelBtn" type="button">+ New</button>
+          </div>
+          <div id="channelList" class="ch-list"></div>
+        </div>
+      </div>
+    </aside>
+
+    <main class="center-pane">
+      <div id="catchUpBanner" class="status-banner">
+        <span id="catchUpBannerText"></span>
+        <div class="row">
+          <button id="retryCatchUpBtn" type="button">Retry catch-up</button>
+          <button id="reloadChannelBtn" type="button">Reload channel</button>
+        </div>
+      </div>
+      <div id="snapshotFailBanner" class="status-banner">
+        <span id="snapshotFailText">Failed to load channel &#8212; click Reload</span>
+        <button id="retrySnapshotBtn" type="button">Reload</button>
+      </div>
+
+      <div id="eventFeed" class="timeline-scroll">
+        <div id="historyTopBar" class="history-bar"></div>
+        <div id="timelineItems" style="display:flex;flex-direction:column;gap:8px"></div>
+      </div>
+
+      <button id="jumpNewMessagesBtn" class="jump-pill" type="button">&#8595; New messages</button>
+
+      <div class="composer-box">
+        <div class="row-wrap">
+          <select id="msgKind" style="width:155px">
+            <option value="DIRECTIVE">DIRECTIVE</option>
+            <option value="DECISION">DECISION</option>
+            <option value="SUGGESTION">SUGGESTION</option>
+            <option value="ADVICE">ADVICE</option>
+            <option value="COMMENT">COMMENT</option>
+            <option value="CHAT">CHAT</option>
+            <option value="PROPOSAL">PROPOSAL</option>
+            <option value="BLOCKER">BLOCKER</option>
+          </select>
+          <input id="msgSubject" placeholder="Subject (optional)" style="flex:1;min-width:160px">
+          <div id="mainMentionChips" class="quick-chips"></div>
+        </div>
+        <textarea id="msgBody" rows="2" placeholder="Message channel (@all, @coordinator, @agent)&#8230; Ctrl/Cmd+Enter to send"></textarea>
+        <div id="mainComposerErr" class="inline-err"></div>
+        <div class="row">
+          <span class="muted">Markdown supported &#183; Ctrl/Cmd+Enter sends</span>
+          <button id="sendMsgBtn" class="primary" type="button">Send to Channel</button>
+        </div>
+      </div>
+    </main>
+
+    <section id="rightDrawer" class="right-drawer">
+      <div class="drawer-header">
+        <strong id="drawerHeaderTitle">Agents &amp; Liveness</strong>
+        <button id="closeDrawerBtn" class="ghost" type="button" title="Collapse drawer">&#10005;</button>
+      </div>
+
+      <!-- Tab 0: Thread Drawer -->
+      <div id="paneThread" class="drawer-pane">
+        <div id="threadScroll" class="drawer-scroll">
+          <div id="threadEmptyHint" class="muted">Click &#8220;Reply in thread&#8221;, &#8220;Suggest / Advise&#8221;, or &#8220;View thread&#8221; on any message to collaborate in a thread.</div>
+          <div id="threadRootContainer"></div>
+          <div id="threadRepliesContainer" style="display:flex;flex-direction:column;gap:8px"></div>
+          <div id="threadMoreBar" style="text-align:center"></div>
+        </div>
+        <div id="threadComposerWrap" class="thread-composer" style="display:none">
+          <div id="threadTargetChip" class="target-chip">
+            <span id="threadTargetLabel"></span>
+            <button id="threadTargetResetBtn" class="ghost" type="button" title="Reply to thread root instead">&#10005;</button>
+          </div>
+          <div id="threadKindPills" class="kind-pills">
+            <button type="button" class="kind-pill" data-kind="SUGGESTION">&#128161; Suggestion</button>
+            <button type="button" class="kind-pill" data-kind="ADVICE">&#129517; Advice</button>
+            <button type="button" class="kind-pill active" data-kind="COMMENT">Comment</button>
+            <button type="button" class="kind-pill" data-kind="DIRECTIVE">Directive</button>
+            <button type="button" class="kind-pill" data-kind="DECISION">Decision</button>
+          </div>
+          <div id="threadNotifyPreview" class="muted" style="display:none"></div>
+          <div id="threadMentionChips" class="quick-chips"></div>
+          <textarea id="threadMsgBody" rows="3" placeholder="Add suggestion, advice, or reply&#8230; (Ctrl/Cmd+Enter to send)"></textarea>
+          <div id="threadComposerErr" class="inline-err"></div>
+          <div class="row">
+            <label class="checkbox-row">
+              <input id="threadBroadcastChk" type="checkbox">
+              <span id="threadBroadcastLabel">Also send to #channel</span>
+            </label>
+            <button id="sendThreadMsgBtn" class="primary" type="button">Reply</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Tab 1: Agents -->
+      <div id="paneAgents" class="drawer-pane active">
+        <div class="drawer-scroll">
+          <div class="row">
+            <input id="preassignInput" placeholder="Pre-assign coordinator agentId&#8230;">
+            <button id="assignCoordBtn" type="button" style="white-space:nowrap">Set Coordinator</button>
+          </div>
+          <div id="agentsLivenessBanner" class="banner"></div>
+          <div id="memberList" style="display:flex;flex-direction:column;gap:8px"></div>
+        </div>
+      </div>
+
+      <!-- Tab 2: Docs & Reviews -->
+      <div id="paneDocs" class="drawer-pane">
+        <div class="drawer-scroll">
+          <div id="docList" style="display:flex;flex-direction:column;gap:6px"></div>
+          <div class="card" style="flex:1">
+            <div class="row-wrap">
+              <strong id="activeDocTitle">PLAN.md</strong>
+              <div class="row">
+                <button id="docModePreviewBtn" type="button" class="chip-btn active">Preview</button>
+                <button id="docModeEditBtn" type="button" class="chip-btn">Edit</button>
+              </div>
+            </div>
+            <div class="row-wrap">
+              <select id="docRevisionSelect" style="flex:1">
+                <option value="">Latest revision</option>
+              </select>
+              <button id="backToLatestRevBtn" type="button" style="display:none">Back to latest</button>
+            </div>
+            <div id="docMeta" class="muted"></div>
+            <div id="docConflictBanner" class="banner"></div>
+            <div id="docSaveErr" class="inline-err"></div>
+            <div id="docPreviewBox" class="md-body" style="padding:6px;border:1px solid var(--border-subtle);border-radius:6px;background:#0b0f15;min-height:180px;overflow-x:auto"></div>
+            <div id="docEditWrap" style="display:none;flex-direction:column;gap:6px">
+              <textarea id="docEditor" class="doc" placeholder="Select a document (e.g. PLAN.md)&#8230;"></textarea>
+              <div class="row">
+                <input id="docSummary" placeholder="Revision summary&#8230;">
+                <button id="discardDraftBtn" type="button" style="display:none">Discard Draft</button>
+                <button id="saveDocBtn" class="primary" type="button">Save Document</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Tab 3: Locks -->
+      <div id="paneLocks" class="drawer-pane">
+        <div class="drawer-scroll">
+          <div id="locksNoteBanner" class="banner"></div>
+          <div id="lockList" style="display:flex;flex-direction:column;gap:8px"></div>
+        </div>
+      </div>
+    </section>
+  </div>
+</div>
+
+<!-- Form-free modals (CSP form-action 'none' safe) -->
+<dialog id="newChannelDialog">
+  <div class="dialog-body">
+    <h3 class="dialog-title">Create TigerTeam Channel</h3>
+    <div>
+      <label class="field-label" for="newChNameInput">Channel name</label>
+      <input id="newChNameInput" maxlength="64" placeholder="e.g. diskspace">
+    </div>
+    <div>
+      <label class="field-label" for="newChDescInput">Description</label>
+      <input id="newChDescInput" maxlength="240" placeholder="Optional purpose">
+    </div>
+    <div>
+      <label class="field-label" for="newChPlanInput">Initial PLAN.md (optional)</label>
+      <textarea id="newChPlanInput" rows="4" placeholder="# Master Plan&#10;&#10;- Goal: &#8230;"></textarea>
+    </div>
+    <div id="newChErr" class="inline-err"></div>
+    <div class="row" style="justify-content:flex-end">
+      <button id="newChCancelBtn" type="button">Cancel</button>
+      <button id="newChCreateBtn" class="primary" type="button">Create Channel</button>
+    </div>
+  </div>
+</dialog>
+
+<dialog id="forceReleaseDialog">
+  <div class="dialog-body">
+    <h3 class="dialog-title">Force-Release Advisory Lock</h3>
+    <div id="forceReleasePromptText" class="muted"></div>
+    <div>
+      <label class="field-label" for="forceReleaseReasonInput">Reason (required, max 500 chars)</label>
+      <textarea id="forceReleaseReasonInput" rows="3" maxlength="500" placeholder="Explain why this lock is being taken from its holder&#8230;"></textarea>
+      <div id="forceReleaseCharCount" class="muted" style="text-align:right;margin-top:2px">0 / 500</div>
+    </div>
+    <div id="forceReleaseErr" class="inline-err"></div>
+    <div class="row" style="justify-content:flex-end">
+      <button id="forceReleaseCancelBtn" type="button">Cancel</button>
+      <button id="forceReleaseConfirmBtn" class="danger-btn" type="button">Force Release</button>
+    </div>
+  </div>
+</dialog>
+
+<dialog id="confirmActionDialog">
+  <div class="dialog-body">
+    <h3 id="confirmDialogTitle" class="dialog-title">Confirm Action</h3>
+    <div id="confirmDialogText" class="muted" style="font-size:12.5px"></div>
+    <div class="row" style="justify-content:flex-end">
+      <button id="confirmDialogCancelBtn" type="button">Cancel</button>
+      <button id="confirmDialogOkBtn" class="primary" type="button">Discard &amp; Continue</button>
+    </div>
+  </div>
+</dialog>
+
+<script>
+(() => {
+  'use strict';
+
+  const RESERVED_BROADCAST_MENTIONS = new Set(['all', 'coordinator', 'collaborators']);
+  const BACKOFF_STEPS_MS = [3000, 6000, 12000, 24000];
+  const SPOKE_READONLY_TOOLTIP = 'Read-only Spoke console — perform operator mutations on the active Hub localhost console.';
+
+  let clusterStatus = { mode: 'HUB', nodeId: 'local', epoch: 1, protocolVersion: 2, nodes: [] };
+  let channelsCache = [];
+  let globalAgentsByChannel = new Map();
+
+  let currentChannel = null;
+  let currentChannelSummary = null;
+  let staticMembersById = new Map();
+  let liveAgentsById = new Map();
+  let knownMembersLower = new Map();
+  let knownDocNames = new Set();
+  let currentDocuments = [];
+  let renderContextVersion = 1;
+  const messageRenderCache = new Map();
+  const docPreviewCache = new Map();
+
+  // Document editor & dirty-draft guard state (preserved identifiers)
+  let currentDoc = null;
+  let currentDocVersion = null;
+  let loadedDocChannel = null;
+  let loadedDocName = null;
+  let loadedDocSelectionGen = 0;
+  let loadedDocLoadSeq = 0;
+  let loadedDocBindingId = 0;
+  let docLoading = false;
+  let docLoadFailed = false;
+  let docSaveInFlight = false;
+  let viewingHistoricalVersion = null;
+  let loadedDocContent = '';
+  let editorDirty = false;
+  let remoteDocVersion = null;
+  let remoteDocDeleted = false;
+  let docLoadSeq = 0;
+  let channelLoadSeq = 0;
+  let editGeneration = 0;
+  let docViewMode = 'preview';
+
+  // Gap-free SSE + REST reconciliation state machine (C1, T5-5, codex P1)
+  let currentSelectionGen = 0;
+  let channelSwitchGen = 0;
+  let currentSseGen = 0;
+  let activeCatchUpId = 0;
+  let activeCatchUpSelGen = 0;
+  let activeCatchUpSseGen = 0;
+  let snapshotLoaded = false;
+  let snapshotFailed = false;
+  let sseOpen = false;
+  let catchUpInFlight = false;
+  let catchUpIncomplete = false;
+  const eventsBySeq = new Map();
+  let verifiedCursorSeq = 0;
+  let verifiedChannelSeq = 0;
+  let maxSeenLiveSeq = 0;
+  let unverifiedLiveCount = 0;
+  let checkpointTimer = null;
+
+  // Backward history pagination state (independent of drawer-only fetches)
+  let historyHasMoreBefore = false;
+  let historyReplicaLocal = false;
+  let historyLoadingBefore = false;
+  let historyBoundarySeq = 0;
+  let historyBoundaryChannelSeq = 0;
+  let historyLoadGen = 0;
+  let unseenWhileScrolledUp = 0;
+  const expandedActivityGroups = new Set();
+  let activeFilterChip = 'ALL';
+  let activeSearchQuery = '';
+
+  // Main channel composer state
+  let mainDraftGen = 0;
+  let mainSendInFlight = false;
+
+  // Slack-style 1-level threads & Thread Drawer state (TT-5a + v8)
+  const threadsByRootSeq = new Map();
+  let openThreadSeq = null;
+  let openThreadRootEvent = null;
+  const openThreadRepliesBySeq = new Map();
+  let openThreadNotifyPreview = null;
+  let drawerPagedCursorSeq = 0;
+  let drawerHasMoreReplies = false;
+  const DEFAULT_THREAD_KIND = 'COMMENT';
+  let threadLoadGen = 0;
+  let threadDraftGen = 0;
+  let threadSelectedKind = DEFAULT_THREAD_KIND;
+  let composerTargetSeq = null;
+  let composerTargetMeta = null;
+  let threadSendInFlight = false;
+  let threadInFlightRawBody = null;
+  let maxKnownDocLen = 0;
+
+  // Drawer, roster & locks polling/backoff state
+  let activeDrawerTab = 'agents';
+  let drawerCollapsed = false;
+  const memberCards = new Map();
+  let agentsFailureStreak = 0;
+  let agentsPollTimer = null;
+  let agentsHubPaused = false;
+
+  const lockCards = new Map();
+  let locksFailureStreak = 0;
+  let locksPollTimer = null;
+  let locksCountdownsFrozen = false;
+  let locksServerAnchorMs = 0;
+  let locksClientAnchorMs = 0;
+  let pendingForceReleaseKey = null;
+  let pendingForceReleaseChannel = null;
+  let confirmDialogResolver = null;
+
+  function byId(id) {
+    return document.getElementById(id);
+  }
+
+  function makeEl(tag, className, text) {
+    const el = document.createElement(tag);
+    if (className) el.className = className;
+    if (text !== undefined && text !== null) el.textContent = String(text);
+    return el;
+  }
+
+  function isSpokeMode() {
+    return clusterStatus && clusterStatus.mode === 'SPOKE';
+  }
+
+  function canMutateActiveChannel() {
+    return Boolean(currentChannel && snapshotLoaded && !snapshotFailed && !isSpokeMode());
+  }
+
+  function syncEditorDirtyFromDom() {
+    const el = byId('docEditor');
+    if (!el || !loadedDocName || loadedDocChannel !== currentChannel || viewingHistoricalVersion !== null) {
+      return editorDirty;
+    }
+    if (el.value !== loadedDocContent && !editorDirty) {
+      editorDirty = true;
+      editGeneration++;
+    }
+    return editorDirty;
+  }
+
+  function canSaveActiveDoc() {
+    return canMutateActiveChannel()
+      && !docLoading
+      && !docLoadFailed
+      && !docSaveInFlight
+      && viewingHistoricalVersion === null
+      && Boolean(currentDoc)
+      && loadedDocChannel === currentChannel
+      && loadedDocName === currentDoc
+      && loadedDocSelectionGen === currentSelectionGen
+      && (remoteDocDeleted ? currentDocVersion === 0 : (typeof currentDocVersion === 'number' && currentDocVersion > 0));
+  }
+
+  function isLoopbackHttpUrl(rawUrl) {
+    if (!rawUrl || typeof rawUrl !== 'string') return false;
+    try {
+      const u = new URL(rawUrl);
+      if (u.protocol !== 'http:') return false;
+      const h = u.hostname.toLowerCase();
+      return h === '127.0.0.1' || h === 'localhost' || h === '[::1]' || h === '::1';
+    } catch (_e) {
+      return false;
+    }
+  }
+
+  function computeNextBackoffMs(streak) {
+    if (streak <= 0) return BACKOFF_STEPS_MS[0];
+    const idx = Math.min(BACKOFF_STEPS_MS.length - 1, streak);
+    return BACKOFF_STEPS_MS[idx];
+  }
+
+  function bumpRenderContextIfChanged(newMemberIds, newDocNames) {
+    let changed = false;
+    const nextMembers = new Map();
+    for (const id of newMemberIds) {
+      if (id) nextMembers.set(String(id).toLowerCase(), String(id));
+    }
+    if (nextMembers.size !== knownMembersLower.size) {
+      changed = true;
+    } else {
+      for (const [k, v] of nextMembers) {
+        if (knownMembersLower.get(k) !== v) {
+          changed = true;
+          break;
+        }
+      }
+    }
+    const nextDocs = new Set(newDocNames || []);
+    if (nextDocs.size !== knownDocNames.size) {
+      changed = true;
+    } else {
+      for (const d of nextDocs) {
+        if (!knownDocNames.has(d)) {
+          changed = true;
+          break;
+        }
+      }
+    }
+    if (changed) {
+      knownMembersLower = nextMembers;
+      knownDocNames = nextDocs;
+      let longestDoc = 0;
+      for (const d of nextDocs) {
+        if (d.length > longestDoc) longestDoc = d.length;
+      }
+      maxKnownDocLen = Math.min(256, longestDoc);
+      renderContextVersion++;
+      messageRenderCache.clear();
+      docPreviewCache.clear();
+    }
+  }
+
+  function eventThreadSeq(ev) {
+    if (!ev || ev.type !== 'MESSAGE_POSTED' || !ev.details) return 0;
+    const n = Number(ev.details.threadSeq);
+    return Number.isFinite(n) && n > 0 ? Math.trunc(n) : 0;
+  }
+
+  function eventReplyToSeq(ev) {
+    const root = eventThreadSeq(ev);
+    if (root <= 0) return 0;
+    const direct = Number(ev.details && ev.details.replyToSeq);
+    return Number.isFinite(direct) && direct > 0 ? Math.trunc(direct) : root;
+  }
+
+  function isBroadcastReply(ev) {
+    return eventThreadSeq(ev) > 0 && Boolean(ev.details && ev.details.broadcast === true);
+  }
+
+  function isLockMessagePosted(ev) {
+    return Boolean(ev && ev.type === 'MESSAGE_POSTED' && ev.details && ev.details.kind === 'LOCK');
+  }
+
+  function isSystemDividerEvent(ev) {
+    if (!ev) return false;
+    return ev.type === 'COORDINATOR_CHANGED' || ev.type === 'NODE_OFFLINE'
+      || ev.type === 'MEMBER_OFFLINE' || ev.type === 'CHANNEL_CREATED';
+  }
+
+  function isCollapsibleActivityEvent(ev) {
+    if (!ev) return false;
+    if (isLockMessagePosted(ev)) return true;
+    if (ev.type === 'MESSAGE_POSTED') return false;
+    return !isSystemDividerEvent(ev);
+  }
+
+  function formatSeqLabel(channelSeq, globalSeq) {
+    const cSeq = Number(channelSeq);
+    if (Number.isFinite(cSeq) && cSeq > 0) {
+      return '#' + Math.trunc(cSeq);
+    }
+    return 'seq ' + Math.trunc(Number(globalSeq) || 0);
+  }
+
+  function formatRelativeAge(isoStr, prefixWhenRecent, prefixWhenIdle) {
+    if (!isoStr) return '';
+    const ts = Date.parse(isoStr);
+    if (!Number.isFinite(ts)) return isoStr;
+    const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+    let age;
+    if (diffSec < 60) age = diffSec + 's';
+    else if (diffSec < 3600) age = Math.floor(diffSec / 60) + 'm';
+    else if (diffSec < 86400) age = Math.floor(diffSec / 3600) + 'h';
+    else age = Math.floor(diffSec / 86400) + 'd';
+    if (prefixWhenIdle && diffSec >= 120) {
+      return prefixWhenIdle + ' ' + age;
+    }
+    return prefixWhenRecent ? (prefixWhenRecent + ' ' + age + ' ago') : (age + ' ago');
+  }
+
+  function readSavedCursor(channelName) {
+    try {
+      const raw = localStorage.getItem('tigerteam.readCursor.' + channelName);
+      if (!raw) return { lastReadSeq: 0, lastReadChannelSeq: 0 };
+      const parsed = JSON.parse(raw);
+      return {
+        lastReadSeq: Math.max(0, Number(parsed.lastReadSeq) || 0),
+        lastReadChannelSeq: Math.max(0, Number(parsed.lastReadChannelSeq) || 0)
+      };
+    } catch (_e) {
+      return { lastReadSeq: 0, lastReadChannelSeq: 0 };
+    }
+  }
+
+  function advanceSavedReadCursor(channelName, provenSeq, provenChannelSeq) {
+    if (!channelName || provenSeq <= 0) return;
+    const prev = readSavedCursor(channelName);
+    const nextSeq = Math.max(prev.lastReadSeq, provenSeq);
+    const nextChSeq = provenChannelSeq > 0
+      ? Math.max(prev.lastReadChannelSeq, provenChannelSeq)
+      : prev.lastReadChannelSeq;
+    try {
+      localStorage.setItem('tigerteam.readCursor.' + channelName, JSON.stringify({
+        lastReadSeq: nextSeq,
+        lastReadChannelSeq: nextChSeq
+      }));
+    } catch (_e) {
+      // Ignore storage quota errors
+    }
+  }
+
+  async function api(path, opts) {
+    const init = Object.assign({}, opts || {});
+    init.headers = Object.assign({
+      'Content-Type': 'application/json',
+      'X-TigerTeam-Operator': '1'
+    }, init.headers || {});
+    const res = await fetch(path, init);
+    let data = null;
+    try {
+      data = await res.json();
+    } catch (_e) {
+      data = {};
+    }
+    if (!res.ok) {
+      const err = new Error((data && data.error) ? data.error : ('HTTP ' + res.status));
+      err.status = res.status;
+      throw err;
+    }
+    return data;
+  }
+
+  // ── Sanitized URL & DOM-Only O(N) Markdown Renderer (D5-4, B-6, X-7) ──
+
+  function sanitizeAllowedHref(rawHref, allowMailto) {
+    if (!rawHref || typeof rawHref !== 'string') return null;
+    const trimmed = rawHref.trim();
+    if (!trimmed || trimmed.startsWith('//')) return null;
+    for (let i = 0; i < trimmed.length; i++) {
+      const code = trimmed.charCodeAt(i);
+      if (code <= 0x1f || code === 0x7f) return null;
+    }
+    const colon = trimmed.indexOf(':');
+    if (colon <= 0) return null;
+    const scheme = trimmed.slice(0, colon).toLowerCase();
+    if (scheme === 'http' || scheme === 'https') return trimmed;
+    if (allowMailto && scheme === 'mailto') return trimmed;
+    return null;
+  }
+
+  function matchKnownDocReference(rawText) {
+    if (!rawText || !knownDocNames.size) return null;
+    let candidate = rawText.trim();
+    if (candidate.startsWith('<') && candidate.endsWith('>')) {
+      candidate = candidate.slice(1, -1).trim();
+    }
+    const verMatch = /^(.*?)\s*\(v\d+\)$/.exec(candidate);
+    if (verMatch) candidate = verMatch[1].trim();
+    if (knownDocNames.has(candidate)) return candidate;
+    return null;
+  }
+
+  function setDataAttr(el, dataKey, attrName, val) {
+    if (el && el.dataset) el.dataset[dataKey] = val;
+    if (el && typeof el.setAttribute === 'function') el.setAttribute(attrName, val);
+  }
+
+  function getDataAttr(el, dataKey, attrName) {
+    if (el && el.dataset && el.dataset[dataKey] !== undefined) return el.dataset[dataKey];
+    if (el && typeof el.getAttribute === 'function') return el.getAttribute(attrName);
+    return undefined;
+  }
+
+  function bindDocChipControl(btn) {
+    if (!btn || btn.__ttBound) return;
+    const docName = getDataAttr(btn, 'docName', 'data-doc-name');
+    if (!docName) return;
+    btn.__ttBound = true;
+    btn.addEventListener('click', (e) => {
+      if (e && typeof e.stopPropagation === 'function') e.stopPropagation();
+      activateDrawerTab('docs');
+      requestOpenDoc(docName);
+    });
+  }
+
+  function bindMentionPillControl(span) {
+    if (!span || span.__ttBound) return;
+    const canonical = getDataAttr(span, 'mentionAgent', 'data-mention-agent');
+    if (!canonical) return;
+    span.__ttBound = true;
+    span.addEventListener('click', (e) => {
+      if (e && typeof e.stopPropagation === 'function') e.stopPropagation();
+      activateDrawerTab('agents');
+      highlightAgentCard(canonical);
+    });
+  }
+
+  function bindCopyCodeControl(btn) {
+    if (!btn || btn.__ttBound) return;
+    const codeContent = getDataAttr(btn, 'copyCode', 'data-copy-code');
+    if (codeContent === undefined || codeContent === null) return;
+    btn.__ttBound = true;
+    btn.addEventListener('click', () => {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(codeContent).then(() => {
+          btn.textContent = 'Copied';
+          setTimeout(() => { btn.textContent = 'Copy'; }, 1200);
+        }).catch(() => {});
+      }
+    });
+  }
+
+  function bindInteractiveMarkdownControls(root) {
+    if (!root || typeof root.querySelectorAll !== 'function') return root;
+    for (const chip of root.querySelectorAll('.doc-chip')) {
+      bindDocChipControl(chip);
+    }
+    for (const pill of root.querySelectorAll('.mention-agent')) {
+      bindMentionPillControl(pill);
+    }
+    for (const copyBtn of root.querySelectorAll('.copy-btn')) {
+      bindCopyCodeControl(copyBtn);
+    }
+    return root;
+  }
+
+  function cloneInteractiveMarkdown(node) {
+    const clone = node.cloneNode(true);
+    return bindInteractiveMarkdownControls(clone);
+  }
+
+  function createDocChip(label, docName) {
+    const btn = makeEl('button', 'doc-chip', label);
+    btn.type = 'button';
+    btn.title = 'Open ' + docName + ' in Docs & Reviews';
+    setDataAttr(btn, 'docName', 'data-doc-name', docName);
+    bindDocChipControl(btn);
+    return btn;
+  }
+
+  function createMentionPill(displayText, targetLower) {
+    const isBroadcast = RESERVED_BROADCAST_MENTIONS.has(targetLower);
+    const span = makeEl('span', 'mention-pill ' + (isBroadcast ? 'mention-broadcast' : 'mention-agent'), displayText);
+    if (!isBroadcast) {
+      const canonical = knownMembersLower.get(targetLower) || targetLower;
+      const info = liveAgentsById.get(canonical) || staticMembersById.get(canonical);
+      if (info) {
+        span.title = [info.agentId, info.role, info.model, info.os].filter(Boolean).join(' · ');
+      }
+      setDataAttr(span, 'mentionAgent', 'data-mention-agent', canonical);
+      bindMentionPillControl(span);
+    }
+    return span;
+  }
+
+  function isMentionAllowedInContext(tokenLower, ctx) {
+    const isKnown = RESERVED_BROADCAST_MENTIONS.has(tokenLower) || knownMembersLower.has(tokenLower);
+    if (!isKnown) return false;
+    if (ctx && ctx.mode === 'message') {
+      return Boolean(ctx.eventMentionsLower && ctx.eventMentionsLower.has(tokenLower));
+    }
+    return true;
+  }
+
+  function isIdentChar(ch) {
+    if (!ch) return false;
+    const c = ch.charCodeAt(0);
+    return (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || ch === '_' || ch === '-';
+  }
+
+  function appendInlineMarkdown(parent, text, ctx, depth) {
+    if (!text) return;
+    if (text.length > 4096 || (depth || 0) > 6) {
+      parent.appendChild(document.createTextNode(text));
+      return;
+    }
+    const len = text.length;
+    let i = 0;
+    let plainStart = 0;
+    const missingTicks = new Set();
+    let noMoreTildePair = false;
+    let noMoreStarPair = false;
+    let noMoreSingleStar = false;
+
+    function flushPlain(endIdx) {
+      if (endIdx > plainStart) {
+        appendPlainWithMentionsAndDocs(parent, text.slice(plainStart, endIdx), ctx);
+      }
+      plainStart = endIdx;
+    }
+
+    while (i < len) {
+      const ch = text[i];
+
+      // 1. Inline code span `...` or ``...``
+      if (ch === '`') {
+        let ticks = 1;
+        while (i + ticks < len && text[i + ticks] === '`') ticks++;
+        if (!missingTicks.has(ticks)) {
+          const delim = text.slice(i, i + ticks);
+          const closeIdx = text.indexOf(delim, i + ticks);
+          if (closeIdx !== -1) {
+            flushPlain(i);
+            const codeText = text.slice(i + ticks, closeIdx);
+            const matchedDoc = matchKnownDocReference(codeText);
+            if (matchedDoc) {
+              parent.appendChild(createDocChip(codeText.trim(), matchedDoc));
+            } else {
+              parent.appendChild(makeEl('code', 'md-code', codeText));
+            }
+            i = closeIdx + ticks;
+            plainStart = i;
+            continue;
+          }
+          missingTicks.add(ticks);
+        }
+        i += ticks;
+        continue;
+      }
+
+      // 2. Markdown image ![alt](url) -> NEVER create <img> (CSP img-src 'none')
+      if (ch === '!' && i + 1 < len && text[i + 1] === '[') {
+        const parsed = parseBracketLink(text, i + 1);
+        if (parsed) {
+          flushPlain(i);
+          const labelText = '[Image: ' + (parsed.label || 'image') + ']';
+          const safeHref = sanitizeAllowedHref(parsed.href, false);
+          if (safeHref) {
+            const a = makeEl('a', null, labelText);
+            a.href = safeHref;
+            a.target = '_blank';
+            a.rel = 'noopener noreferrer';
+            parent.appendChild(a);
+          } else {
+            parent.appendChild(document.createTextNode(labelText));
+          }
+          i = parsed.nextIndex;
+          plainStart = i;
+          continue;
+        }
+      }
+
+      // 3. Markdown link [label](href)
+      if (ch === '[') {
+        const parsed = parseBracketLink(text, i);
+        if (parsed) {
+          flushPlain(i);
+          const safeHref = sanitizeAllowedHref(parsed.href, true);
+          if (safeHref) {
+            const a = document.createElement('a');
+            a.href = safeHref;
+            if (!safeHref.toLowerCase().startsWith('mailto:')) {
+              a.target = '_blank';
+              a.rel = 'noopener noreferrer';
+            }
+            appendInlineMarkdown(a, parsed.label, ctx, (depth || 0) + 1);
+            parent.appendChild(a);
+          } else {
+            parent.appendChild(document.createTextNode(text.slice(i, parsed.nextIndex)));
+          }
+          i = parsed.nextIndex;
+          plainStart = i;
+          continue;
+        }
+      }
+
+      // 4. Strikethrough ~~...~~
+      if (!noMoreTildePair && ch === '~' && i + 1 < len && text[i + 1] === '~') {
+        const closeIdx = text.indexOf('~~', i + 2);
+        if (closeIdx === -1) {
+          noMoreTildePair = true;
+        } else if (closeIdx > i + 2) {
+          flushPlain(i);
+          const del = document.createElement('del');
+          appendInlineMarkdown(del, text.slice(i + 2, closeIdx), ctx, (depth || 0) + 1);
+          parent.appendChild(del);
+          i = closeIdx + 2;
+          plainStart = i;
+          continue;
+        }
+      }
+
+      // 5. Bold **...** and Italic *...* (never _..._ so snake_case identifiers stay intact)
+      if (ch === '*') {
+        if (!noMoreStarPair && i + 1 < len && text[i + 1] === '*') {
+          const closeIdx = text.indexOf('**', i + 2);
+          if (closeIdx === -1) {
+            noMoreStarPair = true;
+          } else if (closeIdx > i + 2) {
+            flushPlain(i);
+            const strong = document.createElement('strong');
+            appendInlineMarkdown(strong, text.slice(i + 2, closeIdx), ctx, (depth || 0) + 1);
+            parent.appendChild(strong);
+            i = closeIdx + 2;
+            plainStart = i;
+            continue;
+          }
+        } else if (!noMoreSingleStar && i + 1 < len && text[i + 1] !== ' ') {
+          let closeIdx = -1;
+          for (let k = i + 1; k < len; k++) {
+            if (text[k] === '*' && text[k - 1] !== ' ') {
+              closeIdx = k;
+              break;
+            }
+          }
+          if (closeIdx === -1) {
+            noMoreSingleStar = true;
+          } else if (closeIdx > i + 1) {
+            flushPlain(i);
+            const em = document.createElement('em');
+            appendInlineMarkdown(em, text.slice(i + 1, closeIdx), ctx, (depth || 0) + 1);
+            parent.appendChild(em);
+            i = closeIdx + 1;
+            plainStart = i;
+            continue;
+          }
+        }
+      }
+
+      i++;
+    }
+    flushPlain(len);
+  }
+
+  function parseBracketLink(text, openBracketIdx) {
+    const len = text.length;
+    const maxLabelEnd = Math.min(len, openBracketIdx + 512);
+    let depth = 0;
+    let closeBracket = -1;
+    for (let i = openBracketIdx; i < maxLabelEnd; i++) {
+      if (text[i] === '[') {
+        depth++;
+        if (depth > 8) return null;
+      } else if (text[i] === ']') {
+        depth--;
+        if (depth === 0) {
+          closeBracket = i;
+          break;
+        }
+      }
+    }
+    if (closeBracket === -1 || closeBracket + 1 >= len || text[closeBracket + 1] !== '(') return null;
+    const maxHrefEnd = Math.min(len, closeBracket + 2 + 1536);
+    let parenDepth = 0;
+    let closeParen = -1;
+    for (let j = closeBracket + 1; j < maxHrefEnd; j++) {
+      const c = text[j];
+      if (c === '(') {
+        parenDepth++;
+        if (parenDepth > 8) return null;
+      } else if (c === ')') {
+        parenDepth--;
+        if (parenDepth === 0) {
+          closeParen = j;
+          break;
+        }
+      } else if (c === '\n' || c === '\r') {
+        return null;
+      }
+    }
+    if (closeParen === -1) return null;
+    return {
+      label: text.slice(openBracketIdx + 1, closeBracket),
+      href: text.slice(closeBracket + 2, closeParen).trim(),
+      nextIndex: closeParen + 1
+    };
+  }
+
+  function appendPlainWithMentionsAndDocs(parent, text, ctx) {
+    if (!text) return;
+    if (text.length > 4096) {
+      parent.appendChild(document.createTextNode(text));
+      return;
+    }
+    const len = text.length;
+    let i = 0;
+    let bufStart = 0;
+
+    function flushText(endIdx) {
+      if (endIdx > bufStart) {
+        parent.appendChild(document.createTextNode(text.slice(bufStart, endIdx)));
+      }
+      bufStart = endIdx;
+    }
+
+    while (i < len) {
+      const ch = text[i];
+      // Check @mention token (bounded to 64 chars)
+      if (ch === '@') {
+        const prev = i > 0 ? text[i - 1] : '';
+        const validBoundary = i === 0 || (!isIdentChar(prev) && prev !== '.' && prev !== ':');
+        if (validBoundary) {
+          const maxMentionEnd = Math.min(len, i + 65);
+          let end = i + 1;
+          while (end < maxMentionEnd && (isIdentChar(text[end]) || text[end] === '.')) end++;
+          while (end > i + 1 && text[end - 1] === '.') end--;
+          const rawToken = text.slice(i + 1, end);
+          const nextCh = end < len ? text[end] : '';
+          if (rawToken && nextCh !== '(') {
+            const lower = rawToken.toLowerCase();
+            if (isMentionAllowedInContext(lower, ctx)) {
+              flushText(i);
+              parent.appendChild(createMentionPill('@' + rawToken, lower));
+              i = end;
+              bufStart = i;
+              continue;
+            }
+          }
+        }
+      }
+
+      // Check bare known document path on whitespace/punctuation boundary (strictly O(N) bounded by maxKnownDocLen)
+      if (knownDocNames.size > 0 && maxKnownDocLen > 0 && isIdentChar(ch)
+        && (i === 0 || /\s|[([{,;:'"]/.test(text[i - 1]))) {
+        const maxDocEnd = Math.min(len, i + maxKnownDocLen + 4);
+        let end = i + 1;
+        while (end < maxDocEnd && !/\s|[()[\]{},;:'"<>`]/.test(text[end])) end++;
+        const hitOversize = end === maxDocEnd && end < len && !/\s|[()[\]{},;:'"<>`]/.test(text[end]);
+        if (!hitOversize) {
+          let tokenEnd = end;
+          let token = text.slice(i, tokenEnd);
+          while (token.endsWith('.')) {
+            token = token.slice(0, -1);
+            tokenEnd--;
+          }
+          if (token && knownDocNames.has(token)) {
+            flushText(i);
+            parent.appendChild(createDocChip(token, token));
+            i = tokenEnd;
+            bufStart = i;
+            continue;
+          }
+        }
+      }
+      i++;
+    }
+    flushText(len);
+  }
+
+  function isTableDelimiterLine(line) {
+    if (!line || line.indexOf('|') === -1) return false;
+    const cells = splitPipeRow(line);
+    if (!cells.length) return false;
+    return cells.every(c => /^:?-{3,}:?$/.test(c.trim()));
+  }
+
+  function splitPipeRow(line) {
+    let s = line.trim();
+    if (s.startsWith('|')) s = s.slice(1);
+    if (s.endsWith('|')) s = s.slice(0, -1);
+    return s.split('|');
+  }
+
+  function renderMarkdownBlocks(container, rawText, ctx, quoteDepth) {
+    const text = String(rawText || '');
+    if (text.length > 262144) {
+      container.appendChild(makeEl('div', 'muted', 'Large content (> 256 KB) — rendered as plain text for responsiveness.'));
+      const pre = makeEl('pre', 'md-pre', text);
+      container.appendChild(pre);
+      return;
+    }
+
+    const lines = text.replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n');
+    let idx = 0;
+    const n = lines.length;
+
+    while (idx < n) {
+      const line = lines[idx];
+      const trimmed = line.trim();
+
+      if (!trimmed) {
+        idx++;
+        continue;
+      }
+
+      // 1. Fenced code block (``` or ~~~, 0-3 leading spaces)
+      const fenceMatch = /^ {0,3}(`{3,}|~{3,})([^\n`]*)$/.exec(line);
+      if (fenceMatch) {
+        const fenceChars = fenceMatch[1];
+        const fenceCh = fenceChars[0];
+        const fenceLen = fenceChars.length;
+        const lang = (fenceMatch[2] || '').trim();
+        idx++;
+        const codeLines = [];
+        while (idx < n) {
+          const closeMatch = /^ {0,3}(`{3,}|~{3,})\s*$/.exec(lines[idx]);
+          if (closeMatch && closeMatch[1][0] === fenceCh && closeMatch[1].length >= fenceLen) {
+            idx++;
+            break;
+          }
+          codeLines.push(lines[idx]);
+          idx++;
+        }
+        const codeContent = codeLines.join('\n');
+        const wrap = makeEl('div', 'md-codewrap');
+        const bar = makeEl('div', 'md-codebar');
+        bar.appendChild(makeEl('span', null, lang || 'code'));
+        const copyBtn = makeEl('button', 'copy-btn', 'Copy');
+        copyBtn.type = 'button';
+        setDataAttr(copyBtn, 'copyCode', 'data-copy-code', codeContent);
+        bindCopyCodeControl(copyBtn);
+        bar.appendChild(copyBtn);
+        const pre = makeEl('pre', 'md-pre');
+        pre.appendChild(makeEl('code', null, codeContent));
+        wrap.append(bar, pre);
+        container.appendChild(wrap);
+        continue;
+      }
+
+      // 2. Heading # .. ######
+      const headingMatch = /^ {0,3}(#{1,6})\s+(.*)$/.exec(line);
+      if (headingMatch) {
+        const level = headingMatch[1].length;
+        const h = makeEl('div', 'md-h md-h' + level);
+        appendInlineMarkdown(h, headingMatch[2].replace(/\s+#+\s*$/, ''), ctx, 0);
+        container.appendChild(h);
+        idx++;
+        continue;
+      }
+
+      // 3. Horizontal rule
+      if (/^ {0,3}(?:-\s*-\s*-[-\s]*|\*\s*\*\s*\*[\*\s]*|_\s*_\s*_[_\s]*)$/.test(line)) {
+        container.appendChild(makeEl('hr', 'md-hr'));
+        idx++;
+        continue;
+      }
+
+      // 4. Blockquote (bounded recursion maxDepth = 4)
+      if (/^ {0,3}>/.test(line)) {
+        const qLines = [];
+        while (idx < n && /^ {0,3}>/.test(lines[idx])) {
+          qLines.push(lines[idx].replace(/^ {0,3}>\s?/, ''));
+          idx++;
+        }
+        const bq = makeEl('blockquote', 'md-quote');
+        if ((quoteDepth || 0) < 4) {
+          renderMarkdownBlocks(bq, qLines.join('\n'), ctx, (quoteDepth || 0) + 1);
+        } else {
+          appendInlineMarkdown(bq, qLines.join(' '), ctx, 0);
+        }
+        container.appendChild(bq);
+        continue;
+      }
+
+      // 5. GFM Pipe Table
+      if (line.indexOf('|') !== -1 && idx + 1 < n && isTableDelimiterLine(lines[idx + 1])) {
+        const headers = splitPipeRow(line);
+        const aligns = splitPipeRow(lines[idx + 1]).map(c => {
+          const t = c.trim();
+          if (t.startsWith(':') && t.endsWith(':')) return 'align-center';
+          if (t.endsWith(':')) return 'align-right';
+          return 'align-left';
+        });
+        idx += 2;
+        const wrap = makeEl('div', 'md-table-wrap');
+        const table = makeEl('table', 'md-table');
+        const thead = document.createElement('thead');
+        const headTr = document.createElement('tr');
+        headers.forEach((hText, colIdx) => {
+          const th = makeEl('th', aligns[colIdx] || 'align-left');
+          appendInlineMarkdown(th, hText.trim(), ctx, 0);
+          headTr.appendChild(th);
+        });
+        thead.appendChild(headTr);
+        table.appendChild(thead);
+
+        const tbody = document.createElement('tbody');
+        while (idx < n && lines[idx].trim() && lines[idx].indexOf('|') !== -1) {
+          const rowCells = splitPipeRow(lines[idx]);
+          const tr = document.createElement('tr');
+          for (let c = 0; c < headers.length; c++) {
+            const td = makeEl('td', aligns[c] || 'align-left');
+            appendInlineMarkdown(td, (rowCells[c] || '').trim(), ctx, 0);
+            tr.appendChild(td);
+          }
+          tbody.appendChild(tr);
+          idx++;
+        }
+        table.appendChild(tbody);
+        wrap.appendChild(table);
+        container.appendChild(wrap);
+        continue;
+      }
+
+      // 6. Unordered or Ordered Lists (nested up to depth 2, supports task items)
+      const listMatch = /^( *)([-*+]|\d+\.)\s+(.*)$/.exec(line);
+      if (listMatch) {
+        const ordered = /\d+\./.test(listMatch[2]);
+        const listEl = document.createElement(ordered ? 'ol' : 'ul');
+        let lastLi = null;
+        while (idx < n) {
+          const itemMatch = /^( *)([-*+]|\d+\.)\s+(.*)$/.exec(lines[idx]);
+          if (!itemMatch) break;
+          const indent = itemMatch[1].length;
+          let itemBody = itemMatch[3];
+          const li = document.createElement('li');
+          const taskMatch = /^\[([ xX])\]\s+(.*)$/.exec(itemBody);
+          if (taskMatch) {
+            const chk = document.createElement('input');
+            chk.type = 'checkbox';
+            chk.disabled = true;
+            chk.checked = taskMatch[1].toLowerCase() === 'x';
+            chk.style.width = 'auto';
+            chk.style.marginRight = '6px';
+            li.appendChild(chk);
+            itemBody = taskMatch[2];
+          }
+          appendInlineMarkdown(li, itemBody, ctx, 0);
+          if (indent >= 2 && lastLi) {
+            let sub = lastLi.querySelector('ul, ol');
+            if (!sub) {
+              sub = document.createElement(/\d+\./.test(itemMatch[2]) ? 'ol' : 'ul');
+              lastLi.appendChild(sub);
+            }
+            sub.appendChild(li);
+          } else {
+            listEl.appendChild(li);
+            lastLi = li;
+          }
+          idx++;
+        }
+        container.appendChild(listEl);
+        continue;
+      }
+
+      // 7. Paragraph
+      const pLines = [];
+      while (idx < n) {
+        const l = lines[idx];
+        if (!l.trim()) break;
+        if (/^ {0,3}(`{3,}|~{3,})/.test(l) || /^ {0,3}#{1,6}\s+/.test(l) || /^ {0,3}>/.test(l)
+          || /^( *)([-*+]|\d+\.)\s+/.test(l)
+          || /^ {0,3}(?:-\s*-\s*-[-\s]*|\*\s*\*\s*\*[\*\s]*|_\s*_\s*_[_\s]*)$/.test(l)
+          || (l.indexOf('|') !== -1 && idx + 1 < n && isTableDelimiterLine(lines[idx + 1]))) {
+          break;
+        }
+        pLines.push(l);
+        idx++;
+      }
+      if (pLines.length) {
+        const p = makeEl('p', 'md-p');
+        pLines.forEach((pl, pIdx) => {
+          if (pIdx > 0) p.appendChild(document.createElement('br'));
+          appendInlineMarkdown(p, pl, ctx, 0);
+        });
+        container.appendChild(p);
+      } else {
+        idx++;
+      }
+    }
+  }
+
+  function renderMarkdown(text, opts) {
+    const options = opts || {};
+    const mentionsLower = new Set();
+    if (Array.isArray(options.mentions)) {
+      for (const m of options.mentions) {
+        if (m) mentionsLower.add(String(m).toLowerCase());
+      }
+    }
+    const ctx = {
+      mode: options.mode || 'document',
+      eventMentionsLower: mentionsLower
+    };
+    const root = makeEl('div', 'md-body');
+    renderMarkdownBlocks(root, text, ctx, 0);
+    return root;
+  }
+
+  function renderCachedEventMarkdown(ev) {
+    const body = (ev && ev.details && typeof ev.details.body === 'string') ? ev.details.body : '';
+    const cacheKey = ev.seq + ':' + renderContextVersion;
+    const cached = messageRenderCache.get(cacheKey);
+    if (cached) {
+      return cloneInteractiveMarkdown(cached);
+    }
+    const rendered = renderMarkdown(body, { mode: 'message', mentions: ev.mentions || [] });
+    if (messageRenderCache.size > 600) messageRenderCache.clear();
+    messageRenderCache.set(cacheKey, rendered);
+    return cloneInteractiveMarkdown(rendered);
+  }
+
+  // ── Monotonic Thread Rollup & Drawer Management (TT-5a + v8 P1-1 / P1-2) ──
+
+  function ensureThreadRollupEntry(rootSeq) {
+    let entry = threadsByRootSeq.get(rootSeq);
+    if (!entry) {
+      entry = {
+        threadSeq: rootSeq,
+        threadChannelSeq: 0,
+        serverReplyCount: 0,
+        serverLastReplySeq: 0,
+        liveReplySeqsAfterServer: new Set(),
+        participants: new Set(),
+        hasOperatorAdvice: false,
+        lastReplySeq: 0,
+        lastReplyAt: ''
+      };
+      threadsByRootSeq.set(rootSeq, entry);
+    }
+    return entry;
+  }
+
+  function getDisplayedReplyCount(entry) {
+    if (!entry) return 0;
+    return entry.serverReplyCount + entry.liveReplySeqsAfterServer.size;
+  }
+
+  function mergeServerThreadMeta(rootSeq, incoming) {
+    if (!rootSeq || !incoming) return null;
+    const entry = ensureThreadRollupEntry(rootSeq);
+    if (Number(incoming.threadChannelSeq) > 0) {
+      entry.threadChannelSeq = Number(incoming.threadChannelSeq);
+    }
+    const incLastSeq = Math.max(0, Number(incoming.lastReplySeq) || 0);
+    const incCount = Math.max(0, Number(incoming.replyCount) || 0);
+
+    const acceptsWatermark = incLastSeq > entry.serverLastReplySeq
+      || (incLastSeq === entry.serverLastReplySeq && incCount >= entry.serverReplyCount);
+
+    if (!acceptsWatermark) {
+      return entry;
+    }
+
+    entry.serverReplyCount = incCount;
+    entry.serverLastReplySeq = incLastSeq;
+    for (const liveSeq of Array.from(entry.liveReplySeqsAfterServer)) {
+      if (liveSeq <= entry.serverLastReplySeq) {
+        entry.liveReplySeqsAfterServer.delete(liveSeq);
+      }
+    }
+    if (Array.isArray(incoming.participants)) {
+      for (const p of incoming.participants) {
+        if (p) entry.participants.add(String(p));
+      }
+    }
+    if (incoming.hasOperatorAdvice) {
+      entry.hasOperatorAdvice = true;
+    }
+    if (incLastSeq >= entry.lastReplySeq) {
+      entry.lastReplySeq = incLastSeq;
+      if (incoming.lastReplyAt) entry.lastReplyAt = String(incoming.lastReplyAt);
+    }
+    return entry;
+  }
+
+  function applyThreadReplyEvent(ev) {
+    const rootSeq = eventThreadSeq(ev);
+    if (rootSeq <= 0) return;
+    const entry = ensureThreadRollupEntry(rootSeq);
+    const rootEv = eventsBySeq.get(rootSeq);
+    if (rootEv) {
+      if (rootEv.actorId) entry.participants.add(rootEv.actorId);
+      if (Number(rootEv.channelSeq) > 0) entry.threadChannelSeq = Number(rootEv.channelSeq);
+    }
+    if (ev.seq > entry.serverLastReplySeq) {
+      entry.liveReplySeqsAfterServer.add(ev.seq);
+    }
+    if (ev.actorId) entry.participants.add(ev.actorId);
+    if (ev.actorId === 'operator') {
+      entry.hasOperatorAdvice = true;
+    }
+    if (ev.seq >= entry.lastReplySeq) {
+      entry.lastReplySeq = ev.seq;
+      if (ev.createdAt) entry.lastReplyAt = ev.createdAt;
+    }
+    if (openThreadSeq === rootSeq) {
+      openThreadRepliesBySeq.set(ev.seq, ev);
+    }
+  }
+
+  // ── Gap-Free SSE + Unfiltered REST Catch-Up Reconciler (C1, T5-5, codex P1) ──
+
+  function isCatchUpOwner(id, selGen, sGen) {
+    return id === activeCatchUpId && selGen === currentSelectionGen && sGen === currentSseGen;
+  }
+
+  function clearCheckpointTimer() {
+    if (checkpointTimer !== null) {
+      clearTimeout(checkpointTimer);
+      checkpointTimer = null;
+    }
+  }
+
+  function scheduleCoalescedCheckpoint() {
+    if (!snapshotLoaded || !sseOpen || catchUpInFlight || catchUpIncomplete) return;
+    if (maxSeenLiveSeq <= verifiedCursorSeq) return;
+    if (unverifiedLiveCount >= 50) {
+      clearCheckpointTimer();
+      reconcileCatchUp(currentSelectionGen, currentSseGen);
+      return;
+    }
+    if (checkpointTimer === null && !document.hidden) {
+      checkpointTimer = setTimeout(() => {
+        checkpointTimer = null;
+        if (snapshotLoaded && sseOpen && !catchUpInFlight && !catchUpIncomplete && maxSeenLiveSeq > verifiedCursorSeq) {
+          reconcileCatchUp(currentSelectionGen, currentSseGen);
+        }
+      }, 15000);
+    }
+  }
+
+  function mergeEventIntoChannelState(ev) {
+    if (!ev || typeof ev.seq !== 'number') return false;
+    const isNew = !eventsBySeq.has(ev.seq);
+    eventsBySeq.set(ev.seq, ev);
+    if (eventThreadSeq(ev) > 0) {
+      applyThreadReplyEvent(ev);
+    }
+    return isNew;
+  }
+
+  function showCatchUpBanner(message) {
+    const banner = byId('catchUpBanner');
+    const txt = byId('catchUpBannerText');
+    if (!banner || !txt) return;
+    if (message) {
+      txt.textContent = message;
+      banner.style.display = 'flex';
+    } else {
+      txt.textContent = '';
+      banner.style.display = 'none';
+    }
+  }
+
+  async function reconcileCatchUp(selGen, sGen) {
+    if (!snapshotLoaded || !currentChannel || selGen !== currentSelectionGen || sGen !== currentSseGen) {
+      return;
+    }
+    if (catchUpInFlight && activeCatchUpSelGen === selGen && activeCatchUpSseGen === sGen) {
+      return;
+    }
+    clearCheckpointTimer();
+    const myId = ++activeCatchUpId;
+    activeCatchUpSelGen = selGen;
+    activeCatchUpSseGen = sGen;
+    catchUpInFlight = true;
+
+    const targetChannel = currentChannel;
+    let cursor = verifiedCursorSeq;
+    let pages = 0;
+    let cleanComplete = false;
+    let failBanner = null;
+
+    try {
+      while (pages < 20) {
+        const res = await fetch('/api/channels/' + encodeURIComponent(targetChannel)
+          + '/events?afterSeq=' + cursor + '&limit=100', {
+          headers: { 'X-TigerTeam-Operator': '1' }
+        });
+        if (!isCatchUpOwner(myId, selGen, sGen)) return;
+        if (!res.ok) {
+          throw new Error('HTTP ' + res.status);
+        }
+        const data = await res.json();
+        if (!isCatchUpOwner(myId, selGen, sGen)) return;
+
+        const pageEvents = Array.isArray(data.events) ? data.events : [];
+        for (const ev of pageEvents) {
+          mergeEventIntoChannelState(ev);
+        }
+        if (pageEvents.length > 0 && Number(data.lastSeq) > verifiedCursorSeq) {
+          verifiedCursorSeq = Number(data.lastSeq);
+          const lastRow = pageEvents[pageEvents.length - 1];
+          const pairedChSeq = (lastRow && lastRow.seq === verifiedCursorSeq)
+            ? (Number(lastRow.channelSeq) || 0)
+            : (Number(data.lastChannelSeq) || 0);
+          verifiedChannelSeq = Math.max(0, pairedChSeq);
+        }
+        pages++;
+
+        if (!data.hasMore) {
+          cleanComplete = true;
+          break;
+        }
+        if (Number(data.lastSeq) <= cursor) {
+          failBanner = 'Catch-up incomplete (no progress) — click Retry or Reload channel';
+          break;
+        }
+        cursor = Number(data.lastSeq);
+      }
+      if (!cleanComplete && failBanner === null) {
+        failBanner = 'More unread events — click Retry to continue catch-up or Reload channel';
+      }
+    } catch (err) {
+      if (!isCatchUpOwner(myId, selGen, sGen)) return;
+      failBanner = 'Catch-up failed (' + (err && err.message ? err.message : 'network error') + ') — click Retry or Reload channel';
+    } finally {
+      if (isCatchUpOwner(myId, selGen, sGen)) {
+        catchUpInFlight = false;
+        if (cleanComplete) {
+          catchUpIncomplete = false;
+          unverifiedLiveCount = 0;
+          showCatchUpBanner(null);
+          renderTimeline(true);
+          if (openThreadSeq !== null) renderOpenThreadDrawer();
+          advanceSavedReadCursor(currentChannel, verifiedCursorSeq, verifiedChannelSeq);
+          renderChannelList();
+          if (maxSeenLiveSeq > verifiedCursorSeq && sseOpen && !document.hidden) {
+            scheduleCoalescedCheckpoint();
+          }
+        } else {
+          catchUpIncomplete = true;
+          showCatchUpBanner(failBanner || 'Catch-up incomplete — click Retry or Reload channel');
+          renderTimeline(true);
+          if (openThreadSeq !== null) renderOpenThreadDrawer();
+        }
+      }
+    }
+  }
+
+  // ── Channel Selection, Snapshot Load & Auto-Backfill (P2-3) ──
+
+  function countVisibleTopLevelCards() {
+    let count = 0;
+    for (const ev of eventsBySeq.values()) {
+      const tSeq = eventThreadSeq(ev);
+      if (tSeq > 0 && !isBroadcastReply(ev)) continue;
+      if (!isCollapsibleActivityEvent(ev)) count++;
+    }
+    return count;
+  }
+
+  function acceptBackwardHistoryPage(list, hasMore, replicaLocal) {
+    let oldestInPage = null;
+    for (const ev of list) {
+      if (!ev || typeof ev.seq !== 'number') continue;
+      mergeEventIntoChannelState(ev);
+      if (!oldestInPage || ev.seq < oldestInPage.seq) {
+        oldestInPage = ev;
+      }
+    }
+    if (oldestInPage && (historyBoundarySeq === 0 || oldestInPage.seq < historyBoundarySeq)) {
+      historyBoundarySeq = oldestInPage.seq;
+      historyBoundaryChannelSeq = Math.max(0, Number(oldestInPage.channelSeq) || 0);
+    }
+    const atChannelStart = historyBoundarySeq <= 1 || historyBoundaryChannelSeq === 1;
+    historyHasMoreBefore = Boolean(hasMore) && list.length > 0 && !atChannelStart;
+    historyReplicaLocal = Boolean(replicaLocal);
+  }
+
+  function shouldMergeDrawerEventIntoTimeline(ev) {
+    if (!ev || typeof ev.seq !== 'number') return false;
+    if (eventsBySeq.has(ev.seq)) return true;
+    return historyBoundarySeq > 0 && ev.seq >= historyBoundarySeq;
+  }
+
+  async function autoBackfillTopLevelIfSparse(selGen, channelName) {
+    if (selGen !== currentSelectionGen || historyLoadingBefore || !historyHasMoreBefore) return;
+    const hGen = ++historyLoadGen;
+    historyLoadingBefore = true;
+    renderHistoryTopBar();
+    try {
+      let rounds = 0;
+      while (rounds < 2 && selGen === currentSelectionGen && hGen === historyLoadGen
+        && historyHasMoreBefore && countVisibleTopLevelCards() < 20) {
+        const boundary = historyBoundarySeq;
+        if (boundary <= 1 || historyBoundaryChannelSeq === 1) {
+          historyHasMoreBefore = false;
+          break;
+        }
+        rounds++;
+        const res = await fetch('/api/channels/' + encodeURIComponent(channelName)
+          + '/events?beforeSeq=' + boundary + '&limit=50&includeThreadReplies=false', {
+          headers: { 'X-TigerTeam-Operator': '1' }
+        });
+        if (selGen !== currentSelectionGen || hGen !== historyLoadGen || !res.ok) return;
+        const page = await res.json();
+        if (selGen !== currentSelectionGen || hGen !== historyLoadGen) return;
+        const list = Array.isArray(page.events) ? page.events : [];
+        acceptBackwardHistoryPage(list, page.hasMore, page.replicaLocal);
+        renderTimeline(false);
+        if (!historyHasMoreBefore || !list.length) break;
+      }
+    } catch (_e) {
+      // Leave manual button available on transient failure
+    } finally {
+      if (selGen === currentSelectionGen && hGen === historyLoadGen) {
+        historyLoadingBefore = false;
+        renderHistoryTopBar();
+      }
+    }
+  }
+
+  async function requestConfirmModal(title, message) {
+    const dlg = byId('confirmActionDialog');
+    if (!dlg || typeof dlg.showModal !== 'function') return true;
+    byId('confirmDialogTitle').textContent = title;
+    byId('confirmDialogText').textContent = message;
+    return new Promise(resolve => {
+      confirmDialogResolver = resolve;
+      dlg.showModal();
+    });
+  }
+
+  async function selectChannel(name, skipDirtyCheck) {
+    if (!name) return;
+    const switching = currentChannel !== name;
+    syncEditorDirtyFromDom();
+    if (switching && currentChannel !== null && !skipDirtyCheck) {
+      if (editorDirty) {
+        const ok = await requestConfirmModal(
+          'Discard Unsaved Document Draft?',
+          'You have unsaved edits to ' + (currentDoc || 'document') + ' on #' + currentChannel + '. Discard draft and switch channels?'
+        );
+        if (!ok) return;
+        editorDirty = false;
+        remoteDocDeleted = false;
+      }
+      if (openThreadSeq !== null && hasUnsentThreadDraft()) {
+        const okThread = await requestConfirmModal(
+          'Discard Unsent Thread Reply?',
+          'You have an unsent thread reply on #' + currentChannel + '. Discard reply draft and switch channels?'
+        );
+        if (!okThread) return;
+      }
+    }
+
+    const preserveSameChannelDocBinding = !switching
+      && loadedDocChannel === name
+      && Boolean(loadedDocName)
+      && !docLoading
+      && !docLoadFailed;
+    const preserveSameChannelThread = !switching && openThreadSeq !== null;
+
+    clearCheckpointTimer();
+    currentChannel = name;
+    channelLoadSeq++;
+    const selGen = ++currentSelectionGen;
+    activeCatchUpId++;
+    threadLoadGen++;
+    historyLoadGen++;
+    docLoadSeq++;
+    if (switching) {
+      channelSwitchGen++;
+      mainDraftGen++;
+    }
+
+    eventsBySeq.clear();
+    threadsByRootSeq.clear();
+    openThreadRepliesBySeq.clear();
+    openThreadRootEvent = null;
+    openThreadNotifyPreview = null;
+    drawerPagedCursorSeq = 0;
+    drawerHasMoreReplies = false;
+    if (!preserveSameChannelThread) {
+      openThreadSeq = null;
+      if (switching) {
+        resetThreadComposerToDefaults(DEFAULT_THREAD_KIND);
+      }
+    }
+
+    // Invalidate roster, locks, and (when switching or unbound) the previous channel's document/editor binding
+    currentChannelSummary = null;
+    staticMembersById = new Map();
+    liveAgentsById = new Map();
+    currentDocuments = [];
+    knownMembersLower = new Map();
+    knownDocNames = new Set();
+    maxKnownDocLen = 0;
+    renderContextVersion++;
+    messageRenderCache.clear();
+    docPreviewCache.clear();
+
+    if (preserveSameChannelDocBinding) {
+      loadedDocSelectionGen = selGen;
+      loadedDocLoadSeq = docLoadSeq;
+    } else {
+      editGeneration++;
+      currentDoc = null;
+      currentDocVersion = null;
+      loadedDocChannel = null;
+      loadedDocName = null;
+      loadedDocSelectionGen = 0;
+      loadedDocLoadSeq = 0;
+      loadedDocBindingId++;
+      loadedDocContent = '';
+      docLoading = false;
+      docLoadFailed = false;
+      viewingHistoricalVersion = null;
+      remoteDocVersion = null;
+      remoteDocDeleted = false;
+      editorDirty = false;
+      if (byId('activeDocTitle')) byId('activeDocTitle').textContent = 'No document loaded';
+      if (byId('docMeta')) byId('docMeta').textContent = '';
+      if (byId('docEditor')) {
+        byId('docEditor').value = '';
+        byId('docEditor').readOnly = true;
+      }
+      if (byId('docSummary')) byId('docSummary').value = '';
+      if (byId('docPreviewBox')) byId('docPreviewBox').replaceChildren();
+      if (byId('docRevisionSelect')) byId('docRevisionSelect').replaceChildren();
+      if (byId('backToLatestRevBtn')) byId('backToLatestRevBtn').style.display = 'none';
+    }
+    pendingForceReleaseKey = null;
+    pendingForceReleaseChannel = null;
+    if (byId('forceReleaseDialog') && byId('forceReleaseDialog').open) {
+      byId('forceReleaseDialog').close();
+    }
+
+    snapshotLoaded = false;
+    snapshotFailed = false;
+    catchUpInFlight = false;
+    catchUpIncomplete = false;
+    verifiedCursorSeq = 0;
+    verifiedChannelSeq = 0;
+    maxSeenLiveSeq = 0;
+    unverifiedLiveCount = 0;
+    historyLoadingBefore = false;
+    historyHasMoreBefore = false;
+    historyReplicaLocal = false;
+    historyBoundarySeq = 0;
+    historyBoundaryChannelSeq = 0;
+    unseenWhileScrolledUp = 0;
+    expandedActivityGroups.clear();
+
+    if (byId('chTitle')) byId('chTitle').textContent = '#' + name + ' (loading…)';
+    if (byId('coordHeaderPill')) byId('coordHeaderPill').textContent = 'Coordinator: …';
+    if (byId('docList')) byId('docList').replaceChildren();
+    if (byId('timelineItems')) byId('timelineItems').replaceChildren();
+    if (byId('historyTopBar')) byId('historyTopBar').replaceChildren();
+    showInlineError('docSaveErr', null);
+    showInlineError('mainComposerErr', null);
+    showInlineError('threadComposerErr', null);
+    showCatchUpBanner(null);
+    if (byId('snapshotFailBanner')) byId('snapshotFailBanner').style.display = 'none';
+    if (byId('threadBroadcastLabel')) byId('threadBroadcastLabel').textContent = 'Also send to #' + name;
+    for (const refs of lockCards.values()) {
+      refs.root.remove();
+    }
+    lockCards.clear();
+    setBannerText('locksNoteBanner', null);
+    reconcileMemberCardsDom();
+    reconcileLockCardsDom([]);
+    updateTabCounters(0);
+    renderChannelList();
+    renderOpenThreadDrawer();
+    updateMutationControlsForMode();
+
+    const statePromise = fetch('/api/channels/' + encodeURIComponent(name) + '?recentEventLimit=60', {
+      headers: { 'X-TigerTeam-Operator': '1' }
+    });
+    const threadsPromise = fetch('/api/channels/' + encodeURIComponent(name) + '/threads', {
+      headers: { 'X-TigerTeam-Operator': '1' }
+    }).catch(() => null);
+
+    try {
+      const res = await statePromise;
+      if (selGen !== currentSelectionGen) return;
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      const state = await res.json();
+      if (selGen !== currentSelectionGen) return;
+
+      snapshotLoaded = true;
+      snapshotFailed = false;
+      applyChannelSnapshot(state, switching);
+      updateMutationControlsForMode();
+
+      if (openThreadSeq !== null) {
+        refreshOpenThreadIncremental(selGen, openThreadSeq);
+      }
+
+      // Process initial /threads summary if available (strictly via monotonic mergeServerThreadMeta)
+      threadsPromise.then(async (tRes) => {
+        if (!tRes || !tRes.ok || selGen !== currentSelectionGen) return;
+        const tData = await tRes.json();
+        if (selGen !== currentSelectionGen) return;
+        if (Array.isArray(tData.threads)) {
+          for (const summary of tData.threads) {
+            mergeServerThreadMeta(Number(summary.threadSeq), summary);
+          }
+          renderTimeline(true);
+        }
+      }).catch(() => {});
+
+      renderTimeline(false);
+      scrollToTimelineBottom();
+      advanceSavedReadCursor(name, verifiedCursorSeq, verifiedChannelSeq);
+      renderChannelList();
+
+      if (sseOpen) {
+        reconcileCatchUp(selGen, currentSseGen);
+      }
+      const recentLen = Array.isArray(state.recentEvents) ? state.recentEvents.length : 0;
+      if (recentLen >= 60 && countVisibleTopLevelCards() < 20 && historyHasMoreBefore) {
+        autoBackfillTopLevelIfSparse(selGen, name);
+      }
+      triggerImmediateRosterRefresh();
+      triggerImmediateLocksRefresh();
+    } catch (_err) {
+      if (selGen !== currentSelectionGen) return;
+      snapshotLoaded = false;
+      snapshotFailed = true;
+      updateMutationControlsForMode();
+      if (byId('snapshotFailBanner')) byId('snapshotFailBanner').style.display = 'flex';
+    }
+  }
+
+  function applyChannelSnapshot(state, switchingChannel) {
+    currentChannelSummary = state.channel || { name: currentChannel };
+    const coord = currentChannelSummary.coordinatorId || 'vacant';
+    if (byId('chTitle')) byId('chTitle').textContent = '#' + currentChannelSummary.name;
+    if (byId('coordHeaderPill')) byId('coordHeaderPill').textContent = 'Coordinator: ' + coord;
+
+    staticMembersById = new Map();
+    const memberIds = [];
+    for (const m of (state.members || [])) {
+      staticMembersById.set(m.agentId, m);
+      memberIds.push(m.agentId);
+    }
+    currentDocuments = Array.isArray(state.documents) ? state.documents : [];
+    const docNames = currentDocuments.map(d => d.name);
+    bumpRenderContextIfChanged(memberIds, docNames);
+
+    const recent = Array.isArray(state.recentEvents) ? state.recentEvents : [];
+    let oldestSnapshotRow = null;
+    let newestSnapshotRow = null;
+    for (const ev of recent) {
+      mergeEventIntoChannelState(ev);
+      if (!oldestSnapshotRow || ev.seq < oldestSnapshotRow.seq) {
+        oldestSnapshotRow = ev;
+      }
+      if (!newestSnapshotRow || ev.seq > newestSnapshotRow.seq) {
+        newestSnapshotRow = ev;
+      }
+    }
+    if (oldestSnapshotRow) {
+      historyBoundarySeq = oldestSnapshotRow.seq;
+      historyBoundaryChannelSeq = Math.max(0, Number(oldestSnapshotRow.channelSeq) || 0);
+    } else {
+      historyBoundarySeq = 0;
+      historyBoundaryChannelSeq = 0;
+    }
+    if (newestSnapshotRow) {
+      verifiedCursorSeq = newestSnapshotRow.seq;
+      verifiedChannelSeq = Math.max(0, Number(newestSnapshotRow.channelSeq) || 0);
+    } else {
+      verifiedCursorSeq = 0;
+      verifiedChannelSeq = 0;
+    }
+
+    historyHasMoreBefore = oldestSnapshotRow !== null
+      && (historyBoundaryChannelSeq > 1 || (historyBoundaryChannelSeq === 0 && historyBoundarySeq > 1));
+    historyReplicaLocal = isSpokeMode();
+
+    renderQuickMentionChips();
+    reconcileMemberCardsDom();
+    renderDocsTreeAndSyncDraft(switchingChannel);
+    updateTabCounters();
+  }
+
+  // ── SSE Connection & Live Event Dispatch ──
+
+  function setConnectionIndicator(stateLabel, dotClass) {
+    const dot = byId('connDot');
+    const lbl = byId('connLabel');
+    if (dot) dot.className = 'conn-dot' + (dotClass ? ' ' + dotClass : '');
+    if (lbl) lbl.textContent = stateLabel;
+  }
+
+  function handleSseOpen() {
+    sseOpen = true;
+    const sGen = ++currentSseGen;
+    setConnectionIndicator('SSE Live', 'live');
+    if (snapshotLoaded && currentChannel) {
+      const selGen = currentSelectionGen;
+      reconcileCatchUp(selGen, sGen);
+      loadChannels();
+      triggerImmediateRosterRefresh();
+      refreshChannelDocsQuietly();
+      refreshThreadsSummaryQuietly(selGen);
+      if (activeDrawerTab === 'locks') triggerImmediateLocksRefresh();
+      if (openThreadSeq !== null) {
+        refreshOpenThreadIncremental(selGen, openThreadSeq);
+      }
+    } else if (!snapshotLoaded && snapshotFailed && currentChannel) {
+      selectChannel(currentChannel, true);
+    }
+  }
+
+  function handleSseError() {
+    sseOpen = false;
+    clearCheckpointTimer();
+    setConnectionIndicator('Reconnecting…', 'reconnecting');
+  }
+
+  function handleLiveEvent(ev) {
+    if (!ev || typeof ev.seq !== 'number') return;
+    if (ev.channel !== currentChannel) {
+      bumpBackgroundChannelSummary(ev);
+      renderChannelList();
+      return;
+    }
+    const wasNearBottom = isTimelineNearBottom();
+    const isNew = mergeEventIntoChannelState(ev);
+    if (snapshotLoaded && historyBoundarySeq === 0 && !historyHasMoreBefore) {
+      historyBoundarySeq = ev.seq;
+      historyBoundaryChannelSeq = Math.max(0, Number(ev.channelSeq) || 0);
+    }
+    maxSeenLiveSeq = Math.max(maxSeenLiveSeq, ev.seq);
+    if (isNew) {
+      unverifiedLiveCount++;
+    }
+
+    // Never advance verifiedCursorSeq, never clear catchUpIncomplete, never advance saved read cursor here
+    scheduleCoalescedCheckpoint();
+
+    if (snapshotLoaded) {
+      renderTimeline(true);
+      const tSeq = eventThreadSeq(ev);
+      if (tSeq > 0 && openThreadSeq === tSeq) {
+        renderOpenThreadDrawer();
+      }
+      if (isNew && (tSeq === 0 || isBroadcastReply(ev))) {
+        if (wasNearBottom) {
+          scrollToTimelineBottom();
+        } else {
+          unseenWhileScrolledUp++;
+          updateJumpPill();
+        }
+      }
+
+      // Targeted side-effects
+      if (ev.type === 'DOCUMENT_CREATED' || ev.type === 'DOCUMENT_UPDATED'
+        || ev.type === 'DOCUMENT_DELETED' || ev.type === 'PERMISSIONS_UPDATED') {
+        handleLiveDocumentEvent(ev);
+      } else if (ev.type === 'MEMBER_JOINED' || ev.type === 'MEMBER_LEFT'
+        || ev.type === 'MEMBER_OFFLINE' || ev.type === 'NODE_OFFLINE'
+        || ev.type === 'MEMBER_STATUS_UPDATED' || ev.type === 'COORDINATOR_CHANGED') {
+        if (ev.type === 'COORDINATOR_CHANGED' && ev.targetId && byId('coordHeaderPill')) {
+          byId('coordHeaderPill').textContent = 'Coordinator: ' + ev.targetId;
+        }
+        triggerImmediateRosterRefresh();
+      } else if (ev.type === 'LOCK_ACQUIRED' || ev.type === 'LOCK_RELEASED' || isLockMessagePosted(ev)) {
+        triggerImmediateLocksRefresh();
+      }
+    }
+  }
+
+  function bumpBackgroundChannelSummary(ev) {
+    const ch = channelsCache.find(c => c.name === ev.channel);
+    if (ch) {
+      if (ev.seq > (ch.lastEventSeq || 0)) ch.lastEventSeq = ev.seq;
+      if (Number(ev.channelSeq) > (ch.lastChannelSeq || 0)) ch.lastChannelSeq = Number(ev.channelSeq);
+    } else {
+      loadChannels();
+    }
+  }
+
+  // ── Center Timeline, History Paging, Message Cards & Activity Groups ──
+
+  function isTimelineNearBottom() {
+    const feed = byId('eventFeed');
+    if (!feed) return true;
+    return (feed.scrollHeight - feed.scrollTop - feed.clientHeight) < 80;
+  }
+
+  function scrollToTimelineBottom() {
+    const feed = byId('eventFeed');
+    if (!feed) return;
+    feed.scrollTop = feed.scrollHeight;
+    unseenWhileScrolledUp = 0;
+    updateJumpPill();
+  }
+
+  function updateJumpPill() {
+    const btn = byId('jumpNewMessagesBtn');
+    if (!btn) return;
+    if (unseenWhileScrolledUp > 0) {
+      btn.textContent = '↓ ' + unseenWhileScrolledUp + ' new message' + (unseenWhileScrolledUp === 1 ? '' : 's');
+      btn.style.display = 'inline-block';
+    } else {
+      btn.style.display = 'none';
+    }
+  }
+
+  async function loadEarlierHistory() {
+    if (!snapshotLoaded || !currentChannel || historyLoadingBefore) return;
+    const boundary = historyBoundarySeq;
+    if (boundary <= 1 || historyBoundaryChannelSeq === 1) {
+      historyHasMoreBefore = false;
+      renderHistoryTopBar();
+      return;
+    }
+    const selGen = currentSelectionGen;
+    const hGen = ++historyLoadGen;
+    const chName = currentChannel;
+    const feed = byId('eventFeed');
+    const prevScrollHeight = feed ? feed.scrollHeight : 0;
+    const prevScrollTop = feed ? feed.scrollTop : 0;
+    historyLoadingBefore = true;
+    renderHistoryTopBar();
+    try {
+      const res = await fetch('/api/channels/' + encodeURIComponent(chName)
+        + '/events?beforeSeq=' + boundary + '&limit=50&includeThreadReplies=false', {
+        headers: { 'X-TigerTeam-Operator': '1' }
+      });
+      if (selGen !== currentSelectionGen || hGen !== historyLoadGen) return;
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      const data = await res.json();
+      if (selGen !== currentSelectionGen || hGen !== historyLoadGen) return;
+      acceptBackwardHistoryPage(Array.isArray(data.events) ? data.events : [], data.hasMore, data.replicaLocal);
+      renderTimeline(true);
+      if (feed) {
+        feed.scrollTop = prevScrollTop + (feed.scrollHeight - prevScrollHeight);
+      }
+    } catch (_e) {
+      // Retain button so user can retry
+    } finally {
+      if (selGen === currentSelectionGen && hGen === historyLoadGen) {
+        historyLoadingBefore = false;
+        renderHistoryTopBar();
+      }
+    }
+  }
+
+  function renderHistoryTopBar() {
+    const bar = byId('historyTopBar');
+    if (!bar) return;
+    bar.replaceChildren();
+    if (!currentChannel || !snapshotLoaded || (!eventsBySeq.size && !historyHasMoreBefore)) return;
+    if (historyHasMoreBefore) {
+      const btn = makeEl('button', null, historyLoadingBefore ? 'Loading earlier history…' : 'Load earlier history');
+      btn.type = 'button';
+      btn.disabled = historyLoadingBefore;
+      btn.addEventListener('click', loadEarlierHistory);
+      bar.appendChild(btn);
+    } else {
+      const oldestChSeq = historyBoundaryChannelSeq;
+      const label = (isSpokeMode() && oldestChSeq !== 1)
+        ? 'Beginning of replicated history'
+        : ('Beginning of #' + currentChannel);
+      bar.appendChild(makeEl('span', 'muted', label));
+    }
+  }
+
+  function eventMatchesActiveFilter(ev) {
+    if (activeSearchQuery) {
+      const q = activeSearchQuery.toLowerCase();
+      const hay = [
+        ev.actorId,
+        ev.summary,
+        ev.targetId,
+        ev.details && ev.details.subject,
+        ev.details && ev.details.body,
+        ev.details && ev.details.kind
+      ].filter(Boolean).join(' ').toLowerCase();
+      if (hay.indexOf(q) === -1) return false;
+    }
+    const kind = (ev.details && ev.details.kind) ? String(ev.details.kind) : '';
+    if (activeFilterChip === 'ALL') return true;
+    if (activeFilterChip === 'MESSAGES') return ev.type === 'MESSAGE_POSTED' && !isLockMessagePosted(ev);
+    if (activeFilterChip === 'REVIEWS') return kind === 'REVIEW_REQUEST' || kind === 'REVIEW_VERDICT' || kind === 'PROPOSAL';
+    if (activeFilterChip === 'DECISIONS') return kind === 'DECISION' || kind === 'DIRECTIVE' || kind === 'ADVICE' || kind === 'SUGGESTION';
+    if (activeFilterChip === 'BLOCKERS') return kind === 'BLOCKER' || kind === 'PERMISSION_REQUEST';
+    if (activeFilterChip === 'ACTIVITY') return ev.type !== 'MESSAGE_POSTED' || isLockMessagePosted(ev);
+    return true;
+  }
+
+  function renderTimeline(preserveScroll) {
+    const container = byId('timelineItems');
+    if (!container) return;
+    const feed = byId('eventFeed');
+    const wasBottom = preserveScroll ? isTimelineNearBottom() : false;
+    const prevTop = feed ? feed.scrollTop : 0;
+
+    renderHistoryTopBar();
+    container.replaceChildren();
+
+    const sorted = Array.from(eventsBySeq.values()).sort((a, b) => a.seq - b.seq);
+    const visible = [];
+    for (const ev of sorted) {
+      const tSeq = eventThreadSeq(ev);
+      if (tSeq > 0 && !isBroadcastReply(ev)) continue;
+      if (!eventMatchesActiveFilter(ev)) continue;
+      visible.push(ev);
+    }
+
+    let i = 0;
+    while (i < visible.length) {
+      const ev = visible[i];
+      if (isCollapsibleActivityEvent(ev)) {
+        const group = [ev];
+        let j = i + 1;
+        while (j < visible.length && isCollapsibleActivityEvent(visible[j])) {
+          group.push(visible[j]);
+          j++;
+        }
+        if (group.length === 1) {
+          container.appendChild(renderSingleActivityRow(ev));
+        } else {
+          container.appendChild(renderActivityGroup(group));
+        }
+        i = j;
+        continue;
+      }
+      if (isSystemDividerEvent(ev)) {
+        container.appendChild(renderSystemDivider(ev));
+      } else {
+        container.appendChild(renderMessageCard(ev, false));
+      }
+      i++;
+    }
+
+    if (preserveScroll && feed) {
+      if (wasBottom) feed.scrollTop = feed.scrollHeight;
+      else feed.scrollTop = prevTop;
+    }
+  }
+
+  function detectAvatarFamily(actorId, model) {
+    if (actorId === 'operator') return 'fam-operator';
+    const s = ((actorId || '') + ' ' + (model || '')).toLowerCase();
+    if (s.indexOf('gemini') !== -1) return 'fam-gemini';
+    if (s.indexOf('claude') !== -1 || s.indexOf('opus') !== -1 || s.indexOf('sonnet') !== -1 || s.indexOf('fable') !== -1) return 'fam-claude';
+    if (s.indexOf('codex') !== -1 || s.indexOf('gpt') !== -1) return 'fam-gpt';
+    return 'fam-other';
+  }
+
+  function resolveKindBadgeInfo(ev) {
+    const rawKind = (ev.details && ev.details.kind) ? String(ev.details.kind) : 'CHAT';
+    if (rawKind === 'REVIEW_VERDICT') {
+      const txt = ((ev.details && ev.details.subject ? ev.details.subject : '') + ' '
+        + (ev.details && ev.details.body ? ev.details.body : '')).toUpperCase();
+      if (txt.indexOf('CHANGES_REQUESTED') !== -1 || txt.indexOf('REJECTED') !== -1) {
+        return { cls: 'kind-CHANGES_REQUESTED', label: 'CHANGES_REQUESTED' };
+      }
+      if (txt.indexOf('APPROVED') !== -1) {
+        return { cls: 'kind-APPROVED', label: 'APPROVED' };
+      }
+      return { cls: 'kind-PROPOSAL', label: 'REVIEW_VERDICT' };
+    }
+    if (rawKind === 'SUGGESTION') return { cls: 'kind-SUGGESTION', label: '💡 SUGGESTION' };
+    if (rawKind === 'ADVICE') return { cls: 'kind-ADVICE', label: '🧭 ADVICE' };
+    if (rawKind === 'PERMISSION_REQUEST') return { cls: 'kind-PERMISSION_REQUEST', label: '🔐 PERMISSION REQUEST' };
+    return { cls: 'kind-' + rawKind, label: rawKind };
+  }
+
+  function renderMessageCard(ev, inThreadDrawer) {
+    const rawKind = (ev.details && ev.details.kind) ? String(ev.details.kind) : 'CHAT';
+    const memberInfo = liveAgentsById.get(ev.actorId) || staticMembersById.get(ev.actorId);
+    const card = makeEl('div', 'msg-card' + (rawKind === 'PERMISSION_REQUEST' ? ' perm-card' : '')
+      + (inThreadDrawer && eventThreadSeq(ev) === 0 ? ' thread-root-card' : ''));
+
+    const fam = detectAvatarFamily(ev.actorId, memberInfo && memberInfo.model);
+    const initials = (ev.actorId || '?').slice(0, 2);
+    card.appendChild(makeEl('div', 'avatar ' + fam, initials));
+
+    const main = makeEl('div', 'msg-main');
+
+    if (!inThreadDrawer && isBroadcastReply(ev)) {
+      const rootSeq = eventThreadSeq(ev);
+      const rollup = threadsByRootSeq.get(rootSeq);
+      const rootEv = eventsBySeq.get(rootSeq);
+      const rootChSeq = (rootEv && rootEv.channelSeq) || (rollup && rollup.threadChannelSeq) || 0;
+      const strip = makeEl('div', 'broadcast-strip',
+        '↳ Replied to thread ' + formatSeqLabel(rootChSeq, rootSeq));
+      strip.addEventListener('click', () => openThreadDrawer(rootSeq, { defaultKind: 'COMMENT' }));
+      main.appendChild(strip);
+    }
+
+    const hdr = makeEl('div', 'msg-header');
+    hdr.appendChild(makeEl('span', 'actor-name', ev.actorId || 'unknown'));
+
+    if (ev.actorId === 'operator') {
+      hdr.appendChild(makeEl('span', 'badge OPERATOR', 'OPERATOR'));
+    } else if (memberInfo && memberInfo.role) {
+      hdr.appendChild(makeEl('span', 'badge ' + memberInfo.role, memberInfo.role));
+    }
+    if (memberInfo && (memberInfo.model || memberInfo.os)) {
+      hdr.appendChild(makeEl('span', 'muted', [memberInfo.model, memberInfo.os].filter(Boolean).join(' · ')));
+    }
+
+    const kindInfo = resolveKindBadgeInfo(ev);
+    hdr.appendChild(makeEl('span', 'badge ' + kindInfo.cls, kindInfo.label));
+
+    const seqEl = makeEl('span', 'seq-tag', formatSeqLabel(ev.channelSeq, ev.seq));
+    seqEl.title = 'global seq ' + ev.seq;
+    hdr.appendChild(seqEl);
+
+    if (ev.createdAt) {
+      const tsEl = makeEl('span', 'muted rel-ts', formatRelativeAge(ev.createdAt));
+      tsEl.dataset.ts = ev.createdAt;
+      tsEl.title = ev.createdAt;
+      hdr.appendChild(tsEl);
+    }
+    main.appendChild(hdr);
+
+    if (ev.details && ev.details.subject) {
+      main.appendChild(makeEl('div', 'msg-subject', ev.details.subject));
+    }
+
+    const bodyStr = (ev.details && typeof ev.details.body === 'string') ? ev.details.body : '';
+    if (bodyStr && bodyStr !== ev.summary) {
+      main.appendChild(renderCachedEventMarkdown(ev));
+    } else if (ev.summary) {
+      main.appendChild(makeEl('div', 'md-body', ev.summary));
+    }
+
+    if (inThreadDrawer && ev.details && Array.isArray(ev.details.autoMentions) && ev.details.autoMentions.length > 0) {
+      const autoList = ev.details.autoMentions.map(m => '@' + m).join(', ');
+      main.appendChild(makeEl('div', 'auto-mentioned-note', 'Auto-mentioned: ' + autoList));
+    }
+
+    const actions = makeEl('div', 'msg-actions');
+    const spoke = isSpokeMode();
+    const canMutateCh = canMutateActiveChannel();
+
+    if (rawKind === 'PERMISSION_REQUEST') {
+      const approveBtn = makeEl('button', 'primary', 'Approve');
+      approveBtn.type = 'button';
+      approveBtn.disabled = !canMutateCh;
+      if (spoke) approveBtn.title = SPOKE_READONLY_TOOLTIP;
+      approveBtn.addEventListener('click', () => clickPermissionAction(ev, true));
+
+      const denyBtn = makeEl('button', 'danger-btn', 'Deny');
+      denyBtn.type = 'button';
+      denyBtn.disabled = !canMutateCh;
+      if (spoke) denyBtn.title = SPOKE_READONLY_TOOLTIP;
+      denyBtn.addEventListener('click', () => clickPermissionAction(ev, false));
+
+      actions.append(approveBtn, denyBtn);
+    }
+
+    if (!inThreadDrawer && eventThreadSeq(ev) === 0) {
+      const replyBtn = makeEl('button', 'ghost', 'Reply in thread');
+      replyBtn.type = 'button';
+      replyBtn.addEventListener('click', () => openThreadDrawer(ev.seq, { defaultKind: 'COMMENT', clearTarget: true }));
+
+      const adviseBtn = makeEl('button', 'ghost', '💡 Suggest / Advise');
+      adviseBtn.type = 'button';
+      adviseBtn.addEventListener('click', () => openThreadDrawer(ev.seq, { defaultKind: 'SUGGESTION', clearTarget: true, focusComposer: true }));
+
+      actions.append(replyBtn, adviseBtn);
+    }
+
+    if (actions.childNodes.length > 0) {
+      main.appendChild(actions);
+    }
+
+    if (!inThreadDrawer && eventThreadSeq(ev) === 0) {
+      const rollup = threadsByRootSeq.get(ev.seq);
+      const totalReplies = getDisplayedReplyCount(rollup);
+      if (rollup && totalReplies > 0) {
+        const bar = makeEl('div', 'thread-rollup');
+        const parts = Array.from(rollup.participants).slice(0, 4).join(', ');
+        const rel = rollup.lastReplyAt ? (' · Last reply ' + formatRelativeAge(rollup.lastReplyAt)) : '';
+        bar.appendChild(makeEl('span', null,
+          '💬 ' + totalReplies + (totalReplies === 1 ? ' reply' : ' replies')
+          + (parts ? ' · ' + parts : '') + rel + ' · View thread →'));
+        if (rollup.hasOperatorAdvice) {
+          bar.appendChild(makeEl('span', 'advice-pill', '💡 Operator Advice'));
+        }
+        bar.addEventListener('click', () => openThreadDrawer(ev.seq, { defaultKind: 'COMMENT' }));
+        main.appendChild(bar);
+      }
+    }
+
+    card.appendChild(main);
+    return card;
+  }
+
+  function renderSystemDivider(ev) {
+    const row = makeEl('div', 'sys-divider');
+    row.appendChild(makeEl('span', 'seq-tag', formatSeqLabel(ev.channelSeq, ev.seq)));
+    row.appendChild(makeEl('span', null, ev.summary || ev.type));
+    if (ev.createdAt) {
+      const ts = makeEl('span', 'muted rel-ts', formatRelativeAge(ev.createdAt));
+      ts.dataset.ts = ev.createdAt;
+      row.appendChild(ts);
+    }
+    return row;
+  }
+
+  function renderSingleActivityRow(ev) {
+    const row = makeEl('div', 'activity-row');
+    row.appendChild(makeEl('span', 'seq-tag', formatSeqLabel(ev.channelSeq, ev.seq) + ' · '));
+    const docName = (ev.details && ev.details.document) || (knownDocNames.has(ev.targetId) ? ev.targetId : null);
+    row.appendChild(document.createTextNode((ev.summary || ev.type) + ' '));
+    if (docName && knownDocNames.has(docName)) {
+      row.appendChild(createDocChip(docName, docName));
+    }
+    return row;
+  }
+
+  function renderActivityGroup(group) {
+    const firstSeq = group[0].seq;
+    const expanded = expandedActivityGroups.has(firstSeq);
+    const wrap = makeEl('div', 'activity-group');
+    const toggle = makeEl('button', 'activity-group-toggle',
+      (expanded ? '▾ ' : '▸ ') + group.length + ' activity updates ('
+      + formatSeqLabel(group[0].channelSeq, group[0].seq) + ' – '
+      + formatSeqLabel(group[group.length - 1].channelSeq, group[group.length - 1].seq) + ')');
+    toggle.type = 'button';
+    toggle.addEventListener('click', () => {
+      if (expandedActivityGroups.has(firstSeq)) expandedActivityGroups.delete(firstSeq);
+      else expandedActivityGroups.add(firstSeq);
+      renderTimeline(true);
+    });
+    wrap.appendChild(toggle);
+    if (expanded) {
+      const list = makeEl('div', 'activity-group-items');
+      for (const ev of group) {
+        list.appendChild(renderSingleActivityRow(ev));
+      }
+      wrap.appendChild(list);
+    }
+    return wrap;
+  }
+
+  // ── Thread Drawer & Direct Permission Approval Actions (TT-5a + v8) ──
+
+  function setThreadKindSelection(kind) {
+    threadSelectedKind = kind;
+    const wrap = byId('threadKindPills');
+    if (!wrap) return;
+    for (const btn of wrap.querySelectorAll('.kind-pill')) {
+      btn.classList.toggle('active', btn.dataset.kind === kind);
+    }
+  }
+
+  function updateThreadTargetChipDom() {
+    const chip = byId('threadTargetChip');
+    const lbl = byId('threadTargetLabel');
+    if (!chip || !lbl) return;
+    if (composerTargetSeq !== null && composerTargetSeq !== openThreadSeq && composerTargetMeta) {
+      lbl.textContent = 'Replying to ' + formatSeqLabel(composerTargetMeta.channelSeq, composerTargetMeta.seq)
+        + ' by @' + composerTargetMeta.actorId;
+      chip.style.display = 'flex';
+    } else {
+      lbl.textContent = '';
+      chip.style.display = 'none';
+    }
+  }
+
+  function resetThreadComposerToDefaults(kindOverride) {
+    if (byId('threadMsgBody')) byId('threadMsgBody').value = '';
+    if (byId('threadBroadcastChk')) byId('threadBroadcastChk').checked = false;
+    composerTargetSeq = null;
+    composerTargetMeta = null;
+    setThreadKindSelection(kindOverride || DEFAULT_THREAD_KIND);
+    showInlineError('threadComposerErr', null);
+    threadDraftGen++;
+    updateThreadTargetChipDom();
+  }
+
+  function hasUnsentThreadDraft() {
+    const box = byId('threadMsgBody');
+    if (!box) return false;
+    const val = box.value || '';
+    const trimmed = val.trim();
+    if (!trimmed) return false;
+    if (trimmed === 'Approved:' || trimmed === 'Denied:') return false;
+    if (threadSendInFlight && val === threadInFlightRawBody) return false;
+    return true;
+  }
+
+  function resetComposerTarget() {
+    composerTargetSeq = null;
+    composerTargetMeta = null;
+    threadDraftGen++;
+    updateThreadTargetChipDom();
+  }
+
+  async function clickPermissionAction(ev, approved) {
+    if (!ev || !canMutateActiveChannel()) return;
+    if (hasUnsentThreadDraft()) {
+      const ok = await requestConfirmModal(
+        'Replace Unsent Thread Reply?',
+        'You already have text in the thread reply box. Replace it with a '
+          + (approved ? 'permission approval' : 'permission denial') + '?'
+      );
+      if (!ok) return;
+      if (!canMutateActiveChannel()) return;
+    }
+    const canonicalRoot = eventThreadSeq(ev) || ev.seq;
+    resetThreadComposerToDefaults('DIRECTIVE');
+    const drawerPromise = openThreadDrawer(canonicalRoot, {
+      defaultKind: 'DIRECTIVE',
+      skipDraftConfirm: true,
+      skipFocus: true
+    });
+    composerTargetSeq = ev.seq;
+    composerTargetMeta = {
+      seq: ev.seq,
+      channelSeq: ev.channelSeq,
+      actorId: ev.actorId || 'agent',
+      kind: 'PERMISSION_REQUEST'
+    };
+    setThreadKindSelection('DIRECTIVE');
+    if (byId('threadBroadcastChk')) {
+      byId('threadBroadcastChk').checked = false;
+    }
+    const box = byId('threadMsgBody');
+    if (box) {
+      box.value = approved ? 'Approved: ' : 'Denied: ';
+      box.focus();
+    }
+    threadDraftGen++;
+    updateThreadTargetChipDom();
+    await drawerPromise;
+  }
+
+  async function openThreadDrawer(rootOrReplySeq, opts) {
+    if (!currentChannel || !snapshotLoaded || !rootOrReplySeq) return;
+    const options = opts || {};
+    const knownEv = eventsBySeq.get(rootOrReplySeq);
+    const canonicalRoot = (knownEv && eventThreadSeq(knownEv) > 0) ? eventThreadSeq(knownEv) : rootOrReplySeq;
+    const switchingRoot = openThreadSeq !== canonicalRoot;
+
+    if (switchingRoot && openThreadSeq !== null && hasUnsentThreadDraft() && !options.skipDraftConfirm) {
+      const ok = await requestConfirmModal(
+        'Discard Unsent Thread Reply?',
+        'You have an unsent reply draft in thread #' + openThreadSeq + '. Discard it and open thread #' + canonicalRoot + '?'
+      );
+      if (!ok) return;
+      if (!currentChannel || !snapshotLoaded) return;
+    }
+
+    activateDrawerTab('thread');
+
+    if (switchingRoot) {
+      openThreadSeq = canonicalRoot;
+      openThreadRootEvent = eventsBySeq.get(canonicalRoot) || null;
+      openThreadRepliesBySeq.clear();
+      for (const ev of eventsBySeq.values()) {
+        if (eventThreadSeq(ev) === canonicalRoot) {
+          openThreadRepliesBySeq.set(ev.seq, ev);
+        }
+      }
+      openThreadNotifyPreview = null;
+      drawerPagedCursorSeq = 0;
+      drawerHasMoreReplies = false;
+      resetThreadComposerToDefaults(options.defaultKind || DEFAULT_THREAD_KIND);
+    } else if (!hasUnsentThreadDraft()) {
+      if (options.clearTarget) {
+        resetThreadComposerToDefaults(options.defaultKind || DEFAULT_THREAD_KIND);
+      } else if (options.defaultKind) {
+        setThreadKindSelection(options.defaultKind);
+      }
+    }
+    updateThreadTargetChipDom();
+    renderOpenThreadDrawer();
+    if (options.focusComposer && byId('threadMsgBody')) {
+      byId('threadMsgBody').focus();
+    }
+
+    const selGen = currentSelectionGen;
+    const tGen = ++threadLoadGen;
+    const chName = currentChannel;
+    try {
+      const res = await fetch('/api/channels/' + encodeURIComponent(chName) + '/threads/' + canonicalRoot + '?afterSeq=0&limit=200', {
+        headers: { 'X-TigerTeam-Operator': '1' }
+      });
+      if (selGen !== currentSelectionGen || tGen !== threadLoadGen) return;
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      const data = await res.json();
+      if (selGen !== currentSelectionGen || tGen !== threadLoadGen) return;
+
+      const resolvedRoot = Number(data.threadSeq) || canonicalRoot;
+      openThreadSeq = resolvedRoot;
+      if (data.root) {
+        openThreadRootEvent = data.root;
+        if (shouldMergeDrawerEventIntoTimeline(data.root)) {
+          mergeEventIntoChannelState(data.root);
+        }
+      }
+      mergeServerThreadMeta(resolvedRoot, data);
+      const pageReplies = Array.isArray(data.replies) ? data.replies : [];
+      for (const r of pageReplies) {
+        openThreadRepliesBySeq.set(r.seq, r);
+        if (shouldMergeDrawerEventIntoTimeline(r)) {
+          mergeEventIntoChannelState(r);
+        }
+      }
+      if (pageReplies.length > 0) {
+        const lastReturned = pageReplies[pageReplies.length - 1];
+        drawerPagedCursorSeq = Math.max(drawerPagedCursorSeq, Number(lastReturned.seq) || 0);
+      }
+      drawerHasMoreReplies = Boolean(data.hasMoreReplies);
+      openThreadNotifyPreview = Array.isArray(data.notifyOnOperatorReply) ? data.notifyOnOperatorReply : null;
+
+      renderOpenThreadDrawer();
+      renderTimeline(true);
+    } catch (err) {
+      if (selGen === currentSelectionGen && tGen === threadLoadGen) {
+        showInlineError('threadComposerErr', err && err.message ? err.message : 'Failed to load thread');
+      }
+    }
+  }
+
+  async function loadMoreThreadReplies() {
+    if (!currentChannel || !snapshotLoaded || openThreadSeq === null) return;
+    const selGen = currentSelectionGen;
+    const tGen = ++threadLoadGen;
+    const rootSeq = openThreadSeq;
+    const cursor = drawerPagedCursorSeq;
+    try {
+      const res = await fetch('/api/channels/' + encodeURIComponent(currentChannel)
+        + '/threads/' + rootSeq + '?afterSeq=' + cursor + '&limit=200', {
+        headers: { 'X-TigerTeam-Operator': '1' }
+      });
+      if (selGen !== currentSelectionGen || tGen !== threadLoadGen || openThreadSeq !== rootSeq) return;
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      const data = await res.json();
+      if (selGen !== currentSelectionGen || tGen !== threadLoadGen || openThreadSeq !== rootSeq) return;
+
+      mergeServerThreadMeta(rootSeq, data);
+      const pageReplies = Array.isArray(data.replies) ? data.replies : [];
+      for (const r of pageReplies) {
+        openThreadRepliesBySeq.set(r.seq, r);
+        if (shouldMergeDrawerEventIntoTimeline(r)) {
+          mergeEventIntoChannelState(r);
+        }
+      }
+      if (pageReplies.length > 0) {
+        const lastReturned = pageReplies[pageReplies.length - 1];
+        drawerPagedCursorSeq = Math.max(drawerPagedCursorSeq, Number(lastReturned.seq) || 0);
+      }
+      drawerHasMoreReplies = Boolean(data.hasMoreReplies);
+      if (Array.isArray(data.notifyOnOperatorReply)) {
+        openThreadNotifyPreview = data.notifyOnOperatorReply;
+      }
+      renderOpenThreadDrawer();
+      renderTimeline(true);
+    } catch (err) {
+      if (selGen === currentSelectionGen && tGen === threadLoadGen) {
+        showInlineError('threadComposerErr', err && err.message ? err.message : 'Failed to load replies');
+      }
+    }
+  }
+
+  async function refreshOpenThreadIncremental(selGen, rootSeq) {
+    if (!currentChannel || !snapshotLoaded || openThreadSeq !== rootSeq) return;
+    const tGen = ++threadLoadGen;
+    const cursor = drawerPagedCursorSeq;
+    try {
+      const res = await fetch('/api/channels/' + encodeURIComponent(currentChannel)
+        + '/threads/' + rootSeq + '?afterSeq=' + cursor + '&limit=200', {
+        headers: { 'X-TigerTeam-Operator': '1' }
+      });
+      if (selGen !== currentSelectionGen || tGen !== threadLoadGen || openThreadSeq !== rootSeq || !res.ok) return;
+      const data = await res.json();
+      if (selGen !== currentSelectionGen || tGen !== threadLoadGen || openThreadSeq !== rootSeq) return;
+      if (data.root) {
+        openThreadRootEvent = data.root;
+        if (shouldMergeDrawerEventIntoTimeline(data.root)) {
+          mergeEventIntoChannelState(data.root);
+        }
+      }
+      mergeServerThreadMeta(rootSeq, data);
+      const pageReplies = Array.isArray(data.replies) ? data.replies : [];
+      for (const r of pageReplies) {
+        openThreadRepliesBySeq.set(r.seq, r);
+        if (shouldMergeDrawerEventIntoTimeline(r)) {
+          mergeEventIntoChannelState(r);
+        }
+      }
+      if (pageReplies.length > 0) {
+        const lastReturned = pageReplies[pageReplies.length - 1];
+        drawerPagedCursorSeq = Math.max(drawerPagedCursorSeq, Number(lastReturned.seq) || 0);
+      }
+      drawerHasMoreReplies = Boolean(data.hasMoreReplies);
+      if (Array.isArray(data.notifyOnOperatorReply)) {
+        openThreadNotifyPreview = data.notifyOnOperatorReply;
+      }
+      renderOpenThreadDrawer();
+      renderTimeline(true);
+    } catch (_e) {
+      // Ignore transient refresh failure
+    }
+  }
+
+  async function refreshThreadsSummaryQuietly(selGen) {
+    if (!currentChannel) return;
+    try {
+      const res = await fetch('/api/channels/' + encodeURIComponent(currentChannel) + '/threads', {
+        headers: { 'X-TigerTeam-Operator': '1' }
+      });
+      if (!res.ok || selGen !== currentSelectionGen) return;
+      const data = await res.json();
+      if (selGen !== currentSelectionGen) return;
+      if (Array.isArray(data.threads)) {
+        for (const s of data.threads) {
+          mergeServerThreadMeta(Number(s.threadSeq), s);
+        }
+        renderTimeline(true);
+      }
+    } catch (_e) {
+      // Ignore
+    }
+  }
+
+  function renderOpenThreadDrawer() {
+    const emptyHint = byId('threadEmptyHint');
+    const rootBox = byId('threadRootContainer');
+    const repliesBox = byId('threadRepliesContainer');
+    const moreBar = byId('threadMoreBar');
+    const composerWrap = byId('threadComposerWrap');
+    const notifyEl = byId('threadNotifyPreview');
+    if (!rootBox || !repliesBox || !composerWrap) return;
+
+    rootBox.replaceChildren();
+    repliesBox.replaceChildren();
+    if (moreBar) moreBar.replaceChildren();
+
+    if (openThreadSeq === null) {
+      if (emptyHint) emptyHint.style.display = 'block';
+      composerWrap.style.display = 'none';
+      if (activeDrawerTab === 'thread' && byId('drawerHeaderTitle')) {
+        byId('drawerHeaderTitle').textContent = 'Thread';
+      }
+      return;
+    }
+
+    if (emptyHint) emptyHint.style.display = 'none';
+    composerWrap.style.display = 'flex';
+
+    const rootEv = openThreadRootEvent || eventsBySeq.get(openThreadSeq);
+    const chOrd = rootEv ? rootEv.channelSeq : (threadsByRootSeq.get(openThreadSeq)?.threadChannelSeq || 0);
+    if (activeDrawerTab === 'thread' && byId('drawerHeaderTitle')) {
+      byId('drawerHeaderTitle').textContent = 'Thread · ' + formatSeqLabel(chOrd, openThreadSeq);
+    }
+
+    if (rootEv) {
+      rootBox.appendChild(renderMessageCard(rootEv, true));
+    } else {
+      rootBox.appendChild(makeEl('div', 'muted', 'Loading thread root…'));
+    }
+
+    const sortedReplies = Array.from(openThreadRepliesBySeq.values()).sort((a, b) => a.seq - b.seq);
+    for (const r of sortedReplies) {
+      repliesBox.appendChild(renderMessageCard(r, true));
+    }
+
+    if (drawerHasMoreReplies && moreBar) {
+      const btn = makeEl('button', null, 'Load more replies');
+      btn.type = 'button';
+      btn.addEventListener('click', loadMoreThreadReplies);
+      moreBar.appendChild(btn);
+    }
+
+    if (notifyEl) {
+      if (Array.isArray(openThreadNotifyPreview) && openThreadNotifyPreview.length > 0) {
+        notifyEl.textContent = 'Auto-mentions on reply (current members): '
+          + openThreadNotifyPreview.map(m => '@' + m).join(', ');
+        notifyEl.style.display = 'block';
+      } else {
+        notifyEl.textContent = '';
+        notifyEl.style.display = 'none';
+      }
+    }
+    updateThreadTargetChipDom();
+    updateMutationControlsForMode();
+  }
+
+  async function submitThreadReply() {
+    if (!canMutateActiveChannel() || openThreadSeq === null || threadSendInFlight) return;
+    const bodyEl = byId('threadMsgBody');
+    const rawBody = bodyEl ? bodyEl.value : '';
+    const body = rawBody.trim();
+    if (!body) return;
+    showInlineError('threadComposerErr', null);
+
+    const swGen = channelSwitchGen;
+    const chName = currentChannel;
+    const rootAtSend = openThreadSeq;
+    const targetSeq = composerTargetSeq || openThreadSeq;
+    const kind = threadSelectedKind || 'COMMENT';
+    const broadcast = Boolean(byId('threadBroadcastChk') && byId('threadBroadcastChk').checked);
+    const draftGen = threadDraftGen;
+
+    threadSendInFlight = true;
+    threadInFlightRawBody = rawBody;
+    updateMutationControlsForMode();
+    try {
+      const ev = await api('/api/channels/' + encodeURIComponent(chName) + '/messages', {
+        method: 'POST',
+        body: JSON.stringify({
+          kind,
+          body,
+          replyToSeq: targetSeq,
+          broadcast
+        })
+      });
+      if (swGen === channelSwitchGen && currentChannel === chName) {
+        if (snapshotLoaded) {
+          mergeEventIntoChannelState(ev);
+          renderTimeline(true);
+        }
+        if (openThreadSeq === rootAtSend) {
+          const unchangedDraft = draftGen === threadDraftGen && (!bodyEl || bodyEl.value === rawBody);
+          if (unchangedDraft) {
+            resetThreadComposerToDefaults(DEFAULT_THREAD_KIND);
+          }
+          renderOpenThreadDrawer();
+        }
+      }
+    } catch (err) {
+      const unchangedDraft = draftGen === threadDraftGen && (!bodyEl || bodyEl.value === rawBody);
+      if (swGen === channelSwitchGen && currentChannel === chName && openThreadSeq === rootAtSend && unchangedDraft) {
+        showInlineError('threadComposerErr', err && err.message ? err.message : 'Reply failed');
+      }
+    } finally {
+      threadSendInFlight = false;
+      threadInFlightRawBody = null;
+      updateMutationControlsForMode();
+    }
+  }
+
+  // ── Left Sidebar: Cluster Mesh & Channels ──
+
+  async function loadChannels() {
+    try {
+      const data = await api('/api/channels');
+      clusterStatus = data.cluster || clusterStatus;
+      channelsCache = Array.isArray(data.channels) ? data.channels : [];
+      renderClusterCardAndSpokeBanner();
+      renderChannelList();
+      updateMutationControlsForMode();
+      if (!currentChannel && channelsCache.length > 0) {
+        await selectChannel(channelsCache[0].name, true);
+      }
+    } catch (_e) {
+      // Keep last known channels list
+    }
+  }
+
+  function renderClusterCardAndSpokeBanner() {
+    const modePill = byId('clusterModePill');
+    const protoLbl = byId('clusterProtoLabel');
+    const nodeLbl = byId('clusterNodeLabel');
+    const summaryEl = byId('clusterNodesSummary');
+    const nodesList = byId('clusterNodesList');
+    const banner = byId('spokeBanner');
+
+    const spoke = isSpokeMode();
+    if (modePill) {
+      modePill.textContent = spoke ? 'SPOKE' : 'HUB';
+      modePill.className = 'pill ' + (spoke ? 'warn' : 'ok');
+    }
+    if (protoLbl) {
+      const tlsTag = clusterStatus.lanTlsEnabled ? 'LAN TLS' : 'Loopback';
+      protoLbl.textContent = 'epoch ' + (clusterStatus.epoch || 1) + ' · proto v'
+        + (clusterStatus.protocolVersion || 2) + ' · ' + tlsTag;
+    }
+    if (nodeLbl) {
+      nodeLbl.textContent = 'node: ' + (clusterStatus.nodeId || 'local');
+    }
+    const nodes = Array.isArray(clusterStatus.nodes) ? clusterStatus.nodes : [];
+    const onlineNodes = nodes.filter(n => n.online !== false).length || 1;
+    if (summaryEl) summaryEl.textContent = 'Nodes (' + onlineNodes + ' online)';
+    if (nodesList) {
+      nodesList.replaceChildren();
+      nodes.forEach(n => {
+        nodesList.appendChild(makeEl('div', 'muted',
+          (n.nodeId || '?') + ' [' + (n.mode || '?') + '] '
+          + [n.os, n.arch].filter(Boolean).join('/') + (n.online === false ? ' (offline)' : '')));
+      });
+    }
+
+    if (banner) {
+      banner.replaceChildren();
+      if (spoke) {
+        banner.style.display = 'flex';
+        const msg = document.createElement('div');
+        const hubId = clusterStatus.activeHubNodeId || 'remote-hub';
+        const hubUrl = clusterStatus.activeHubUrl || '';
+        msg.appendChild(document.createTextNode('Read-only SPOKE attached to Hub ' + hubId + '. '));
+        if (isLoopbackHttpUrl(hubUrl)) {
+          msg.appendChild(document.createTextNode('Open active Hub console: '));
+          const a = makeEl('a', null, hubUrl);
+          a.href = hubUrl;
+          msg.appendChild(a);
+        } else {
+          msg.appendChild(document.createTextNode(
+            (hubUrl ? ('Hub cluster listener: ' + hubUrl + ' — ') : '')
+            + 'Operator mutations require http://127.0.0.1:8089/ on the Hub machine.'
+          ));
+        }
+        banner.appendChild(msg);
+      } else {
+        banner.style.display = 'none';
+      }
+    }
+  }
+
+  function renderChannelList() {
+    const list = byId('channelList');
+    if (!list) return;
+    list.replaceChildren();
+    for (const c of channelsCache) {
+      const active = c.name === currentChannel;
+      const item = makeEl('div', 'ch-item' + (active ? ' active' : ''));
+      const titleRow = makeEl('div', 'ch-item-title');
+      titleRow.appendChild(makeEl('span', null, '#' + c.name));
+
+      if (!active) {
+        const saved = readSavedCursor(c.name);
+        const lastChSeq = Number(c.lastChannelSeq) || 0;
+        const lastEvSeq = Number(c.lastEventSeq) || 0;
+        if (lastChSeq > 0 && saved.lastReadChannelSeq > 0 && lastChSeq > saved.lastReadChannelSeq) {
+          titleRow.appendChild(makeEl('span', 'unread-badge', String(lastChSeq - saved.lastReadChannelSeq)));
+        } else if (lastChSeq > 0 && saved.lastReadChannelSeq === 0 && lastEvSeq > saved.lastReadSeq) {
+          titleRow.appendChild(makeEl('span', 'unread-badge', String(lastChSeq)));
+        } else if (lastChSeq === 0 && lastEvSeq > saved.lastReadSeq) {
+          titleRow.appendChild(makeEl('span', 'unread-badge', '•'));
+        }
+      }
+
+      const agentsForCh = globalAgentsByChannel.get(c.name);
+      const countText = agentsForCh
+        ? (agentsForCh.online + '/' + agentsForCh.total + ' online')
+        : ((c.memberCount || 0) + ' agents');
+      const ordText = formatSeqLabel(c.lastChannelSeq, c.lastEventSeq);
+      const metaRow = makeEl('div', 'muted',
+        'coord: ' + (c.coordinatorId || 'vacant') + ' · ' + countText + ' · ' + ordText);
+
+      item.append(titleRow, metaRow);
+      item.addEventListener('click', () => selectChannel(c.name, false));
+      list.appendChild(item);
+    }
+  }
+
+  // ── Keyed In-Place Agents Roster & Exponential Backoff (TT-2 N-3, Y-1, Y-2, X-6) ──
+
+  function scheduleNextAgentsPoll(delayMs) {
+    if (agentsPollTimer !== null) clearTimeout(agentsPollTimer);
+    agentsPollTimer = setTimeout(runAgentsPollTick, delayMs);
+  }
+
+  function triggerImmediateRosterRefresh() {
+    if (document.hidden) return;
+    scheduleNextAgentsPoll(60);
+  }
+
+  async function runAgentsPollTick() {
+    agentsPollTimer = null;
+    if (document.hidden) {
+      scheduleNextAgentsPoll(3000);
+      return;
+    }
+    try {
+      const data = await api('/api/agents');
+      agentsFailureStreak = 0;
+      agentsHubPaused = false;
+      const allAgents = Array.isArray(data.agents) ? data.agents : [];
+
+      globalAgentsByChannel = new Map();
+      const currentLive = new Map();
+      for (const a of allAgents) {
+        const stat = globalAgentsByChannel.get(a.channel) || { online: 0, total: 0 };
+        stat.total++;
+        if (a.presence !== 'OFFLINE') stat.online++;
+        globalAgentsByChannel.set(a.channel, stat);
+        if (snapshotLoaded && a.channel === currentChannel) {
+          currentLive.set(a.agentId, a);
+        }
+      }
+      liveAgentsById = currentLive;
+      if (snapshotLoaded && currentChannel) {
+        const mergedIds = new Set([...staticMembersById.keys(), ...liveAgentsById.keys()]);
+        bumpRenderContextIfChanged(mergedIds, knownDocNames);
+        renderQuickMentionChips();
+      }
+      setBannerText('agentsLivenessBanner', null);
+      reconcileMemberCardsDom();
+      renderChannelList();
+      updateTabCounters();
+      scheduleNextAgentsPoll(3000);
+    } catch (_err) {
+      agentsHubPaused = true;
+      liveAgentsById.clear();
+      setBannerText('agentsLivenessBanner', 'Hub unreachable — live liveness paused');
+      reconcileMemberCardsDom();
+      updateTabCounters();
+      const delay = computeNextBackoffMs(agentsFailureStreak);
+      agentsFailureStreak++;
+      scheduleNextAgentsPoll(delay);
+    }
+  }
+
+  function setBannerText(id, text) {
+    const el = byId(id);
+    if (!el) return;
+    if (text) {
+      el.textContent = text;
+      el.style.display = 'block';
+    } else {
+      el.textContent = '';
+      el.style.display = 'none';
+    }
+  }
+
+  function reconcileMemberCardsDom() {
+    const list = byId('memberList');
+    if (!list) return;
+    const allIds = Array.from(new Set([...staticMembersById.keys(), ...liveAgentsById.keys()]));
+    for (const [existingId, refs] of Array.from(memberCards.entries())) {
+      if (!staticMembersById.has(existingId) && !liveAgentsById.has(existingId)) {
+        refs.root.remove();
+        memberCards.delete(existingId);
+      }
+    }
+    if (!allIds.length) {
+      if (!list.querySelector('.empty-members')) {
+        const empty = makeEl('div', 'muted empty-members', 'No agents joined yet.');
+        list.appendChild(empty);
+      }
+      return;
+    }
+    const placeholder = list.querySelector('.empty-members');
+    if (placeholder) placeholder.remove();
+
+    const spoke = isSpokeMode();
+    for (const agentId of allIds) {
+      const live = agentsHubPaused ? null : liveAgentsById.get(agentId);
+      const base = live || staticMembersById.get(agentId);
+      if (!base) continue;
+
+      let refs = memberCards.get(agentId);
+      if (!refs) {
+        refs = createMemberCardShell(agentId);
+        memberCards.set(agentId, refs);
+        list.appendChild(refs.root);
+      }
+
+      const role = base.role === 'COORDINATOR' ? 'COORDINATOR' : 'COLLABORATOR';
+      if (refs.roleBadge.textContent !== role) {
+        refs.roleBadge.textContent = role;
+        refs.roleBadge.className = 'badge ' + role;
+      }
+
+      if (agentsHubPaused || !live) {
+        refs.presenceBadge.textContent = 'PAUSED';
+        refs.presenceBadge.className = 'badge IDLE';
+        refs.listeningBadge.style.display = 'none';
+        refs.activityLine.textContent = 'Live liveness paused (showing local roster metadata)';
+      } else {
+        const pres = live.presence || 'ONLINE';
+        refs.presenceBadge.textContent = pres;
+        refs.presenceBadge.className = 'badge ' + pres;
+        refs.listeningBadge.style.display = live.waitingForEvents ? 'inline-flex' : 'none';
+        const callText = live.lastToolCallAt
+          ? formatRelativeAge(live.lastToolCallAt, 'last call', 'no TigerTeam call for')
+          : 'last call: unknown (v1)';
+        const seenText = live.lastSeenAt ? formatRelativeAge(live.lastSeenAt, 'seen') : 'seen: unknown';
+        refs.activityLine.textContent = callText + ' · ' + seenText;
+      }
+
+      const harnessLabel = [base.harness, base.agentVersion].filter(Boolean).join(' ');
+      const runtime = [base.model, base.effort, harnessLabel].filter(Boolean).join(', ');
+      const plat = [base.os, base.arch].filter(Boolean).join('/');
+      const metaText = [runtime, plat ? ('[' + plat + ']') : '', 'proto v' + (base.protocolVersion || 1),
+        base.ownerNodeId ? ('@ ' + base.ownerNodeId) : ''].filter(Boolean).join(' · ');
+      if (refs.metaLine.textContent !== metaText) refs.metaLine.textContent = metaText;
+
+      const statusParts = [base.status || 'IDLE'];
+      if (base.activeMilestone) statusParts.push(base.activeMilestone);
+      if (base.branch) statusParts.push('branch: ' + base.branch);
+      const statusText = statusParts.join(' · ');
+      if (refs.statusLine.textContent !== statusText) refs.statusLine.textContent = statusText;
+
+      if (base.filesTouched) {
+        refs.filesLine.textContent = 'Files: ' + base.filesTouched;
+        refs.filesLine.style.display = 'block';
+      } else {
+        refs.filesLine.style.display = 'none';
+      }
+
+      const canMutateCh = canMutateActiveChannel();
+      refs.makeCoordBtn.style.display = role === 'COORDINATOR' ? 'none' : 'inline-block';
+      refs.makeCoordBtn.disabled = !canMutateCh;
+      refs.resetBtn.disabled = !canMutateCh;
+      refs.makeCoordBtn.title = spoke ? SPOKE_READONLY_TOOLTIP : 'Promote to channel COORDINATOR';
+      refs.resetBtn.title = spoke ? SPOKE_READONLY_TOOLTIP : 'Reset stored reconnectToken for offline agent';
+    }
+  }
+
+  function createMemberCardShell(agentId) {
+    const root = makeEl('div', 'card');
+    root.dataset.agentId = agentId;
+    const top = makeEl('div', 'row-wrap');
+    const left = makeEl('div', 'row-wrap');
+    const nameEl = makeEl('strong', null, agentId);
+    const roleBadge = makeEl('span', 'badge COLLABORATOR', 'COLLABORATOR');
+    const presenceBadge = makeEl('span', 'badge ONLINE', 'ONLINE');
+    const listeningBadge = makeEl('span', 'badge ONLINE', 'Listening');
+    listeningBadge.style.display = 'none';
+    left.append(nameEl, roleBadge, presenceBadge, listeningBadge);
+
+    const actions = makeEl('div', 'row');
+    const mentionBtn = makeEl('button', 'ghost', '@');
+    mentionBtn.type = 'button';
+    mentionBtn.title = 'Insert @' + agentId + ' into composer';
+    mentionBtn.addEventListener('click', () => insertMentionIntoActiveComposer(agentId));
+
+    const resetBtn = makeEl('button', null, 'Unlock');
+    resetBtn.type = 'button';
+    resetBtn.addEventListener('click', () => resetMemberSession(agentId));
+
+    const makeCoordBtn = makeEl('button', null, 'Make Coord');
+    makeCoordBtn.type = 'button';
+    makeCoordBtn.addEventListener('click', () => makeCoord(agentId));
+
+    actions.append(mentionBtn, resetBtn, makeCoordBtn);
+    top.append(left, actions);
+
+    const metaLine = makeEl('div', 'muted');
+    const statusLine = makeEl('div', null);
+    statusLine.style.fontSize = '11.5px';
+    const activityLine = makeEl('div', 'muted');
+    const filesLine = makeEl('div', 'muted');
+    filesLine.style.display = 'none';
+
+    root.append(top, metaLine, statusLine, activityLine, filesLine);
+    return { root, roleBadge, presenceBadge, listeningBadge, metaLine, statusLine, activityLine, filesLine, resetBtn, makeCoordBtn };
+  }
+
+  function highlightAgentCard(agentId) {
+    const refs = memberCards.get(agentId);
+    if (!refs) return;
+    refs.root.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    refs.root.classList.add('highlighted');
+    setTimeout(() => refs.root.classList.remove('highlighted'), 1600);
+  }
+
+  // ── Docs & Reviews Drawer (Grouped Tree, Revisions & Dirty-Draft Guard) ──
+
+  async function refreshChannelDocsQuietly() {
+    if (!currentChannel || !snapshotLoaded) return;
+    const selGen = currentSelectionGen;
+    const chName = currentChannel;
+    try {
+      const docs = await api('/api/channels/' + encodeURIComponent(chName) + '/docs');
+      if (selGen !== currentSelectionGen || currentChannel !== chName || !Array.isArray(docs)) return;
+      currentDocuments = docs;
+      bumpRenderContextIfChanged(knownMembersLower.values(), currentDocuments.map(d => d.name));
+      renderDocsTreeAndSyncDraft(false);
+      updateTabCounters();
+    } catch (_e) {
+      // Ignore
+    }
+  }
+
+  function handleLiveDocumentEvent(ev) {
+    if (!snapshotLoaded) return;
+    syncEditorDirtyFromDom();
+    refreshChannelDocsQuietly();
+    const docName = (ev.details && ev.details.document) || ev.targetId;
+    if (!docName || docName !== currentDoc) return;
+    if (ev.type === 'DOCUMENT_DELETED') {
+      if (editorDirty || docSaveInFlight) {
+        remoteDocDeleted = true;
+        currentDocVersion = 0;
+        remoteDocVersion = null;
+        updateDraftControls();
+      } else {
+        openDoc('PLAN.md', true);
+      }
+      return;
+    }
+    const newVer = Number(ev.details && ev.details.version) || null;
+    if (newVer !== null) {
+      remoteDocVersion = newVer;
+    if ( editorDirty === false && !docSaveInFlight && viewingHistoricalVersion === null && newVer !== currentDocVersion) {
+      openDoc(currentDoc, false);
+    } else {
+        updateDraftControls();
+      }
+    }
+  }
+
+  function renderDocsTreeAndSyncDraft(switchingChannel) {
+    const list = byId('docList');
+    if (!list) return;
+    list.replaceChildren();
+    syncEditorDirtyFromDom();
+
+    const currentExists = currentDocuments.some(d => d.name === currentDoc);
+    const preserveDeletedDraft = !switchingChannel && (editorDirty || docSaveInFlight) && currentDoc && !currentExists;
+    const targetDoc = currentExists ? currentDoc
+      : (preserveDeletedDraft ? currentDoc : (currentDocuments.length > 0 ? 'PLAN.md' : null));
+
+    const groups = [
+      { label: 'Plan', items: [] },
+      { label: 'Designs', items: [] },
+      { label: 'Reviews', items: [] },
+      { label: 'Status', items: [] },
+      { label: 'Documents', items: [] }
+    ];
+    for (const d of currentDocuments) {
+      if (d.name === 'PLAN.md') groups[0].items.push(d);
+      else if (d.name.startsWith('designs/')) groups[1].items.push(d);
+      else if (d.name.startsWith('reviews/')) groups[2].items.push(d);
+      else if (d.name.startsWith('status/')) groups[3].items.push(d);
+      else groups[4].items.push(d);
+    }
+
+    for (const g of groups) {
+      if (!g.items.length) continue;
+      const box = makeEl('div', 'doc-group');
+      box.appendChild(makeEl('div', 'section-label', g.label));
+      for (const d of g.items) {
+        const row = makeEl('div', 'doc-item' + (d.name === targetDoc ? ' active' : ''));
+        row.appendChild(makeEl('span', null, d.name));
+        row.appendChild(makeEl('span', 'muted', 'v' + d.version + ' · ' + (d.updatedBy || '')));
+        row.addEventListener('click', () => requestOpenDoc(d.name));
+        box.appendChild(row);
+      }
+      list.appendChild(box);
+    }
+
+    if (preserveDeletedDraft) {
+      remoteDocDeleted = true;
+      currentDocVersion = 0;
+      remoteDocVersion = null;
+      updateDraftControls();
+    } else if (targetDoc) {
+      remoteDocDeleted = false;
+      const summary = currentDocuments.find(d => d.name === targetDoc);
+      remoteDocVersion = summary ? summary.version : null;
+      if (switchingChannel || currentDoc !== targetDoc) {
+        openDoc(targetDoc, true);
+      } else if (!editorDirty && !docSaveInFlight && !docLoading && !docLoadFailed
+        && viewingHistoricalVersion === null && remoteDocVersion !== null && remoteDocVersion !== currentDocVersion) {
+        openDoc(targetDoc, false);
+      } else {
+        updateDraftControls();
+      }
+    }
+  }
+
+  async function requestOpenDoc(name) {
+    if (!name || !snapshotLoaded || !currentChannel) return;
+    syncEditorDirtyFromDom();
+    if (name === currentDoc && viewingHistoricalVersion === null && !docLoadFailed) {
+      if (editorDirty || docLoading || docSaveInFlight) {
+        updateDraftControls();
+        return;
+      }
+      if (loadedDocName === name && loadedDocChannel === currentChannel
+        && (remoteDocVersion === null || remoteDocVersion === currentDocVersion)) {
+        return;
+      }
+    }
+    if (editorDirty && name !== currentDoc) {
+      const ok = await requestConfirmModal(
+        'Discard Unsaved Document Edits?',
+        'Discard your unsaved changes to ' + currentDoc + ' and open ' + name + '?'
+      );
+      if (!ok) return;
+      editorDirty = false;
+    }
+    remoteDocDeleted = false;
+    viewingHistoricalVersion = null;
+    await openDoc(name, true, null, { explicitDiscard: true });
+  }
+
+  function setDocViewMode(mode) {
+    docViewMode = mode === 'edit' ? 'edit' : 'preview';
+    if (byId('docModePreviewBtn')) byId('docModePreviewBtn').classList.toggle('active', docViewMode === 'preview');
+    if (byId('docModeEditBtn')) byId('docModeEditBtn').classList.toggle('active', docViewMode === 'edit');
+    if (byId('docPreviewBox')) byId('docPreviewBox').style.display = docViewMode === 'preview' ? 'block' : 'none';
+    if (byId('docEditWrap')) byId('docEditWrap').style.display = docViewMode === 'edit' ? 'flex' : 'none';
+    if (docViewMode === 'preview') {
+      renderActiveDocPreview(byId('docEditor') ? byId('docEditor').value : loadedDocContent);
+    }
+  }
+
+  function renderActiveDocPreview(content) {
+    const box = byId('docPreviewBox');
+    if (!box) return;
+    box.replaceChildren();
+    if (!loadedDocName || loadedDocChannel !== currentChannel) return;
+    syncEditorDirtyFromDom();
+    const verKey = currentChannel + ':' + currentDoc + ':' + (viewingHistoricalVersion || currentDocVersion || 0)
+      + ':' + renderContextVersion + ':' + (editorDirty ? 'dirty' : 'clean');
+    if (!editorDirty && docPreviewCache.has(verKey)) {
+      box.appendChild(cloneInteractiveMarkdown(docPreviewCache.get(verKey)));
+      return;
+    }
+    const rendered = renderMarkdown(content || '', { mode: 'document' });
+    if (!editorDirty) {
+      if (docPreviewCache.size > 100) docPreviewCache.clear();
+      docPreviewCache.set(verKey, rendered);
+    }
+    box.appendChild(cloneInteractiveMarkdown(rendered));
+  }
+
+  function formatDocMetaLine(docName, summary, histVer) {
+    const acl = (summary && summary.acl) || {};
+    const overrides = Object.entries(acl.agentOverrides || {}).map(([k, v]) => k + '=' + v).join(', ');
+    const ver = histVer || (summary && summary.version) || currentDocVersion || 1;
+    return docName + ' v' + ver
+      + (histVer !== null && histVer !== undefined ? ' (historical read-only)' : '')
+      + ' · updated by ' + ((summary && summary.updatedBy) || '')
+      + ' · COORDINATOR=' + (acl.coordinatorAccess || 'READ_WRITE')
+      + ', COLLABORATOR=' + (acl.collaboratorAccess || 'READ')
+      + (overrides ? (' · overrides: ' + overrides) : '');
+  }
+
+  async function openDoc(name, forceOverwrite, versionOverride, opts) {
+    if (!currentChannel || !snapshotLoaded || !name) return;
+    const options = opts || {};
+    const isExplicitDiscard = Boolean(options.explicitDiscard);
+    syncEditorDirtyFromDom();
+    if (editorDirty && !forceOverwrite && !isExplicitDiscard) {
+      if (byId('docRevisionSelect')) {
+        byId('docRevisionSelect').value = viewingHistoricalVersion ? String(viewingHistoricalVersion) : '';
+      }
+      updateDraftControls();
+      return;
+    }
+    const reqChannel = currentChannel;
+    const reqSelGen = currentSelectionGen;
+    const reqLoadedSeq = loadedDocLoadSeq;
+    const reqDocSeq = ++docLoadSeq;
+    const startEditGen = editGeneration;
+    const startEditorVal = byId('docEditor') ? byId('docEditor').value : loadedDocContent;
+    const targetHistVer = versionOverride || null;
+    const sameLoadedLatestDoc = loadedDocChannel === reqChannel
+      && loadedDocName === name
+      && loadedDocSelectionGen === reqSelGen
+      && viewingHistoricalVersion === null
+      && targetHistVer === null;
+
+    currentDoc = name;
+    viewingHistoricalVersion = targetHistVer;
+    docLoading = true;
+    docLoadFailed = false;
+    showInlineError('docSaveErr', null);
+
+    if (!sameLoadedLatestDoc) {
+      // Synchronously unbind previous editor state so slow/failed loads cannot write stale content to the new doc
+      loadedDocChannel = null;
+      loadedDocName = null;
+      loadedDocSelectionGen = 0;
+      loadedDocLoadSeq = 0;
+      loadedDocBindingId++;
+      currentDocVersion = null;
+      remoteDocVersion = null;
+      remoteDocDeleted = false;
+      loadedDocContent = '';
+      editorDirty = false;
+      if (byId('activeDocTitle')) byId('activeDocTitle').textContent = name + ' (loading…)';
+      if (byId('docMeta')) byId('docMeta').textContent = 'Loading ' + name + '…';
+      if (byId('docEditor')) {
+        byId('docEditor').value = '';
+        byId('docEditor').readOnly = true;
+      }
+      if (byId('docPreviewBox')) byId('docPreviewBox').replaceChildren();
+    } else if (byId('activeDocTitle')) {
+      byId('activeDocTitle').textContent = name;
+    }
+    updateDraftControls();
+
+    let url = '/api/channels/' + encodeURIComponent(reqChannel) + '/docs?name=' + encodeURIComponent(name);
+    if (viewingHistoricalVersion !== null) {
+      url += '&version=' + encodeURIComponent(viewingHistoricalVersion);
+    }
+    try {
+      const snap = await api(url);
+      if (reqDocSeq !== docLoadSeq || reqSelGen !== currentSelectionGen
+        || currentChannel !== reqChannel || currentDoc !== name) {
+        return;
+      }
+      if (sameLoadedLatestDoc) {
+        const curVal = byId('docEditor') ? byId('docEditor').value : '';
+        if (isExplicitDiscard) {
+          const editedAfterClick = (loadedDocLoadSeq !== reqLoadedSeq)
+            || (editGeneration !== startEditGen)
+            || (curVal !== startEditorVal);
+          if (editedAfterClick) {
+            docLoading = false;
+            editorDirty = remoteDocDeleted || (curVal !== loadedDocContent);
+            if (snap && snap.summary) remoteDocVersion = snap.summary.version;
+            updateDraftControls();
+            return;
+          }
+        } else {
+          const dirtyOrEdited = editorDirty
+            || (loadedDocLoadSeq !== reqLoadedSeq)
+            || (editGeneration !== startEditGen)
+            || (curVal !== loadedDocContent);
+          if (dirtyOrEdited) {
+            docLoading = false;
+            editorDirty = remoteDocDeleted || (curVal !== loadedDocContent);
+            if (snap && snap.summary) remoteDocVersion = snap.summary.version;
+            updateDraftControls();
+            return;
+          }
+        }
+      }
+      docLoading = false;
+      docLoadFailed = false;
+      remoteDocDeleted = false;
+      loadedDocChannel = reqChannel;
+      loadedDocName = name;
+      loadedDocSelectionGen = reqSelGen;
+      loadedDocLoadSeq = reqDocSeq;
+      if (!sameLoadedLatestDoc) {
+        loadedDocBindingId++;
+      }
+      if (viewingHistoricalVersion === null) {
+        currentDocVersion = snap.summary.version;
+        remoteDocVersion = snap.summary.version;
+      } else {
+        currentDocVersion = null;
+      }
+      loadedDocContent = snap.content || '';
+      editorDirty = false;
+      if (byId('activeDocTitle')) byId('activeDocTitle').textContent = name;
+      if (byId('docEditor')) {
+        byId('docEditor').value = loadedDocContent;
+        byId('docEditor').readOnly = !canMutateActiveChannel() || viewingHistoricalVersion !== null;
+      }
+      if (byId('backToLatestRevBtn')) {
+        byId('backToLatestRevBtn').style.display = viewingHistoricalVersion !== null ? 'inline-block' : 'none';
+      }
+      if (byId('docMeta')) {
+        byId('docMeta').textContent = formatDocMetaLine(name, snap.summary, viewingHistoricalVersion);
+      }
+      renderActiveDocPreview(loadedDocContent);
+      updateDraftControls();
+      if (viewingHistoricalVersion === null) {
+        loadDocRevisions(reqChannel, name, reqDocSeq);
+      }
+    } catch (err) {
+      if (reqDocSeq !== docLoadSeq || reqSelGen !== currentSelectionGen
+        || currentChannel !== reqChannel || currentDoc !== name) {
+        return;
+      }
+      docLoading = false;
+      if (!sameLoadedLatestDoc) {
+        docLoadFailed = true;
+        loadedDocChannel = null;
+        loadedDocName = null;
+        loadedDocSelectionGen = 0;
+        loadedDocLoadSeq = 0;
+        currentDocVersion = null;
+        if (byId('activeDocTitle')) byId('activeDocTitle').textContent = name + ' (load failed)';
+        if (byId('docMeta')) byId('docMeta').textContent = '';
+      }
+      updateDraftControls();
+      showInlineError('docSaveErr', err && err.message ? err.message : 'Failed to load document');
+    }
+  }
+
+  async function loadDocRevisions(chName, docName, expectedDocSeq) {
+    const sel = byId('docRevisionSelect');
+    if (!sel) return;
+    try {
+      const data = await api('/api/channels/' + encodeURIComponent(chName)
+        + '/docs/revisions?name=' + encodeURIComponent(docName) + '&limit=50');
+      if (expectedDocSeq !== docLoadSeq || currentChannel !== chName || currentDoc !== docName) return;
+      sel.replaceChildren();
+      const latestOpt = makeEl('option', null, 'Latest revision');
+      latestOpt.value = '';
+      sel.appendChild(latestOpt);
+      for (const r of (data.revisions || [])) {
+        const opt = makeEl('option', null, 'v' + r.version + ' · ' + (r.updatedBy || '')
+          + (r.summary ? (' — ' + r.summary) : ''));
+        opt.value = String(r.version);
+        sel.appendChild(opt);
+      }
+    } catch (_e) {
+      // Ignore
+    }
+  }
+
+  function updateDraftControls() {
+    const discardBtn = byId('discardDraftBtn');
+    const saveBtn = byId('saveDocBtn');
+    const editorEl = byId('docEditor');
+    const banner = byId('docConflictBanner');
+    if (discardBtn) discardBtn.style.display = editorDirty ? 'inline-block' : 'none';
+    const hasValidLoadedBinding = loadedDocChannel === currentChannel && loadedDocName === currentDoc;
+    if (editorEl) {
+      editorEl.readOnly = !canMutateActiveChannel() || docLoadFailed
+        || viewingHistoricalVersion !== null || !hasValidLoadedBinding;
+    }
+    if (saveBtn) {
+      const allowed = canSaveActiveDoc();
+      saveBtn.disabled = !allowed;
+      saveBtn.title = isSpokeMode() ? SPOKE_READONLY_TOOLTIP
+        : (viewingHistoricalVersion !== null ? 'Switch back to latest revision to edit' : '');
+    }
+    if (!banner) return;
+    banner.replaceChildren();
+    if (editorDirty && remoteDocDeleted) {
+      banner.style.display = 'block';
+      banner.appendChild(makeEl('div', null,
+        "Document '" + currentDoc + "' was deleted remotely while editing. Your draft was preserved — click Save Document to recreate it, or Discard Draft to switch to PLAN.md."));
+    } else if (editorDirty && remoteDocVersion !== null && currentDocVersion !== null && remoteDocVersion > currentDocVersion) {
+      banner.style.display = 'block';
+      banner.appendChild(makeEl('div', null,
+        'Newer version v' + remoteDocVersion + ' arrived while editing your draft (base v' + currentDocVersion + '). Your draft was preserved.'));
+      const actions = makeEl('div', 'row');
+      actions.style.marginTop = '6px';
+      const reloadBtn = makeEl('button', null, 'Reload v' + remoteDocVersion + ' (discard draft)');
+      reloadBtn.type = 'button';
+      reloadBtn.addEventListener('click', () => openDoc(currentDoc, true, null, { explicitDiscard: true }));
+      const rebaseBtn = makeEl('button', null, 'Use v' + remoteDocVersion + ' as save target');
+      rebaseBtn.type = 'button';
+      rebaseBtn.addEventListener('click', () => {
+        currentDocVersion = remoteDocVersion;
+        updateDraftControls();
+      });
+      actions.append(reloadBtn, rebaseBtn);
+      banner.appendChild(actions);
+    } else {
+      banner.style.display = 'none';
+    }
+  }
+
+  async function saveDoc() {
+    syncEditorDirtyFromDom();
+    if (!canSaveActiveDoc()) return;
+    showInlineError('docSaveErr', null);
+
+    const swGen = channelSwitchGen;
+    const savedChannel = currentChannel;
+    const savedDoc = currentDoc;
+    const savedBindingId = loadedDocBindingId;
+    const savedEditGen = editGeneration;
+    const expectedVer = currentDocVersion;
+    const editorEl = byId('docEditor');
+    const summaryEl = byId('docSummary');
+    const sentContent = editorEl ? editorEl.value : '';
+    const sentSummary = summaryEl ? summaryEl.value : '';
+
+    docSaveInFlight = true;
+    updateDraftControls();
+    try {
+      const savedSummary = await api('/api/channels/' + encodeURIComponent(savedChannel) + '/docs', {
+        method: 'PUT',
+        body: JSON.stringify({
+          name: savedDoc,
+          content: sentContent,
+          expectedVersion: expectedVer,
+          summary: sentSummary || 'Edited via Operator Console'
+        })
+      });
+      if (swGen !== channelSwitchGen
+        || currentChannel !== savedChannel
+        || currentDoc !== savedDoc
+        || loadedDocChannel !== savedChannel
+        || loadedDocName !== savedDoc
+        || loadedDocBindingId !== savedBindingId) {
+        return;
+      }
+      const ackVersion = (savedSummary && Number(savedSummary.version) > 0)
+        ? Number(savedSummary.version)
+        : (typeof expectedVer === 'number' && expectedVer >= 0 ? expectedVer + 1 : currentDocVersion);
+      const currentVal = editorEl ? editorEl.value : sentContent;
+      const hasNewerEdits = (editGeneration !== savedEditGen) || (currentVal !== sentContent);
+
+      loadedDocContent = sentContent;
+      currentDocVersion = ackVersion;
+      remoteDocVersion = Math.max(Number(remoteDocVersion) || 0, ackVersion);
+      remoteDocDeleted = false;
+      if (summaryEl && summaryEl.value === sentSummary) {
+        summaryEl.value = '';
+      }
+      if (byId('docMeta') && savedSummary && savedSummary.version) {
+        byId('docMeta').textContent = formatDocMetaLine(savedDoc, savedSummary, null);
+      }
+
+      if (hasNewerEdits) {
+        editorDirty = currentVal !== loadedDocContent;
+        if (docViewMode === 'preview') {
+          renderActiveDocPreview(currentVal);
+        }
+      } else {
+        editorDirty = false;
+        renderActiveDocPreview(loadedDocContent);
+        if (snapshotLoaded) {
+          loadDocRevisions(savedChannel, savedDoc, loadedDocLoadSeq);
+        }
+      }
+      updateDraftControls();
+      if (snapshotLoaded) {
+        await refreshChannelDocsQuietly();
+      }
+    } catch (err) {
+      if (swGen !== channelSwitchGen
+        || currentChannel !== savedChannel
+        || currentDoc !== savedDoc
+        || loadedDocChannel !== savedChannel
+        || loadedDocName !== savedDoc
+        || loadedDocBindingId !== savedBindingId) {
+        return;
+      }
+      showInlineError('docSaveErr', 'Save failed: ' + (err && err.message ? err.message : 'conflict'));
+      if (snapshotLoaded) {
+        await refreshChannelDocsQuietly();
+      }
+    } finally {
+      docSaveInFlight = false;
+      updateDraftControls();
+    }
+  }
+
+  // ── Locks Drawer: Live Countdown + Degraded Note Backoff (X-4, X-5, Y-2) ──
+
+  function scheduleNextLocksPoll(delayMs) {
+    if (locksPollTimer !== null) clearTimeout(locksPollTimer);
+    locksPollTimer = setTimeout(runLocksPollTick, delayMs);
+  }
+
+  function triggerImmediateLocksRefresh() {
+    if (document.hidden || !currentChannel) return;
+    scheduleNextLocksPoll(60);
+  }
+
+  async function runLocksPollTick() {
+    locksPollTimer = null;
+    if (document.hidden || !currentChannel || !snapshotLoaded) {
+      scheduleNextLocksPoll(3000);
+      return;
+    }
+    const selGen = currentSelectionGen;
+    const chName = currentChannel;
+    try {
+      const listing = await api('/api/channels/' + encodeURIComponent(chName) + '/locks');
+      if (selGen !== currentSelectionGen || currentChannel !== chName) {
+        if (locksPollTimer === null) {
+          scheduleNextLocksPoll(250);
+        }
+        return;
+      }
+      const note = (listing && typeof listing.note === 'string') ? listing.note.trim() : '';
+      const locks = Array.isArray(listing.locks) ? listing.locks : [];
+
+      if (note) {
+        locksCountdownsFrozen = true;
+        setBannerText('locksNoteBanner', note);
+        reconcileLockCardsDom(locks);
+        updateTabCounters(locks.length);
+        const delay = computeNextBackoffMs(locksFailureStreak);
+        locksFailureStreak++;
+        scheduleNextLocksPoll(delay);
+      } else {
+        locksFailureStreak = 0;
+        locksCountdownsFrozen = false;
+        locksServerAnchorMs = Date.parse(listing.serverTime || '') || Date.now();
+        locksClientAnchorMs = Date.now();
+        setBannerText('locksNoteBanner', null);
+        reconcileLockCardsDom(locks);
+        updateTabCounters(locks.length);
+        scheduleNextLocksPoll(3000);
+      }
+    } catch (err) {
+      if (selGen !== currentSelectionGen || currentChannel !== chName) {
+        if (locksPollTimer === null) {
+          scheduleNextLocksPoll(250);
+        }
+        return;
+      }
+      locksCountdownsFrozen = true;
+      setBannerText('locksNoteBanner', 'Unable to refresh locks (' + (err && err.message ? err.message : 'offline') + ') — countdowns paused');
+      const delay = computeNextBackoffMs(locksFailureStreak);
+      locksFailureStreak++;
+      scheduleNextLocksPoll(delay);
+    }
+  }
+
+  function reconcileLockCardsDom(locks) {
+    const list = byId('lockList');
+    if (!list) return;
+    const seenKeys = new Set(locks.map(l => l.lockKey));
+    for (const [k, refs] of Array.from(lockCards.entries())) {
+      if (!seenKeys.has(k)) {
+        refs.root.remove();
+        lockCards.delete(k);
+      }
+    }
+    if (!locks.length) {
+      if (!list.querySelector('.empty-locks')) {
+        list.appendChild(makeEl('div', 'muted empty-locks', 'No advisory locks held.'));
+      }
+      return;
+    }
+    const empty = list.querySelector('.empty-locks');
+    if (empty) empty.remove();
+
+    const spoke = isSpokeMode();
+    for (const l of locks) {
+      let refs = lockCards.get(l.lockKey);
+      if (!refs) {
+        refs = createLockCardShell(l.lockKey);
+        lockCards.set(l.lockKey, refs);
+        list.appendChild(refs.root);
+      }
+      refs.baseRemainingSec = Math.max(0, Number(l.remainingSeconds) || 0);
+      refs.ownerAgentId = l.ownerAgentId || '';
+      refs.holderSpan.textContent = 'held by ' + (l.ownerAgentId || '?') + (l.ownerNodeId ? (' @ ' + l.ownerNodeId) : '');
+      refs.purposeLine.textContent = l.purpose ? ('Purpose: ' + l.purpose) : 'No purpose specified';
+      refs.countdownLine.textContent = formatLockCountdownText(refs.baseRemainingSec);
+      if (Array.isArray(l.waiters) && l.waiters.length > 0) {
+        refs.waitersLine.textContent = 'Waiting: ' + l.waiters.join(', ');
+        refs.waitersLine.style.display = 'block';
+      } else {
+        refs.waitersLine.style.display = 'none';
+      }
+      const canMutateCh = canMutateActiveChannel();
+      refs.forceBtn.disabled = !canMutateCh;
+      refs.forceBtn.title = spoke ? SPOKE_READONLY_TOOLTIP : 'Force-release lock with recorded reason';
+    }
+  }
+
+  function formatLockCountdownText(remSec) {
+    const s = Math.max(0, Math.floor(remSec));
+    const mins = Math.floor(s / 60);
+    const secs = s % 60;
+    const label = mins > 0 ? (mins + 'm ' + secs + 's') : (secs + 's');
+    return (locksCountdownsFrozen ? 'Remaining (paused): ' : 'Remaining: ') + label;
+  }
+
+  function createLockCardShell(lockKey) {
+    const root = makeEl('div', 'card');
+    const top = makeEl('div', 'row');
+    const left = makeEl('div');
+    left.appendChild(makeEl('strong', null, lockKey));
+    left.appendChild(document.createTextNode(' '));
+    const holderSpan = makeEl('span', 'muted');
+    left.appendChild(holderSpan);
+
+    const forceBtn = makeEl('button', 'danger-btn', 'Force Release');
+    forceBtn.type = 'button';
+    const refs = { root, holderSpan, purposeLine: makeEl('div', 'muted'), countdownLine: makeEl('div', 'muted'), waitersLine: makeEl('div', 'muted'), forceBtn, baseRemainingSec: 0, ownerAgentId: '' };
+    forceBtn.addEventListener('click', () => openForceReleaseModal(lockKey, refs.ownerAgentId));
+    top.append(left, forceBtn);
+    refs.waitersLine.style.display = 'none';
+    root.append(top, refs.purposeLine, refs.countdownLine, refs.waitersLine);
+    return refs;
+  }
+
+  function tickLockCountdowns() {
+    if (locksCountdownsFrozen || !lockCards.size) return;
+    const elapsedSec = Math.max(0, Math.floor((Date.now() - locksClientAnchorMs) / 1000));
+    for (const refs of lockCards.values()) {
+      const rem = Math.max(0, refs.baseRemainingSec - elapsedSec);
+      refs.countdownLine.textContent = formatLockCountdownText(rem);
+    }
+  }
+
+  // ── Form-Free Modals, Composers & Operator Actions ──
+
+  function showInlineError(id, msg) {
+    const el = byId(id);
+    if (!el) return;
+    if (msg) {
+      el.textContent = msg;
+      el.style.display = 'block';
+    } else {
+      el.textContent = '';
+      el.style.display = 'none';
+    }
+  }
+
+  function openNewChannelModal() {
+    if (isSpokeMode()) return;
+    const dlg = byId('newChannelDialog');
+    if (!dlg) return;
+    byId('newChNameInput').value = '';
+    byId('newChDescInput').value = '';
+    byId('newChPlanInput').value = '';
+    showInlineError('newChErr', null);
+    dlg.showModal();
+    byId('newChNameInput').focus();
+  }
+
+  async function submitNewChannelModal() {
+    const name = byId('newChNameInput').value.trim();
+    const description = byId('newChDescInput').value.trim();
+    const initialPlan = byId('newChPlanInput').value;
+    if (!name) {
+      showInlineError('newChErr', 'Channel name is required.');
+      return;
+    }
+    showInlineError('newChErr', null);
+    try {
+      const created = await api('/api/channels', {
+        method: 'POST',
+        body: JSON.stringify({ channel: name, description, initialPlan: initialPlan || undefined })
+      });
+      byId('newChannelDialog').close();
+      await loadChannels();
+      await selectChannel(created.name || name.toLowerCase(), false);
+    } catch (err) {
+      showInlineError('newChErr', err && err.message ? err.message : 'Failed to create channel');
+    }
+  }
+
+  function openForceReleaseModal(lockKey, ownerAgentId) {
+    if (!canMutateActiveChannel() || !lockKey) return;
+    pendingForceReleaseKey = lockKey;
+    pendingForceReleaseChannel = currentChannel;
+    byId('forceReleasePromptText').textContent = 'Take advisory lock "' + lockKey + '" from ' + (ownerAgentId || 'holder') + ' on #' + currentChannel + '?';
+    byId('forceReleaseReasonInput').value = '';
+    byId('forceReleaseCharCount').textContent = '0 / 500';
+    showInlineError('forceReleaseErr', null);
+    byId('forceReleaseDialog').showModal();
+    byId('forceReleaseReasonInput').focus();
+  }
+
+  async function submitForceReleaseModal() {
+    if (!canMutateActiveChannel() || !pendingForceReleaseKey || pendingForceReleaseChannel !== currentChannel) return;
+    const reason = byId('forceReleaseReasonInput').value.trim();
+    if (!reason) {
+      showInlineError('forceReleaseErr', 'A reason is required to force-release a lock.');
+      return;
+    }
+    showInlineError('forceReleaseErr', null);
+    const selGen = currentSelectionGen;
+    const chName = currentChannel;
+    const lockKey = pendingForceReleaseKey;
+    try {
+      await api('/api/channels/' + encodeURIComponent(chName) + '/locks/force-release', {
+        method: 'POST',
+        body: JSON.stringify({ lockKey, reason })
+      });
+      if (selGen === currentSelectionGen && currentChannel === chName) {
+        byId('forceReleaseDialog').close();
+        pendingForceReleaseKey = null;
+        pendingForceReleaseChannel = null;
+        triggerImmediateLocksRefresh();
+      }
+    } catch (err) {
+      if (selGen === currentSelectionGen && currentChannel === chName) {
+        showInlineError('forceReleaseErr', err && err.message ? err.message : 'Failed to release lock');
+      }
+    }
+  }
+
+  async function makeCoord(agentId) {
+    if (!canMutateActiveChannel() || !agentId) return;
+    const selGen = currentSelectionGen;
+    const chName = currentChannel;
+    try {
+      await api('/api/channels/' + encodeURIComponent(chName) + '/coordinator', {
+        method: 'POST',
+        body: JSON.stringify({ agentId, reason: 'Assigned by operator via web console' })
+      });
+      if (selGen === currentSelectionGen && currentChannel === chName) {
+        if (byId('coordHeaderPill')) byId('coordHeaderPill').textContent = 'Coordinator: ' + agentId;
+        triggerImmediateRosterRefresh();
+      }
+    } catch (err) {
+      if (selGen === currentSelectionGen && currentChannel === chName) {
+        setBannerText('agentsLivenessBanner', err && err.message ? err.message : 'Failed to set coordinator');
+      }
+    }
+  }
+
+  async function resetMemberSession(agentId) {
+    if (!canMutateActiveChannel() || !agentId) return;
+    const selGen = currentSelectionGen;
+    const chName = currentChannel;
+    try {
+      await api('/api/channels/' + encodeURIComponent(chName) + '/members/' + encodeURIComponent(agentId) + '/reset-session', {
+        method: 'POST',
+        body: JSON.stringify({ reason: 'Reset by operator via web console' })
+      });
+      if (selGen === currentSelectionGen && currentChannel === chName) {
+        triggerImmediateRosterRefresh();
+      }
+    } catch (err) {
+      if (selGen === currentSelectionGen && currentChannel === chName) {
+        setBannerText('agentsLivenessBanner', err && err.message ? err.message : 'Failed to unlock reconnect');
+      }
+    }
+  }
+
+  async function sendMainChannelMsg() {
+    if (!canMutateActiveChannel() || mainSendInFlight) return;
+    const bodyEl = byId('msgBody');
+    const subjEl = byId('msgSubject');
+    const kindEl = byId('msgKind');
+    const rawBody = bodyEl ? bodyEl.value : '';
+    const body = rawBody.trim();
+    if (!body) return;
+    const rawSubj = subjEl ? subjEl.value : '';
+    const kindVal = (kindEl && kindEl.value) ? kindEl.value : 'DIRECTIVE';
+
+    showInlineError('mainComposerErr', null);
+    const swGen = channelSwitchGen;
+    const chName = currentChannel;
+    const draftGen = mainDraftGen;
+
+    mainSendInFlight = true;
+    updateMutationControlsForMode();
+    try {
+      const ev = await api('/api/channels/' + encodeURIComponent(chName) + '/messages', {
+        method: 'POST',
+        body: JSON.stringify({
+          kind: kindVal,
+          subject: rawSubj,
+          body
+        })
+      });
+      if (swGen === channelSwitchGen && currentChannel === chName) {
+        const unchangedDraft = draftGen === mainDraftGen
+          && (!bodyEl || bodyEl.value === rawBody)
+          && (!subjEl || subjEl.value === rawSubj);
+        if (unchangedDraft) {
+          if (bodyEl) bodyEl.value = '';
+          if (subjEl) subjEl.value = '';
+          mainDraftGen++;
+        }
+        if (snapshotLoaded) {
+          mergeEventIntoChannelState(ev);
+          renderTimeline(false);
+          scrollToTimelineBottom();
+        }
+      }
+    } catch (err) {
+      const unchangedDraft = draftGen === mainDraftGen
+        && (!bodyEl || bodyEl.value === rawBody)
+        && (!subjEl || subjEl.value === rawSubj);
+      if (swGen === channelSwitchGen && currentChannel === chName && unchangedDraft) {
+        showInlineError('mainComposerErr', err && err.message ? err.message : 'Failed to send message');
+      }
+    } finally {
+      mainSendInFlight = false;
+      updateMutationControlsForMode();
+    }
+  }
+
+  function renderQuickMentionChips() {
+    for (const containerId of ['mainMentionChips', 'threadMentionChips']) {
+      const box = byId(containerId);
+      if (!box) continue;
+      box.replaceChildren();
+      const targets = ['@coordinator', '@all'];
+      for (const id of knownMembersLower.values()) {
+        if (targets.length >= 6) break;
+        targets.push('@' + id);
+      }
+      const targetTextareaId = containerId === 'threadMentionChips' ? 'threadMsgBody' : 'msgBody';
+      for (const t of targets) {
+        const chip = makeEl('button', 'quick-chip', t);
+        chip.type = 'button';
+        chip.addEventListener('click', () => insertTextAtCursor(byId(targetTextareaId), t + ' '));
+        box.appendChild(chip);
+      }
+    }
+  }
+
+  function insertMentionIntoActiveComposer(agentId) {
+    const targetId = (activeDrawerTab === 'thread' && openThreadSeq !== null) ? 'threadMsgBody' : 'msgBody';
+    insertTextAtCursor(byId(targetId), '@' + agentId + ' ');
+  }
+
+  function insertTextAtCursor(textarea, snippet) {
+    if (!textarea) return;
+    const start = textarea.selectionStart || 0;
+    const end = textarea.selectionEnd || 0;
+    const val = textarea.value || '';
+    textarea.value = val.slice(0, start) + snippet + val.slice(end);
+    const nextPos = start + snippet.length;
+    textarea.focus();
+    if (typeof textarea.setSelectionRange === 'function') {
+      textarea.setSelectionRange(nextPos, nextPos);
+    }
+    if (textarea.id === 'threadMsgBody') threadDraftGen++;
+    if (textarea.id === 'msgBody') mainDraftGen++;
+  }
+
+  function activateDrawerTab(tabName) {
+    activeDrawerTab = tabName;
+    if (drawerCollapsed) {
+      drawerCollapsed = false;
+      if (byId('gridBody')) byId('gridBody').classList.remove('drawer-collapsed');
+    }
+    const map = { thread: 'paneThread', agents: 'paneAgents', docs: 'paneDocs', locks: 'paneLocks' };
+    for (const [k, paneId] of Object.entries(map)) {
+      const p = byId(paneId);
+      if (p) p.classList.toggle('active', k === tabName);
+    }
+    for (const btn of document.querySelectorAll('.drawer-tab')) {
+      btn.classList.toggle('active', btn.dataset.tab === tabName);
+    }
+    const titles = {
+      thread: openThreadSeq !== null ? ('Thread · #' + openThreadSeq) : 'Thread',
+      agents: 'Agents & Liveness',
+      docs: 'Docs & Reviews',
+      locks: 'Advisory Locks'
+    };
+    if (byId('drawerHeaderTitle')) byId('drawerHeaderTitle').textContent = titles[tabName] || 'Workspace';
+    if (tabName === 'thread') renderOpenThreadDrawer();
+    if (tabName === 'locks') triggerImmediateLocksRefresh();
+  }
+
+  function updateTabCounters(explicitLockCount) {
+    const chStats = currentChannel ? globalAgentsByChannel.get(currentChannel) : null;
+    const totalMembers = chStats ? chStats.total : staticMembersById.size;
+    const onlineMembers = chStats ? chStats.online : totalMembers;
+    if (byId('tabBtnAgents')) byId('tabBtnAgents').textContent = 'Agents (' + onlineMembers + '/' + totalMembers + ')';
+    if (byId('tabBtnDocs')) byId('tabBtnDocs').textContent = 'Docs (' + currentDocuments.length + ')';
+    const lCount = typeof explicitLockCount === 'number' ? explicitLockCount : lockCards.size;
+    if (byId('tabBtnLocks')) byId('tabBtnLocks').textContent = 'Locks (' + lCount + ')';
+  }
+
+  function updateMutationControlsForMode() {
+    const spoke = isSpokeMode();
+    const canMutateCh = canMutateActiveChannel();
+    const newChBtn = byId('newChannelBtn');
+    if (newChBtn) {
+      newChBtn.disabled = spoke;
+      newChBtn.title = spoke ? SPOKE_READONLY_TOOLTIP : '';
+    }
+    const assignBtn = byId('assignCoordBtn');
+    if (assignBtn) {
+      assignBtn.disabled = !canMutateCh;
+      assignBtn.title = spoke ? SPOKE_READONLY_TOOLTIP : '';
+    }
+    const mainSend = byId('sendMsgBtn');
+    if (mainSend) {
+      mainSend.disabled = !canMutateCh || mainSendInFlight;
+      mainSend.title = spoke ? SPOKE_READONLY_TOOLTIP : '';
+    }
+    const threadSend = byId('sendThreadMsgBtn');
+    if (threadSend) {
+      threadSend.disabled = !canMutateCh || threadSendInFlight;
+      threadSend.title = spoke ? SPOKE_READONLY_TOOLTIP : '';
+    }
+    for (const id of ['msgBody', 'msgSubject', 'msgKind', 'threadMsgBody', 'threadBroadcastChk', 'preassignInput']) {
+      const el = byId(id);
+      if (el) {
+        el.disabled = !canMutateCh;
+        if (spoke) el.title = SPOKE_READONLY_TOOLTIP;
+        else el.title = '';
+      }
+    }
+    reconcileMemberCardsDom();
+    for (const refs of lockCards.values()) {
+      refs.forceBtn.disabled = !canMutateCh;
+      refs.forceBtn.title = spoke ? SPOKE_READONLY_TOOLTIP : 'Force-release lock with recorded reason';
+    }
+    updateDraftControls();
+  }
+
+  function bindUiEvents() {
+    if (byId('mcpEndpointLabel')) byId('mcpEndpointLabel').textContent = window.location.origin + '/mcp';
+    byId('newChannelBtn')?.addEventListener('click', openNewChannelModal);
+    byId('newChCancelBtn')?.addEventListener('click', () => byId('newChannelDialog').close());
+    byId('newChCreateBtn')?.addEventListener('click', submitNewChannelModal);
+
+    byId('forceReleaseCancelBtn')?.addEventListener('click', () => byId('forceReleaseDialog').close());
+    byId('forceReleaseConfirmBtn')?.addEventListener('click', submitForceReleaseModal);
+    byId('forceReleaseReasonInput')?.addEventListener('input', (e) => {
+      const len = (e.target.value || '').length;
+      if (byId('forceReleaseCharCount')) byId('forceReleaseCharCount').textContent = len + ' / 500';
+    });
+
+    byId('confirmDialogCancelBtn')?.addEventListener('click', () => {
+      byId('confirmActionDialog').close();
+      if (confirmDialogResolver) { const r = confirmDialogResolver; confirmDialogResolver = null; r(false); }
+    });
+    byId('confirmDialogOkBtn')?.addEventListener('click', () => {
+      byId('confirmActionDialog').close();
+      if (confirmDialogResolver) { const r = confirmDialogResolver; confirmDialogResolver = null; r(true); }
+    });
+
+    byId('assignCoordBtn')?.addEventListener('click', async () => {
+      const val = byId('preassignInput').value.trim();
+      if (!val) return;
+      await makeCoord(val);
+      byId('preassignInput').value = '';
+    });
+
+    byId('sendMsgBtn')?.addEventListener('click', sendMainChannelMsg);
+    byId('msgBody')?.addEventListener('input', () => { mainDraftGen++; });
+    byId('msgSubject')?.addEventListener('input', () => { mainDraftGen++; });
+    byId('msgKind')?.addEventListener('change', () => { mainDraftGen++; });
+    byId('msgBody')?.addEventListener('keydown', (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+        e.preventDefault();
+        sendMainChannelMsg();
+      }
+    });
+
+    byId('sendThreadMsgBtn')?.addEventListener('click', submitThreadReply);
+    byId('threadMsgBody')?.addEventListener('input', () => { threadDraftGen++; });
+    byId('threadBroadcastChk')?.addEventListener('change', () => { threadDraftGen++; });
+    byId('threadMsgBody')?.addEventListener('keydown', (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+        e.preventDefault();
+        submitThreadReply();
+      }
+    });
+    byId('threadTargetResetBtn')?.addEventListener('click', resetComposerTarget);
+    byId('threadKindPills')?.addEventListener('click', (e) => {
+      const btn = e.target.closest('.kind-pill');
+      if (!btn) return;
+      threadDraftGen++;
+      setThreadKindSelection(btn.dataset.kind);
+    });
+
+    byId('saveDocBtn')?.addEventListener('click', saveDoc);
+    byId('discardDraftBtn')?.addEventListener('click', () => {
+      if (remoteDocDeleted && currentDoc !== 'PLAN.md') {
+        editorDirty = false;
+        remoteDocDeleted = false;
+        openDoc('PLAN.md', true, null, { explicitDiscard: true });
+      } else if (currentDoc) {
+        openDoc(currentDoc, true, null, { explicitDiscard: true });
+      }
+    });
+    byId('docEditor')?.addEventListener('input', () => {
+      editGeneration++;
+      editorDirty = remoteDocDeleted || byId('docEditor').value !== loadedDocContent;
+      updateDraftControls();
+    });
+    byId('docModePreviewBtn')?.addEventListener('click', () => setDocViewMode('preview'));
+    byId('docModeEditBtn')?.addEventListener('click', () => setDocViewMode('edit'));
+    byId('docRevisionSelect')?.addEventListener('change', (e) => {
+      const val = e.target.value;
+      if (!currentDoc) return;
+      if (!val) openDoc(currentDoc, false, null);
+      else openDoc(currentDoc, false, Number(val));
+    });
+    byId('backToLatestRevBtn')?.addEventListener('click', () => {
+      if (byId('docRevisionSelect')) byId('docRevisionSelect').value = '';
+      if (currentDoc) openDoc(currentDoc, false, null);
+    });
+
+    byId('retryCatchUpBtn')?.addEventListener('click', () => reconcileCatchUp(currentSelectionGen, currentSseGen));
+    byId('reloadChannelBtn')?.addEventListener('click', () => { if (currentChannel) selectChannel(currentChannel, true); });
+    byId('retrySnapshotBtn')?.addEventListener('click', () => { if (currentChannel) selectChannel(currentChannel, true); });
+    byId('jumpNewMessagesBtn')?.addEventListener('click', scrollToTimelineBottom);
+    byId('eventFeed')?.addEventListener('scroll', () => {
+      if (isTimelineNearBottom() && unseenWhileScrolledUp > 0) {
+        unseenWhileScrolledUp = 0;
+        updateJumpPill();
+      }
+    });
+
+    byId('searchFilterInput')?.addEventListener('input', (e) => {
+      activeSearchQuery = (e.target.value || '').trim();
+      renderTimeline(true);
+    });
+    byId('kindFilterBar')?.addEventListener('click', (e) => {
+      const btn = e.target.closest('.chip-btn');
+      if (!btn) return;
+      activeFilterChip = btn.dataset.filter || 'ALL';
+      for (const b of byId('kindFilterBar').querySelectorAll('.chip-btn')) {
+        b.classList.toggle('active', b === btn);
+      }
+      renderTimeline(true);
+    });
+
+    for (const btn of document.querySelectorAll('.drawer-tab')) {
+      btn.addEventListener('click', () => activateDrawerTab(btn.dataset.tab));
+    }
+    const toggleDrawer = () => {
+      drawerCollapsed = !drawerCollapsed;
+      byId('gridBody')?.classList.toggle('drawer-collapsed', drawerCollapsed);
+    };
+    byId('toggleDrawerBtn')?.addEventListener('click', toggleDrawer);
+    byId('closeDrawerBtn')?.addEventListener('click', () => {
+      drawerCollapsed = true;
+      byId('gridBody')?.classList.add('drawer-collapsed');
+    });
+    byId('toggleSidebarBtn')?.addEventListener('click', () => {
+      byId('gridBody')?.classList.toggle('sidebar-hidden');
+    });
+
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden) {
+        agentsFailureStreak = 0;
+        locksFailureStreak = 0;
+        triggerImmediateRosterRefresh();
+        if (activeDrawerTab === 'locks') triggerImmediateLocksRefresh();
+        scheduleCoalescedCheckpoint();
+      }
+    });
+  }
+
+  function boot() {
+    bindUiEvents();
+    const es = new EventSource('/api/events/stream');
+    es.onopen = handleSseOpen;
+    es.onerror = handleSseError;
+    es.addEventListener('tigerteam', (e) => {
+      try {
+        handleLiveEvent(JSON.parse(e.data));
+      } catch (_err) {
+        // Ignore malformed frame
+      }
+    });
+    loadChannels();
+    scheduleNextAgentsPoll(3000);
+    scheduleNextLocksPoll(3000);
+    setInterval(tickLockCountdowns, 1000);
+    setInterval(() => {
+      for (const el of document.querySelectorAll('.rel-ts')) {
+        if (el.dataset.ts) el.textContent = formatRelativeAge(el.dataset.ts);
+      }
+    }, 30000);
+  }
+
+  if (globalThis.__TT_TEST_HOOK__) {
+    globalThis.__TT_CONSOLE_EXPORT__ = {
+      renderMarkdown,
+      renderCachedEventMarkdown,
+      renderActiveDocPreview,
+      bumpRenderContextIfChanged,
+      isLoopbackHttpUrl,
+      computeNextBackoffMs,
+      eventThreadSeq,
+      eventReplyToSeq,
+      isBroadcastReply,
+      mergeServerThreadMeta,
+      getDisplayedReplyCount,
+      selectChannel,
+      loadEarlierHistory,
+      reconcileCatchUp,
+      handleSseOpen,
+      handleSseError,
+      handleLiveEvent,
+      openThreadDrawer,
+      loadMoreThreadReplies,
+      clickPermissionAction,
+      resetComposerTarget,
+      submitThreadReply,
+      setThreadKindSelection,
+      requestOpenDoc,
+      openDoc,
+      saveDoc,
+      setDocViewMode,
+      sendMainChannelMsg,
+      makeCoord,
+      resetMemberSession,
+      openForceReleaseModal,
+      submitForceReleaseModal,
+      runLocksPollTick,
+      bindUiEvents,
+      getState: () => ({
+        currentChannel,
+        currentSelectionGen,
+        currentSseGen,
+        activeCatchUpId,
+        snapshotLoaded,
+        snapshotFailed,
+        sseOpen,
+        catchUpInFlight,
+        catchUpIncomplete,
+        verifiedCursorSeq,
+        verifiedChannelSeq,
+        maxSeenLiveSeq,
+        unverifiedLiveCount,
+        historyHasMoreBefore,
+        historyLoadingBefore,
+        historyBoundarySeq,
+        historyBoundaryChannelSeq,
+        historyLoadGen,
+        eventsBySeq,
+        threadsByRootSeq,
+        openThreadSeq,
+        openThreadRepliesBySeq,
+        openThreadNotifyPreview,
+        drawerPagedCursorSeq,
+        drawerHasMoreReplies,
+        threadLoadGen,
+        threadDraftGen,
+        threadSelectedKind,
+        composerTargetSeq,
+        composerTargetMeta,
+        threadSendInFlight,
+        currentDoc,
+        currentDocVersion,
+        loadedDocChannel,
+        loadedDocName,
+        loadedDocContent,
+        docLoading,
+        docLoadFailed,
+        docSaveInFlight,
+        editorDirty,
+        editGeneration,
+        remoteDocVersion,
+        remoteDocDeleted,
+        viewingHistoricalVersion,
+        mainDraftGen,
+        mainSendInFlight,
+        lockCardsSize: lockCards.size,
+        hasLocksPollTimer: locksPollTimer !== null,
+        docPreviewCacheSize: docPreviewCache.size,
+        messageRenderCacheSize: messageRenderCache.size
+      }),
+      setClusterModeForTest: (mode) => {
+        clusterStatus.mode = mode;
+        updateMutationControlsForMode();
+      }
+    };
+  }
+
+  if (!globalThis.__TT_SKIP_AUTO_BOOT__) {
+    boot();
+  }
+})();
+</script>
+</body>
+</html>
