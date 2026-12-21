@@ -71,7 +71,7 @@ Windows code signing uses a Certum certificate through **SimplySign Desktop**, w
 
 ## MCP Bundles (`.mcpb`)
 
-Pushing a `v<version>` tag builds and attaches per-platform bundles (`macos-aarch64.mcpb`, `windows-x86_64.mcpb`) plus `tigerteam-mcp-server-<version>-universal.mcpb` (macOS Apple Silicon, Windows x86_64, and Linux x86_64 under a single `< 50 MB` bundle using `platform_overrides`).
+Pushing a `v<version>` tag builds and attaches per-platform bundles (`macos-aarch64.mcpb`, `windows-x86_64.mcpb`) plus `tigerteam-mcp-server-<version>-universal.mcpb` (macOS Apple Silicon and Windows x86_64 in a single `< 50 MB` bundle using `platform_overrides`; Linux users take the standalone `linux-x86_64` or `linux-aarch64` binary).
 
 - Per-platform bundle script: [`mcpb/pack.sh`](../mcpb/pack.sh)
 - Universal bundle script (run on Linux/macOS to preserve Unix executable bits): [`mcpb/pack-universal.sh`](../mcpb/pack-universal.sh)

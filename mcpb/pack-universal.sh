@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
-# Pack the universal MCP Bundle: the macOS, Windows, and Linux x86_64 native binaries in one .mcpb,
-# with platform_overrides choosing the right one at launch.
+# Pack the universal MCP Bundle: the macOS and Windows native binaries in one .mcpb (~37 MB,
+# well under the 50 MB ceiling), with platform_overrides choosing the right one at launch.
+# Linux users take the standalone linux-x86_64 or linux-aarch64 binary from the release.
 #
 #   mcpb/pack-universal.sh <version> <binaries-dir> <output.mcpb>
 #
-# Run on Linux or macOS so Unix executable bits survive inside the zip.
+# Run on Linux or macOS so the macOS executable bit survives inside the zip.
 set -euo pipefail
 
 if [ $# -ne 3 ]; then
@@ -19,7 +20,7 @@ trap 'rm -rf "$STAGE"' EXIT
 mkdir -p "$STAGE/server"
 cp "$HERE/../docs/assets/tigerteam-mcp-icon.png" "$STAGE/icon.png"
 cp "$HERE/../LICENSE" "$STAGE/LICENSE"
-for suffix in linux-x86_64 macos-aarch64 windows-x86_64.exe; do
+for suffix in macos-aarch64 windows-x86_64.exe; do
 	name="tigerteam-mcp-server-${VERSION}-${suffix}"
 	if [ ! -f "$SRC/$name" ]; then
 		echo "missing binary: $SRC/$name" >&2
@@ -28,8 +29,6 @@ for suffix in linux-x86_64 macos-aarch64 windows-x86_64.exe; do
 	cp "$SRC/$name" "$STAGE/server/$name"
 	chmod +x "$STAGE/server/$name"
 done
-sed -e "s/__VERSION__/${VERSION}/g" "$HERE/linux-launcher.sh" > "$STAGE/server/tigerteam-mcp-server-${VERSION}-linux"
-chmod +x "$STAGE/server/tigerteam-mcp-server-${VERSION}-linux"
 sed -e "s/__VERSION__/${VERSION}/g" "$HERE/manifest-universal.json" > "$STAGE/manifest.json"
 
 npx -y @anthropic-ai/mcpb validate "$STAGE/manifest.json"

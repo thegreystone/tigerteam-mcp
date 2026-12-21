@@ -21,9 +21,9 @@
   "keywords": ["tigerteam", "collaboration", "multi-agent", "coordination", "channels", "mdns", "mcp"],
   "server": {
     "type": "binary",
-    "entry_point": "server/tigerteam-mcp-server-__VERSION__-linux",
+    "entry_point": "server/tigerteam-mcp-server-__VERSION__-macos-aarch64",
     "mcp_config": {
-      "command": "${__dirname}/server/tigerteam-mcp-server-__VERSION__-linux",
+      "command": "${__dirname}/server/tigerteam-mcp-server-__VERSION__-macos-aarch64",
       "args": [],
       "env": {
         "TIGERTEAM_DATA_DIR": "${user_config.data_dir}"
@@ -34,9 +34,6 @@
         },
         "win32": {
           "command": "${__dirname}/server/tigerteam-mcp-server-__VERSION__-windows-x86_64.exe"
-        },
-        "linux": {
-          "command": "${__dirname}/server/tigerteam-mcp-server-__VERSION__-linux"
         }
       }
     }
@@ -54,6 +51,6 @@
   },
   "compatibility": {
     "claude_desktop": ">=1.0.0",
-    "platforms": ["darwin", "win32", "linux"]
+    "platforms": ["darwin", "win32"]
   }
 }
