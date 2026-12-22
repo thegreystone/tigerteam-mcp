@@ -32,6 +32,7 @@ import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 import io.quarkiverse.mcp.server.McpConnection;
 import io.quarkiverse.mcp.server.TextContent;
+import io.quarkiverse.mcp.server.ToolCallException;
 import io.quarkiverse.mcp.server.ToolResponse;
 import io.quarkus.test.junit.QuarkusTest;
 import io.restassured.RestAssured;
@@ -40,8 +41,10 @@ import io.vertx.core.Vertx;
 import io.vertx.core.buffer.Buffer;
 import io.vertx.core.http.HttpServerOptions;
 import io.vertx.core.net.PfxOptions;
+import io.vertx.ext.web.Router;
 import jakarta.inject.Inject;
 import org.junit.jupiter.api.Test;
+import org.sqlite.JDBC;
 import se.hirt.mcp.tigerteam.TigerTeamMdnsService.AdvertisedHub;
 import se.hirt.mcp.tigerteam.TigerTeamMdnsService.DecodedMdnsPacket;
 import se.hirt.mcp.tigerteam.TigerTeamMdnsService.DiscoveredPeer;
@@ -57,28 +60,49 @@ import se.hirt.mcp.tigerteam.TigerTeamModel.ClusterSnapshot;
 import se.hirt.mcp.tigerteam.TigerTeamModel.DocumentSnapshot;
 import se.hirt.mcp.tigerteam.TigerTeamModel.EventType;
 import se.hirt.mcp.tigerteam.TigerTeamModel.HubHealth;
+import se.hirt.mcp.tigerteam.TigerTeamModel.LeaderAnnouncement;
 import se.hirt.mcp.tigerteam.TigerTeamModel.NodeHeartbeatRequest;
 import se.hirt.mcp.tigerteam.TigerTeamModel.NodeLeaseInfo;
 import se.hirt.mcp.tigerteam.TigerTeamModel.ReplicatedChannelDump;
 import se.hirt.mcp.tigerteam.TigerTeamModel.ReplicatedDocumentDump;
 import se.hirt.mcp.tigerteam.TigerTeamModel.ReplicatedRevisionDump;
+import se.hirt.mcp.tigerteam.TigerTeamModel.VoteRequest;
+import se.hirt.mcp.tigerteam.TigerTeamModel.VoteResponse;
+import se.hirt.mcp.tigerteam.TigerTeamStore.SnapshotImportOutcome;
 
 import java.lang.reflect.Proxy;
 import java.net.Inet4Address;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
+import java.net.http.HttpResponse;
+import java.nio.channels.FileChannel;
+import java.nio.channels.FileLock;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+import java.sql.Connection;
+import java.sql.Statement;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Properties;
 import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 @QuarkusTest
@@ -650,6 +674,1201 @@ class TigerTeamMdnsAndFailoverTest {
 		assertTrue(TigerTeamMdnsService.isVirtualInterfaceName("eth5", "vEthernet (WSL)"));
 		for (String real : List.of("enp2s0f0", "eth0", "eno1", "wlan0", "en0")) {
 			assertFalse(TigerTeamMdnsService.isVirtualInterfaceName(real, real), "Expected physical: " + real);
+		}
+	}
+
+	@Test
+	void interruptedSpokeBetweenLeaderAttachAndSnapshotSyncCannotWinOnUnimportedEpochWhileRestartedHubRecovers()
+			throws Exception {
+		Path tempBase = Path.of("target", "test-data");
+		Files.createDirectories(tempBase);
+		Path tempDir = Files.createTempDirectory(tempBase, "p12-failover-");
+		String secret = "p1-2-interrupted-sync-secret";
+		Path hubDir = tempDir.resolve("hub/.tigerteam-mcp");
+		Path spokeADir = tempDir.resolve("spoke-a/.tigerteam-mcp");
+		Path spokeBDir = tempDir.resolve("spoke-b/.tigerteam-mcp");
+		Files.createDirectories(hubDir);
+		Files.createDirectories(spokeADir);
+		Files.createDirectories(spokeBDir);
+
+		// 1. Seed initial Hub at epoch 5 and sync two non-empty Spoke replicas (spokeA and spokeB) at (epoch=5, seq=s1Seq)
+		int hubPort;
+		int spokeAPort;
+		int spokeBPort;
+		long s1Seq;
+		long s2Seq;
+		String clusterId;
+		try (TestClusterNode hub1 = startTestClusterNode(hubDir, null, secret, true, 0, 5L);
+				TestClusterNode spokeA1 = startTestClusterNode(spokeADir, hub1.baseUrl, secret, true, 0, 0L);
+				TestClusterNode spokeB1 = startTestClusterNode(spokeBDir, hub1.baseUrl, secret, true, 0, 0L)) {
+			hubPort = hub1.port;
+			spokeAPort = spokeA1.port;
+			spokeBPort = spokeB1.port;
+			assertEquals(ClusterMode.HUB, hub1.nodeCluster.mode());
+			assertEquals(5L, hub1.nodeCluster.currentHealth().epoch());
+
+			hub1.nodeCluster.joinChannel("p12-ch", "coord", "Coord", "agy", "Gemini Carbon", "high", null, null, null,
+					null, null, null, "COORDINATOR", false, null, hub1.nodeCluster.nodeId(), false, null, null, null,
+					10);
+			s1Seq = hub1.nodeCluster.postMessage("p12-ch", "coord", "CHAT", null, "Committed at epoch 5", List.of())
+					.seq();
+			clusterId = hub1.nodeStore.clusterId();
+
+			spokeA1.nodeCluster.sendOrRecordHeartbeat();
+			spokeB1.nodeCluster.sendOrRecordHeartbeat();
+			assertEquals(3, hub1.nodeStore.listClusterVoters().size());
+
+			spokeA1.nodeCluster.syncSnapshotFromActiveHub();
+			spokeB1.nodeCluster.syncSnapshotFromActiveHub();
+			assertEquals(s1Seq, spokeA1.nodeStore.globalLastEventSeq());
+			assertEquals(5L, spokeA1.nodeStore.lastAuthoritativeEpoch());
+			assertTrue(spokeA1.nodeStore.readPersistedReplicaState().hasDurableVerifiedState());
+
+			// 2. Stop spokeA at (epoch=5, seq=s1Seq); advance Hub to epoch 6 and commit newer log entries synced to spokeB
+			spokeA1.close();
+			long ep6 = hub1.nodeStore.allocateNextHubEpoch(6L);
+			assertEquals(6L, ep6);
+			hub1.close();
+
+			try (TestClusterNode hub2 = startTestClusterNode(hubDir, null, secret, true, hubPort, 0L)) {
+				awaitMode(hub2.nodeCluster, ClusterMode.HUB, 5_000L);
+				long hub2Epoch = hub2.nodeCluster.currentHealth().epoch();
+				assertTrue(hub2Epoch >= 6L);
+				s2Seq = hub2.nodeCluster
+						.postMessage("p12-ch", "coord", "CHAT", null, "Committed after spokeA paused", List.of()).seq();
+				assertTrue(s2Seq > s1Seq);
+				spokeB1.nodeCluster.becomeSpoke(hub2.nodeCluster.nodeId(), hub2.baseUrl, hub2Epoch);
+				spokeB1.nodeCluster.syncSnapshotFromActiveHub();
+				assertEquals(s2Seq, spokeB1.nodeStore.globalLastEventSeq());
+				assertEquals(hub2Epoch, spokeB1.nodeStore.lastAuthoritativeEpoch());
+			}
+		}
+
+		// Determine spokeB's verified authoritative epoch (e.g. 7), and expose an even higher unimported leader epoch (observedEpoch = bEpoch + 2)
+		long spokeBVerifiedEpoch;
+		try (TestClusterNode inspectB = openStoreOnly(spokeBDir)) {
+			spokeBVerifiedEpoch = inspectB.nodeStore.lastAuthoritativeEpoch();
+		}
+		long unimportedObservedEpoch = spokeBVerifiedEpoch + 2L;
+
+		// 3. Mock a higher-epoch leader whose /health succeeds at unimportedObservedEpoch while /snapshot fails (HTTP 503),
+		// interrupting spokeA strictly between transitionToSpokeLocked and snapshot verification!
+		String now = Instant.now().toString();
+		io.vertx.core.http.HttpServer interruptedLeader = vertx
+				.createHttpServer(new HttpServerOptions().setHost("127.0.0.1").setPort(0)).requestHandler(req -> {
+					try {
+						switch (req.path()) {
+						case "/api/cluster/hello" -> {
+							String nonce = req.getHeader(TigerTeamTlsAndAuth.HEADER_HELLO_NONCE);
+							String proof = TigerTeamTlsAndAuth.computeHelloServerProof(secret,
+									TigerTeamTlsAndAuth.LOOPBACK_CHANNEL_BINDING, nonce != null ? nonce : "");
+							req.response().putHeader(TigerTeamTlsAndAuth.HEADER_SERVER_PROOF, proof)
+									.putHeader("Content-Type", "application/json").end("{\"ok\":true}");
+						}
+						case "/api/cluster/health" -> {
+							String url = "http://127.0.0.1:" + req.localAddress().port();
+							req.response().putHeader("Content-Type", "application/json")
+									.end(mapper.writeValueAsString(new HubHealth("ep-high-leader", ClusterMode.HUB,
+											unimportedObservedEpoch, s2Seq + 3L, url, url, "Linux", "x86_64",
+											"/tmp/high", now, clusterId, "ep-high-store", 2, 1)));
+						}
+						case "/api/cluster/snapshot" -> req.response().setStatusCode(503).end("snapshot interrupted");
+						case "/api/cluster/heartbeat", "/api/cluster/disconnect-node" ->
+							req.response().putHeader("Content-Type", "application/json").end("{\"ok\":true}");
+						case "/api/cluster/stream" -> req.response().setStatusCode(503).end();
+						default -> req.response().setStatusCode(404).end();
+						}
+					} catch (Exception e) {
+						req.response().setStatusCode(500).end();
+					}
+				});
+		interruptedLeader.listen().toCompletionStage().toCompletableFuture().get(5, TimeUnit.SECONDS);
+		String interruptedLeaderUrl = "http://127.0.0.1:" + interruptedLeader.actualPort();
+		try {
+			try (TestClusterNode spokeAAttaching = startTestClusterNode(spokeADir, null, secret, false, spokeAPort,
+					0L)) {
+				spokeAAttaching.nodeCluster.becomeSpoke("ep-high-leader", interruptedLeaderUrl,
+						unimportedObservedEpoch);
+				assertEquals(ClusterMode.SPOKE, spokeAAttaching.nodeCluster.mode());
+			}
+		} finally {
+			interruptedLeader.close().toCompletionStage().toCompletableFuture().get(2, TimeUnit.SECONDS);
+		}
+
+		// Verify spokeA's durable SQLite metadata kept election term & observed-leader floor (unimportedObservedEpoch)
+		// strictly distinct from verified log epoch (5)!
+		try (TestClusterNode inspectA = openStoreOnly(spokeADir)) {
+			TigerTeamStore.PersistedReplicaState st = inspectA.nodeStore.readPersistedReplicaState();
+			assertEquals(unimportedObservedEpoch, inspectA.nodeStore.currentPersistedEpoch(),
+					"Observed election term must persist so terms do not regress");
+			assertEquals(unimportedObservedEpoch, inspectA.nodeStore.lastObservedLeaderEpoch(),
+					"Observed leader floor must persist so intermediate stale epochs remain fenced");
+			assertEquals(5L, inspectA.nodeStore.verifiedLogEpoch(),
+					"Unimported leader epoch must NEVER advance verifiedLogEpoch");
+			assertEquals(5L, inspectA.nodeStore.lastAuthoritativeEpoch(),
+					"Unimported leader epoch must NEVER advance lastAuthoritativeEpoch");
+			assertEquals(unimportedObservedEpoch, st.pendingSyncEpoch());
+			assertFalse(st.hasDurableVerifiedState(),
+					"Replica interrupted before snapshot verification must NOT be marked durably verified");
+			assertFalse(st.isFreshUninitializedStore());
+		}
+
+		// 4. Restart spokeA while all peers are offline (initial boot election has no quorum) -> must stay fail-closed in SPOKE mode.
+		// Then bring peer voter spokeB online (with peerElectionRpcEnabled=false so spokeB is purely a voter) and trigger failover retries on spokeA!
+		try (TestClusterNode spokeARestarted = startTestClusterNode(spokeADir, null, secret, true, spokeAPort, 0L)) {
+			Thread.sleep(150);
+			assertEquals(ClusterMode.SPOKE, spokeARestarted.nodeCluster.mode(),
+					"Interrupted replica must remain SPOKE when initial boot cannot reach quorum");
+
+			try (TestClusterNode spokeBVoter = startTestClusterNode(spokeBDir, null, secret, false, spokeBPort, 0L)) {
+				assertEquals(ClusterMode.SPOKE, spokeBVoter.nodeCluster.mode());
+
+				// 4a. Intermediate-epoch fence check (5 < spokeBVerifiedEpoch < unimportedObservedEpoch):
+				// A stale snapshot or stale LeaderAnnouncement at spokeBVerifiedEpoch (> verifiedLogEpoch=5,
+				// < lastObservedLeaderEpoch=unimportedObservedEpoch) MUST be rejected without clearing pendingSyncEpoch!
+				assertTrue(spokeBVerifiedEpoch > 5L && spokeBVerifiedEpoch < unimportedObservedEpoch);
+				ClusterSnapshot intermediateStaleSnap = spokeBVoter.nodeStore.exportClusterSnapshot("stale-mid-hub",
+						spokeBVerifiedEpoch);
+				assertEquals(SnapshotImportOutcome.REJECTED_STALE,
+						spokeARestarted.nodeStore.importClusterSnapshotWithOutcome(intermediateStaleSnap),
+						"Snapshot below lastObservedLeaderEpoch must be rejected even when above verifiedLogEpoch");
+				assertEquals(unimportedObservedEpoch,
+						spokeARestarted.nodeStore.readPersistedReplicaState().pendingSyncEpoch(),
+						"Rejected intermediate snapshot must NOT clear pendingSyncEpoch");
+				assertEquals(5L, spokeARestarted.nodeStore.verifiedLogEpoch());
+				assertFalse(spokeARestarted.nodeStore.readPersistedReplicaState().hasDurableVerifiedState());
+
+				io.vertx.core.http.HttpServer staleMidLeader = vertx
+						.createHttpServer(new HttpServerOptions().setHost("127.0.0.1").setPort(0))
+						.requestHandler(req -> {
+							try {
+								if ("/api/cluster/hello".equals(req.path())) {
+									String nonce = req.getHeader(TigerTeamTlsAndAuth.HEADER_HELLO_NONCE);
+									String proof = TigerTeamTlsAndAuth.computeHelloServerProof(secret,
+											TigerTeamTlsAndAuth.LOOPBACK_CHANNEL_BINDING, nonce != null ? nonce : "");
+									req.response().putHeader(TigerTeamTlsAndAuth.HEADER_SERVER_PROOF, proof)
+											.putHeader("Content-Type", "application/json").end("{\"ok\":true}");
+								} else if ("/api/cluster/health".equals(req.path())) {
+									String url = "http://127.0.0.1:" + req.localAddress().port();
+									req.response().putHeader("Content-Type", "application/json")
+											.end(mapper.writeValueAsString(new HubHealth("stale-mid-hub",
+													ClusterMode.HUB, spokeBVerifiedEpoch, s2Seq, url, url, "Linux",
+													"x86_64", "/tmp/mid", now, clusterId, "stale-mid-store", 2, 1)));
+								} else {
+									req.response().setStatusCode(503).end();
+								}
+							} catch (Exception e) {
+								req.response().setStatusCode(500).end();
+							}
+						});
+				staleMidLeader.listen().toCompletionStage().toCompletableFuture().get(5, TimeUnit.SECONDS);
+				String staleMidUrl = "http://127.0.0.1:" + staleMidLeader.actualPort();
+				try {
+					LeaderAnnouncement staleAnn = new LeaderAnnouncement(clusterId, "stale-mid-hub", "stale-mid-store",
+							staleMidUrl, spokeBVerifiedEpoch);
+					HttpResponse<String> annResp = spokeBVoter.nodeCluster.sendClusterRequest(spokeARestarted.baseUrl,
+							"POST", "/api/cluster/announce-leader", mapper.writeValueAsBytes(staleAnn),
+							Duration.ofSeconds(2), HttpResponse.BodyHandlers.ofString(), null, 0L,
+							Map.of("Content-Type", "application/json"));
+					assertEquals(200, annResp.statusCode());
+					assertFalse(staleMidUrl.equals(spokeARestarted.nodeCluster.currentHealth().activeHubUrl()),
+							"Restarted replica must ignore LeaderAnnouncement below lastObservedLeaderEpoch");
+				} finally {
+					staleMidLeader.close().toCompletionStage().toCompletableFuture().get(2, TimeUnit.SECONDS);
+				}
+
+				// Health-check retry path on spokeA now that 2/3 nodes are online: spokeA must NOT win on unimportedObservedEpoch!
+				spokeARestarted.nodeCluster.triggerFailoverElection();
+				Thread.sleep(200);
+				assertEquals(ClusterMode.SPOKE, spokeARestarted.nodeCluster.mode(),
+						"Interrupted replica must NOT win election on retry after peers come online");
+
+				// Direct wire check on spokeBVoter: even a VoteRequest at candidateEpoch > unimportedObservedEpoch carries spokeA's true lastLogEpoch=5 < spokeBVerifiedEpoch and is rejected!
+				VoteRequest staleVoteReq = new VoteRequest(clusterId, spokeARestarted.nodeCluster.nodeId(),
+						spokeARestarted.nodeStore.storageInstanceId(), spokeARestarted.baseUrl,
+						unimportedObservedEpoch + 1L, spokeARestarted.nodeStore.verifiedLogEpoch(), s1Seq, false);
+				HttpResponse<String> voteHttp = spokeARestarted.nodeCluster.sendClusterRequest(spokeBVoter.baseUrl,
+						"POST", "/api/cluster/vote", mapper.writeValueAsBytes(staleVoteReq), Duration.ofSeconds(2),
+						HttpResponse.BodyHandlers.ofString(), null, 0L, Map.of("Content-Type", "application/json"));
+				assertEquals(200, voteHttp.statusCode());
+				VoteResponse vr = mapper.readValue(voteHttp.body(), VoteResponse.class);
+				assertFalse(vr.granted(), "Voter at verified epoch " + spokeBVerifiedEpoch
+						+ " must reject candidate with verified log epoch 5");
+
+				// 5. Finally, restart the actual Hub on hubDir (at its original port): it holds durable verified state and wins quorum at epoch > unimportedObservedEpoch!
+				try (TestClusterNode restartedHub = startTestClusterNode(hubDir, null, secret, true, hubPort, 0L)) {
+					awaitMode(restartedHub.nodeCluster, ClusterMode.HUB, 5_000L);
+					long recoveredEpoch = restartedHub.nodeCluster.currentHealth().epoch();
+					assertTrue(recoveredEpoch > unimportedObservedEpoch);
+
+					awaitConditionMs(5_000L, () -> spokeARestarted.nodeStore.globalLastEventSeq() >= s2Seq
+							&& spokeARestarted.nodeStore.readPersistedReplicaState().hasDurableVerifiedState());
+					assertEquals(0L, spokeARestarted.nodeStore.readPersistedReplicaState().pendingSyncEpoch());
+					assertEquals(recoveredEpoch, spokeARestarted.nodeStore.verifiedLogEpoch());
+				}
+			}
+		}
+	}
+
+	@Test
+	void preUpgradeClusterMetaRowSeedsVerifiedLogEpochFromStoredAuthoritativeEpoch() throws Exception {
+		Path tempBase = Path.of("target", "test-data");
+		Files.createDirectories(tempBase);
+		Path tempDir = Files.createTempDirectory(tempBase, "pre-upgrade-meta-");
+
+		// 1. Pre-TT-5c former Hub database (cluster_meta without verified_log_epoch or pending_sync_epoch)
+		Path legacyHubDir = tempDir.resolve("legacy-hub/.tigerteam-mcp");
+		Files.createDirectories(legacyHubDir);
+		try (Connection conn = JDBC.createConnection("jdbc:sqlite:" + legacyHubDir.resolve("tigerteam.db"),
+				new Properties()); Statement st = conn.createStatement()) {
+			st.execute("""
+					CREATE TABLE cluster_meta (
+						id INTEGER PRIMARY KEY CHECK (id = 1),
+						cluster_id TEXT NOT NULL,
+						storage_instance_id TEXT NOT NULL,
+						last_imported_epoch INTEGER NOT NULL DEFAULT 0,
+						last_imported_seq INTEGER NOT NULL DEFAULT 0,
+						local_hub_epoch INTEGER NOT NULL DEFAULT 0,
+						voted_for_epoch INTEGER NOT NULL DEFAULT 0,
+						voted_for_node_id TEXT NOT NULL DEFAULT '',
+						schema_version INTEGER NOT NULL DEFAULT 1,
+						min_reader_schema_version INTEGER NOT NULL DEFAULT 1
+					)
+					""");
+			st.execute("""
+					INSERT INTO cluster_meta (
+						id, cluster_id, storage_instance_id, last_imported_epoch, last_imported_seq,
+						local_hub_epoch, voted_for_epoch, voted_for_node_id, schema_version, min_reader_schema_version
+					) VALUES (1, 'legacy-cluster-a', 'legacy-store-a', 4, 0, 6, 9, 'peer-x', 1, 1)
+					""");
+		}
+		try (TestClusterNode upgradedHub = openStoreOnly(legacyHubDir)) {
+			assertEquals(6L, upgradedHub.nodeStore.verifiedLogEpoch(),
+					"Pre-upgrade cluster_meta must seed verified_log_epoch = MAX(last_imported_epoch, local_hub_epoch)");
+			assertEquals(6L, upgradedHub.nodeStore.lastObservedLeaderEpoch(),
+					"Solo/peer voted_for_epoch must not inflate lastObservedLeaderEpoch");
+			assertEquals(9L, upgradedHub.nodeStore.currentPersistedEpoch(),
+					"Persisted election term floor must preserve voted_for_epoch");
+			assertTrue(upgradedHub.nodeStore.readPersistedReplicaState().hasDurableVerifiedState());
+		}
+
+		// 2. Pre-TT-5c synced Spoke database (last_imported_epoch=5, local_hub_epoch=0, voted_for_epoch=7)
+		Path legacySpokeDir = tempDir.resolve("legacy-spoke/.tigerteam-mcp");
+		Files.createDirectories(legacySpokeDir);
+		try (Connection conn = JDBC.createConnection("jdbc:sqlite:" + legacySpokeDir.resolve("tigerteam.db"),
+				new Properties()); Statement st = conn.createStatement()) {
+			st.execute("""
+					CREATE TABLE cluster_meta (
+						id INTEGER PRIMARY KEY CHECK (id = 1),
+						cluster_id TEXT NOT NULL,
+						storage_instance_id TEXT NOT NULL,
+						last_imported_epoch INTEGER NOT NULL DEFAULT 0,
+						last_imported_seq INTEGER NOT NULL DEFAULT 0,
+						local_hub_epoch INTEGER NOT NULL DEFAULT 0,
+						voted_for_epoch INTEGER NOT NULL DEFAULT 0,
+						voted_for_node_id TEXT NOT NULL DEFAULT '',
+						schema_version INTEGER NOT NULL DEFAULT 1,
+						min_reader_schema_version INTEGER NOT NULL DEFAULT 1
+					)
+					""");
+			st.execute("""
+					INSERT INTO cluster_meta (
+						id, cluster_id, storage_instance_id, last_imported_epoch, last_imported_seq,
+						local_hub_epoch, voted_for_epoch, voted_for_node_id, schema_version, min_reader_schema_version
+					) VALUES (1, 'legacy-cluster-b', 'legacy-store-b', 5, 0, 0, 7, 'hub-1', 1, 1)
+					""");
+		}
+		try (TestClusterNode upgradedSpoke = openStoreOnly(legacySpokeDir)) {
+			assertEquals(5L, upgradedSpoke.nodeStore.verifiedLogEpoch());
+			assertEquals(5L, upgradedSpoke.nodeStore.lastObservedLeaderEpoch());
+			assertEquals(7L, upgradedSpoke.nodeStore.currentPersistedEpoch());
+			assertTrue(upgradedSpoke.nodeStore.readPersistedReplicaState().hasDurableVerifiedState());
+		}
+
+		// 3. Real a764fef Spoke database where pre-TT-5c transitionToSpokeLocked wrote local_hub_epoch = leaderEpoch (5)
+		Path legacyA764SpokeDir = tempDir.resolve("legacy-a764-spoke/.tigerteam-mcp");
+		Files.createDirectories(legacyA764SpokeDir);
+		try (Connection conn = JDBC.createConnection("jdbc:sqlite:" + legacyA764SpokeDir.resolve("tigerteam.db"),
+				new Properties()); Statement st = conn.createStatement()) {
+			st.execute("""
+					CREATE TABLE cluster_meta (
+						id INTEGER PRIMARY KEY CHECK (id = 1),
+						cluster_id TEXT NOT NULL,
+						storage_instance_id TEXT NOT NULL,
+						last_imported_epoch INTEGER NOT NULL DEFAULT 0,
+						last_imported_seq INTEGER NOT NULL DEFAULT 0,
+						local_hub_epoch INTEGER NOT NULL DEFAULT 0,
+						voted_for_epoch INTEGER NOT NULL DEFAULT 0,
+						voted_for_node_id TEXT NOT NULL DEFAULT '',
+						schema_version INTEGER NOT NULL DEFAULT 1,
+						min_reader_schema_version INTEGER NOT NULL DEFAULT 1
+					)
+					""");
+			st.execute("""
+					INSERT INTO cluster_meta (
+						id, cluster_id, storage_instance_id, last_imported_epoch, last_imported_seq,
+						local_hub_epoch, voted_for_epoch, voted_for_node_id, schema_version, min_reader_schema_version
+					) VALUES (1, 'legacy-cluster-c', 'legacy-store-c', 5, 0, 5, 7, 'hub-1', 1, 1)
+					""");
+		}
+		try (TestClusterNode upgradedA764Spoke = openStoreOnly(legacyA764SpokeDir)) {
+			assertEquals(5L, upgradedA764Spoke.nodeStore.verifiedLogEpoch());
+			assertEquals(5L, upgradedA764Spoke.nodeStore.lastObservedLeaderEpoch());
+			assertEquals(7L, upgradedA764Spoke.nodeStore.currentPersistedEpoch());
+			assertTrue(upgradedA764Spoke.nodeStore.readPersistedReplicaState().hasDurableVerifiedState());
+		}
+	}
+
+	@Test
+	void sameHubHigherEpochTransitionFencesIntermediateSnapshotsAndRequiresReverification() throws Exception {
+		Path tempBase = Path.of("target", "test-data");
+		Files.createDirectories(tempBase);
+		Path tempDir = Files.createTempDirectory(tempBase, "same-hub-higher-epoch-");
+		String secret = "same-hub-higher-epoch-secret";
+		Path sourceDir = tempDir.resolve("src-hub/.tigerteam-mcp");
+		Path spokeDir = tempDir.resolve("spoke/.tigerteam-mcp");
+		Files.createDirectories(sourceDir);
+		Files.createDirectories(spokeDir);
+
+		final ClusterSnapshot snap6;
+		final ClusterSnapshot snap7;
+		final ClusterSnapshot snap8;
+		final String clusterId;
+		try (TestClusterNode seed = openStoreOnly(sourceDir)) {
+			seed.nodeStore.joinChannel("same-ep-ch", "coord", "Coord", "agy", null, null, "COORDINATOR", false,
+					"Seed channel");
+			seed.nodeStore.postMessage("same-ep-ch", "coord", "CHAT", null, "msg-ep-6", List.of());
+			clusterId = seed.nodeStore.clusterId();
+			snap6 = seed.nodeStore.exportClusterSnapshot("same-hub-node", 6L);
+			seed.nodeStore.postMessage("same-ep-ch", "coord", "CHAT", null, "msg-ep-7", List.of());
+			snap7 = seed.nodeStore.exportClusterSnapshot("other-mid-hub", 7L);
+			seed.nodeStore.postMessage("same-ep-ch", "coord", "CHAT", null, "msg-ep-8", List.of());
+			snap8 = seed.nodeStore.exportClusterSnapshot("same-hub-node", 8L);
+		}
+
+		AtomicLong mockEpoch = new AtomicLong(6L);
+		AtomicBoolean failSnapshot = new AtomicBoolean(false);
+		String now = Instant.now().toString();
+		io.vertx.core.http.HttpServer mockSameHub = vertx
+				.createHttpServer(new HttpServerOptions().setHost("127.0.0.1").setPort(0)).requestHandler(req -> {
+					try {
+						switch (req.path()) {
+						case "/api/cluster/hello" -> {
+							String nonce = req.getHeader(TigerTeamTlsAndAuth.HEADER_HELLO_NONCE);
+							String proof = TigerTeamTlsAndAuth.computeHelloServerProof(secret,
+									TigerTeamTlsAndAuth.LOOPBACK_CHANNEL_BINDING, nonce != null ? nonce : "");
+							req.response().putHeader(TigerTeamTlsAndAuth.HEADER_SERVER_PROOF, proof)
+									.putHeader("Content-Type", "application/json").end("{\"ok\":true}");
+						}
+						case "/api/cluster/health" -> {
+							long ep = mockEpoch.get();
+							ClusterSnapshot active = (ep >= 8L) ? snap8 : snap6;
+							String url = "http://127.0.0.1:" + req.localAddress().port();
+							req.response().putHeader("Content-Type", "application/json")
+									.end(mapper.writeValueAsString(new HubHealth("same-hub-node", ClusterMode.HUB, ep,
+											active.globalLastSeq(), url, url, "Linux", "x86_64", "/tmp/same", now,
+											clusterId, active.hubStorageInstanceId(), 2, 1)));
+						}
+						case "/api/cluster/snapshot" -> {
+							if (failSnapshot.get()) {
+								req.response().setStatusCode(503).end("interrupted at epoch 8");
+							} else {
+								ClusterSnapshot active = (mockEpoch.get() >= 8L) ? snap8 : snap6;
+								req.response().putHeader("Content-Type", "application/json")
+										.end(mapper.writeValueAsString(active));
+							}
+						}
+						case "/api/cluster/heartbeat", "/api/cluster/disconnect-node" ->
+							req.response().putHeader("Content-Type", "application/json").end("{\"ok\":true}");
+						case "/api/cluster/stream" -> req.response().setStatusCode(503).end();
+						default -> req.response().setStatusCode(404).end();
+						}
+					} catch (Exception e) {
+						req.response().setStatusCode(500).end();
+					}
+				});
+		mockSameHub.listen().toCompletionStage().toCompletableFuture().get(5, TimeUnit.SECONDS);
+		String sameHubUrl = "http://127.0.0.1:" + mockSameHub.actualPort();
+		try {
+			// 1. Spoke syncs cleanly from (same-hub-node, sameHubUrl) at epoch 6, then observes epoch 8 on the
+			// IDENTICAL (nodeId, URL) while /snapshot fails (HTTP 503) and stops before sync completes!
+			try (TestClusterNode spoke = startTestClusterNode(spokeDir, sameHubUrl, secret, false, 0, 0L)) {
+				assertEquals(ClusterMode.SPOKE, spoke.nodeCluster.mode());
+				assertEquals(6L, spoke.nodeStore.verifiedLogEpoch());
+				assertTrue(spoke.nodeStore.readPersistedReplicaState().hasDurableVerifiedState());
+
+				mockEpoch.set(8L);
+				failSnapshot.set(true);
+				spoke.nodeCluster.becomeSpoke("same-hub-node", sameHubUrl, 8L);
+				assertEquals(8L, spoke.nodeStore.lastObservedLeaderEpoch(),
+						"Higher epoch on identical Hub nodeId & URL must persist pending observed-leader floor");
+				assertEquals(6L, spoke.nodeStore.verifiedLogEpoch(),
+						"Failed snapshot at epoch 8 must not advance verifiedLogEpoch");
+				assertFalse(spoke.nodeStore.readPersistedReplicaState().hasDurableVerifiedState(),
+						"Failed snapshot at higher epoch on same Hub must clear durable readiness");
+			}
+
+			// 2. Reopen store: intermediate snapshot at epoch 7 (6 < 7 < 8) is rejected without clearing pendingSyncEpoch=8!
+			try (TestClusterNode reopened = openStoreOnly(spokeDir)) {
+				assertEquals(8L, reopened.nodeStore.readPersistedReplicaState().pendingSyncEpoch());
+				assertEquals(SnapshotImportOutcome.REJECTED_STALE,
+						reopened.nodeStore.importClusterSnapshotWithOutcome(snap7));
+				assertEquals(8L, reopened.nodeStore.readPersistedReplicaState().pendingSyncEpoch());
+				assertFalse(reopened.nodeStore.readPersistedReplicaState().hasDurableVerifiedState());
+			}
+
+			// 3. Allow snapshot at epoch 8 to succeed -> pendingSyncEpoch clears and verifiedLogEpoch advances to 8!
+			failSnapshot.set(false);
+			try (TestClusterNode recoveredSpoke = startTestClusterNode(spokeDir, sameHubUrl, secret, false, 0, 0L)) {
+				assertEquals(8L, recoveredSpoke.nodeStore.verifiedLogEpoch());
+				assertEquals(0L, recoveredSpoke.nodeStore.readPersistedReplicaState().pendingSyncEpoch());
+				assertTrue(recoveredSpoke.nodeStore.readPersistedReplicaState().hasDurableVerifiedState());
+			}
+		} finally {
+			mockSameHub.close().toCompletionStage().toCompletableFuture().get(2, TimeUnit.SECONDS);
+		}
+	}
+
+	@Test
+	void delayedVoteGrantAfterInterveningHigherTermVoteNeverPromotesSupersededCandidate() throws Exception {
+		Path tempBase = Path.of("target", "test-data");
+		Files.createDirectories(tempBase);
+		Path tempDir = Files.createTempDirectory(tempBase, "superseded-vote-round-");
+		String secret = "superseded-vote-round-secret";
+		Path nodeADir = tempDir.resolve("node-a/.tigerteam-mcp");
+		Files.createDirectories(nodeADir);
+
+		AtomicBoolean armTerm7Delay = new AtomicBoolean(false);
+		CountDownLatch voteEnteredC = new CountDownLatch(1);
+		CountDownLatch releaseVoteC = new CountDownLatch(1);
+		AtomicBoolean armTerm10Delay = new AtomicBoolean(false);
+		CountDownLatch vote10EnteredC = new CountDownLatch(1);
+		CountDownLatch releaseVote10C = new CountDownLatch(1);
+		AtomicInteger leaderAnnouncementsSeenByC = new AtomicInteger();
+
+		io.vertx.core.http.HttpServer mockPeerC = vertx
+				.createHttpServer(new HttpServerOptions().setHost("127.0.0.1").setPort(0)).requestHandler(req -> {
+					req.bodyHandler(buf -> {
+						vertx.executeBlocking(() -> {
+							try {
+								if ("/api/cluster/hello".equals(req.path())) {
+									String nonce = req.getHeader(TigerTeamTlsAndAuth.HEADER_HELLO_NONCE);
+									String proof = TigerTeamTlsAndAuth.computeHelloServerProof(secret,
+											TigerTeamTlsAndAuth.LOOPBACK_CHANNEL_BINDING, nonce != null ? nonce : "");
+									req.response().putHeader(TigerTeamTlsAndAuth.HEADER_SERVER_PROOF, proof)
+											.putHeader("Content-Type", "application/json").end("{\"ok\":true}");
+								} else if ("/api/cluster/health".equals(req.path())) {
+									String url = "http://127.0.0.1:" + req.localAddress().port();
+									req.response().putHeader("Content-Type", "application/json")
+											.end(mapper.writeValueAsString(new HubHealth("node-c", ClusterMode.SPOKE,
+													6L, 2L, "", url, "Linux", "x86_64", "/tmp/c",
+													Instant.now().toString(), "", "zzz-store-c", 2, 1)));
+								} else if ("/api/cluster/vote".equals(req.path())) {
+									VoteRequest vrReq = mapper.readValue(buf.getBytes(), VoteRequest.class);
+									if (armTerm7Delay.get() && vrReq.candidateEpoch() == 7L) {
+										voteEnteredC.countDown();
+										releaseVoteC.await(5, TimeUnit.SECONDS);
+										req.response().putHeader("Content-Type", "application/json").end(mapper
+												.writeValueAsString(new VoteResponse(true, 7L, "zzz-store-c", "", "")));
+									} else if (armTerm10Delay.get() && vrReq.candidateEpoch() >= 9L) {
+										vote10EnteredC.countDown();
+										releaseVote10C.await(5, TimeUnit.SECONDS);
+										req.response().putHeader("Content-Type", "application/json")
+												.end(mapper.writeValueAsString(new VoteResponse(true,
+														vrReq.candidateEpoch(), "zzz-store-c", "", "")));
+									} else {
+										req.response().putHeader("Content-Type", "application/json")
+												.end(mapper.writeValueAsString(
+														new VoteResponse(false, Math.max(9L, vrReq.candidateEpoch()),
+																"zzz-store-c", "node-b", "")));
+									}
+								} else if ("/api/cluster/announce-leader".equals(req.path())) {
+									leaderAnnouncementsSeenByC.incrementAndGet();
+									req.response().putHeader("Content-Type", "application/json").end("{\"ok\":true}");
+								} else if ("/api/cluster/snapshot".equals(req.path())) {
+									req.response().setStatusCode(503).end("snapshot unavailable");
+								} else {
+									req.response().setStatusCode(404).end();
+								}
+							} catch (Exception e) {
+								req.response().setStatusCode(500).end();
+							}
+							return null;
+						});
+					});
+				});
+		mockPeerC.listen().toCompletionStage().toCompletableFuture().get(5, TimeUnit.SECONDS);
+		String peerCUrl = "http://127.0.0.1:" + mockPeerC.actualPort();
+
+		try {
+			// Seed nodeA as a former verified Hub at epoch 6 with 3 registered voters (nodeA ranks first so 0ms stagger)
+			String clusterId;
+			long logSeq;
+			try (TestClusterNode seedA = openStoreOnly(nodeADir)) {
+				seedA.nodeStore.allocateNextHubEpoch(6L);
+				seedA.nodeStore.joinChannel("race-ch", "coord", "Coord", "agy", null, null, "COORDINATOR", false,
+						"Race seed");
+				logSeq = seedA.nodeStore.postMessage("race-ch", "coord", "CHAT", null, "committed at 6", List.of())
+						.seq();
+				clusterId = seedA.nodeStore.clusterId();
+				seedA.nodeStore.upsertClusterVoter("zzz-store-b", "node-b", "http://127.0.0.1:1");
+				seedA.nodeStore.upsertClusterVoter("zzz-store-c", "node-c", peerCUrl);
+			}
+
+			// Start nodeA with peerElectionRpcEnabled=true and armTerm7Delay=true so initial-boot election pauses on peerC!
+			armTerm7Delay.set(true);
+			try (TestClusterNode nodeA = startTestClusterNode(nodeADir, null, secret, true, 0, 0L)) {
+				assertTrue(voteEnteredC.await(3, TimeUnit.SECONDS),
+						"Expected nodeA's term-7 vote request to reach peer C and pause");
+
+				// 1. While peer C's term-7 grant is delayed in flight, peer B requests and wins nodeA's vote at term 8!
+				VoteRequest bVote8 = new VoteRequest(clusterId, "node-b", "zzz-store-b", "http://127.0.0.1:1", 8L, 6L,
+						logSeq, false);
+				HttpResponse<String> bResp = nodeA.nodeCluster.sendClusterRequest(nodeA.baseUrl, "POST",
+						"/api/cluster/vote", mapper.writeValueAsBytes(bVote8), Duration.ofSeconds(2),
+						HttpResponse.BodyHandlers.ofString(), null, 0L, Map.of("Content-Type", "application/json"));
+				assertEquals(200, bResp.statusCode());
+				VoteResponse bVr = mapper.readValue(bResp.body(), VoteResponse.class);
+				assertTrue(bVr.granted(), "nodeA must grant higher-term vote 8 to up-to-date candidate node-b");
+				assertEquals("node-b", nodeA.nodeStore.readPersistedReplicaState().votedForNodeId());
+				assertEquals(8L, nodeA.nodeStore.readPersistedReplicaState().votedForEpoch());
+
+				// Release peer C's delayed term-7 grant (and arm term-10 delay for the follow-up round so we also test pendingSyncEpoch!):
+				armTerm7Delay.set(false);
+				armTerm10Delay.set(true);
+				releaseVoteC.countDown();
+
+				// nodeA discards the superseded term-7 quorum without promoting or announcing, and enters the next round at term 10!
+				assertTrue(vote10EnteredC.await(5, TimeUnit.SECONDS),
+						"Expected nodeA to discard superseded term-7 quorum and advance to term 10");
+				assertEquals(ClusterMode.SPOKE, nodeA.nodeCluster.mode(),
+						"Superseded term-7 quorum must NEVER promote nodeA into term 8 where it voted for node-b");
+				assertEquals(0, leaderAnnouncementsSeenByC.get(),
+						"Superseded round must not broadcast LeaderAnnouncement");
+				assertEquals(6L, nodeA.nodeStore.verifiedLogEpoch());
+
+				// 2. While peer C's term-10 grant is delayed in flight, attach nodeA to an interrupted higher-epoch leader (epoch=12, /snapshot=503):
+				nodeA.nodeCluster.becomeSpoke("interrupted-leader-12", peerCUrl, 12L);
+				assertEquals(12L, nodeA.nodeStore.readPersistedReplicaState().pendingSyncEpoch());
+
+				releaseVote10C.countDown();
+				Thread.sleep(250);
+
+				assertEquals(ClusterMode.SPOKE, nodeA.nodeCluster.mode(),
+						"Delayed term-10 grant after leader attachment invalidated readiness must NOT promote nodeA");
+				assertEquals(0, leaderAnnouncementsSeenByC.get());
+				assertEquals(12L, nodeA.nodeStore.readPersistedReplicaState().pendingSyncEpoch(),
+						"Superseded election round must NOT clear pending_sync_epoch");
+				assertEquals(6L, nodeA.nodeStore.verifiedLogEpoch());
+			}
+		} finally {
+			releaseVoteC.countDown();
+			releaseVote10C.countDown();
+			mockPeerC.close().toCompletionStage().toCompletableFuture().get(2, TimeUnit.SECONDS);
+		}
+	}
+
+	@Test
+	void failedMetadataOrVoterReadsFailClosedAndSameTailSnapshotRetryRepairsInconsistentImport() throws Exception {
+		Path tempBase = Path.of("target", "test-data");
+		Files.createDirectories(tempBase);
+		Path tempDir = Files.createTempDirectory(tempBase, "p2-recovery-");
+
+		// 1. Fresh empty store vs failed cluster_meta / cluster_voters reads (P2-1)
+		Path freshDir = tempDir.resolve("fresh/.tigerteam-mcp");
+		Files.createDirectories(freshDir);
+		try (TestClusterNode fresh = openStoreOnly(freshDir)) {
+			TigerTeamStore.PersistedReplicaState st = fresh.nodeStore.readPersistedReplicaState();
+			assertTrue(st.readSucceeded());
+			assertTrue(st.isFreshUninitializedStore());
+			assertFalse(st.hasDurableVerifiedState());
+		}
+
+		Path brokenMetaDir = tempDir.resolve("broken-meta/.tigerteam-mcp");
+		Files.createDirectories(brokenMetaDir);
+		try (TestClusterNode broken = openStoreOnly(brokenMetaDir)) {
+			try (Connection conn = JDBC.createConnection("jdbc:sqlite:" + brokenMetaDir.resolve("tigerteam.db"),
+					new Properties()); Statement st = conn.createStatement()) {
+				st.execute("DELETE FROM cluster_meta");
+			}
+			TigerTeamStore.PersistedReplicaState unavailable = broken.nodeStore.readPersistedReplicaState();
+			assertFalse(unavailable.readSucceeded(), "Missing cluster_meta row must mark replica state unavailable");
+			assertFalse(unavailable.isFreshUninitializedStore(),
+					"Unavailable metadata read must NEVER masquerade as a fresh uninitialized store");
+			assertFalse(unavailable.hasDurableVerifiedState());
+
+			TigerTeamClusterService svc = bootClusterAgainstExistingStoreForTest(broken.nodeStore, brokenMetaDir);
+			try {
+				assertEquals(ClusterMode.SPOKE, svc.mode(),
+						"Boot against unreadable/missing cluster_meta must fail closed in SPOKE mode");
+			} finally {
+				svc.onStop(null);
+			}
+		}
+
+		Path brokenVotersDir = tempDir.resolve("broken-voters/.tigerteam-mcp");
+		Files.createDirectories(brokenVotersDir);
+		try (TestClusterNode brokenVoters = openStoreOnly(brokenVotersDir)) {
+			brokenVoters.nodeStore.allocateNextHubEpoch(3L);
+			try (Connection conn = JDBC.createConnection("jdbc:sqlite:" + brokenVotersDir.resolve("tigerteam.db"),
+					new Properties()); Statement st = conn.createStatement()) {
+				st.execute("DROP TABLE cluster_voters");
+			}
+			assertThrows(IllegalStateException.class, () -> brokenVoters.nodeStore.listClusterVoters());
+
+			TigerTeamClusterService svc = bootClusterAgainstExistingStoreForTest(brokenVoters.nodeStore,
+					brokenVotersDir);
+			try {
+				assertEquals(ClusterMode.SPOKE, svc.mode(),
+						"Boot with unreadable cluster_voters must fail closed rather than promoting as a 1-voter store");
+			} finally {
+				svc.onStop(null);
+			}
+		}
+
+		// 2. Inconsistent snapshot (declared globalLastSeq=2, actual event tail=1) followed by corrected retry at same (epoch=8, seq=2) (P2-2)
+		Path srcDir = tempDir.resolve("snap-src/.tigerteam-mcp");
+		Path replicaDir = tempDir.resolve("snap-replica/.tigerteam-mcp");
+		Files.createDirectories(srcDir);
+		Files.createDirectories(replicaDir);
+		final ClusterSnapshot fullValidSnap;
+		final ClusterSnapshot truncatedSnap;
+		try (TestClusterNode src = openStoreOnly(srcDir)) {
+			src.nodeStore.joinChannel("retry-ch", "coord", "Coord", "agy", null, null, "COORDINATOR", false, "Seed");
+			fullValidSnap = src.nodeStore.exportClusterSnapshot("hub-retry", 8L);
+			assertTrue(fullValidSnap.events().size() >= 2);
+			List<ChannelEvent> missingTail = fullValidSnap.events().subList(0, fullValidSnap.events().size() - 1);
+			truncatedSnap = new ClusterSnapshot(fullValidSnap.hubNodeId(), fullValidSnap.hubEpoch(),
+					fullValidSnap.globalLastSeq(), fullValidSnap.hubDataDir(), fullValidSnap.clusterId(),
+					fullValidSnap.hubStorageInstanceId(), fullValidSnap.channels(), fullValidSnap.members(),
+					fullValidSnap.memberTokenHashes(), fullValidSnap.documents(), missingTail, fullValidSnap.voters(),
+					fullValidSnap.processedRequests(), fullValidSnap.protocolVersion(),
+					fullValidSnap.minProtocolVersion(), fullValidSnap.locks());
+		}
+
+		try (TestClusterNode replica = openStoreOnly(replicaDir)) {
+			assertEquals(SnapshotImportOutcome.APPLIED,
+					replica.nodeStore.importClusterSnapshotWithOutcome(truncatedSnap));
+			assertFalse(replica.nodeStore.readPersistedReplicaState().hasDurableVerifiedState(),
+					"Truncated snapshot with importedMaxSeq < globalLastSeq must stay unverified");
+			assertEquals(8L, replica.nodeStore.readPersistedReplicaState().pendingSyncEpoch());
+			assertEquals(0L, replica.nodeStore.verifiedLogEpoch());
+
+			// Retry with the corrected full snapshot at the EXACT same (hubEpoch=8, globalLastSeq): must NOT take ALREADY_CURRENT shortcut!
+			assertEquals(SnapshotImportOutcome.APPLIED,
+					replica.nodeStore.importClusterSnapshotWithOutcome(fullValidSnap),
+					"Corrected snapshot at same (epoch, globalLastSeq) must replace and repair unverified store");
+			assertEquals(fullValidSnap.globalLastSeq(), replica.nodeStore.globalLastEventSeq());
+			assertEquals(8L, replica.nodeStore.verifiedLogEpoch());
+			assertEquals(0L, replica.nodeStore.readPersistedReplicaState().pendingSyncEpoch());
+			assertTrue(replica.nodeStore.readPersistedReplicaState().hasDurableVerifiedState());
+
+			// Malformed snapshot whose event tail exceeds declared globalLastSeq is rejected before deleting rows
+			ClusterSnapshot excessTailSnap = new ClusterSnapshot(fullValidSnap.hubNodeId(), 9L,
+					fullValidSnap.globalLastSeq() - 1L, fullValidSnap.hubDataDir(), fullValidSnap.clusterId(),
+					fullValidSnap.hubStorageInstanceId(), fullValidSnap.channels(), fullValidSnap.members(),
+					fullValidSnap.memberTokenHashes(), fullValidSnap.documents(), fullValidSnap.events(),
+					fullValidSnap.voters(), fullValidSnap.processedRequests(), fullValidSnap.protocolVersion(),
+					fullValidSnap.minProtocolVersion(), fullValidSnap.locks());
+			assertThrows(IllegalArgumentException.class,
+					() -> replica.nodeStore.importClusterSnapshotWithOutcome(excessTailSnap));
+			assertEquals(fullValidSnap.globalLastSeq(), replica.nodeStore.globalLastEventSeq());
+		}
+	}
+
+	@Test
+	void quorumPromotionRefusesWhileLocalHubFileLockIsHeldAndRecoversOnLockRelease() throws Exception {
+		Path tempBase = Path.of("target", "test-data");
+		Files.createDirectories(tempBase);
+		Path tempDir = Files.createTempDirectory(tempBase, "quorum-hub-lock-");
+		String secret = "quorum-hub-lock-secret";
+		Path sharedDir = tempDir.resolve("shared/.tigerteam-mcp");
+		Files.createDirectories(sharedDir);
+
+		AtomicInteger announcementsSeen = new AtomicInteger();
+		io.vertx.core.http.HttpServer remotePeerVoter = vertx
+				.createHttpServer(new HttpServerOptions().setHost("127.0.0.1").setPort(0)).requestHandler(req -> {
+					req.bodyHandler(buf -> {
+						try {
+							if ("/api/cluster/hello".equals(req.path())) {
+								String nonce = req.getHeader(TigerTeamTlsAndAuth.HEADER_HELLO_NONCE);
+								String proof = TigerTeamTlsAndAuth.computeHelloServerProof(secret,
+										TigerTeamTlsAndAuth.LOOPBACK_CHANNEL_BINDING, nonce != null ? nonce : "");
+								req.response().putHeader(TigerTeamTlsAndAuth.HEADER_SERVER_PROOF, proof)
+										.putHeader("Content-Type", "application/json").end("{\"ok\":true}");
+							} else if ("/api/cluster/health".equals(req.path())) {
+								String url = "http://127.0.0.1:" + req.localAddress().port();
+								req.response().putHeader("Content-Type", "application/json")
+										.end(mapper.writeValueAsString(new HubHealth("remote-voter", ClusterMode.SPOKE,
+												4L, 1L, "", url, "Linux", "x86_64", "/tmp/rv", Instant.now().toString(),
+												"", "zzz-remote-voter-store", 2, 1)));
+							} else if ("/api/cluster/vote".equals(req.path())) {
+								VoteRequest vr = mapper.readValue(buf.getBytes(), VoteRequest.class);
+								req.response().putHeader("Content-Type", "application/json")
+										.end(mapper.writeValueAsString(new VoteResponse(true, vr.candidateEpoch(),
+												"zzz-remote-voter-store", "", "")));
+							} else if ("/api/cluster/announce-leader".equals(req.path())) {
+								announcementsSeen.incrementAndGet();
+								req.response().putHeader("Content-Type", "application/json").end("{\"ok\":true}");
+							} else {
+								req.response().setStatusCode(404).end();
+							}
+						} catch (Exception e) {
+							req.response().setStatusCode(500).end();
+						}
+					});
+				});
+		remotePeerVoter.listen().toCompletionStage().toCompletableFuture().get(5, TimeUnit.SECONDS);
+		String remoteVoterUrl = "http://127.0.0.1:" + remotePeerVoter.actualPort();
+
+		try {
+			// Seed sharedDir as a 2-store cluster (quorum = 2) with durable verified state at epoch 4
+			try (TestClusterNode seed = openStoreOnly(sharedDir)) {
+				seed.nodeStore.allocateNextHubEpoch(4L);
+				seed.nodeStore.joinChannel("lock-ch", "coord", "Coord", "agy", null, null, "COORDINATOR", false,
+						"Seed");
+				seed.nodeStore.upsertClusterVoter("zzz-remote-voter-store", "remote-voter", remoteVoterUrl);
+			}
+
+			Path hubLeasePath = sharedDir.resolve("hub.json");
+			String stalledOwnerLease = "{\"nodeId\":\"stalled-local-hub\",\"url\":\"http://127.0.0.1:1\",\"epoch\":4}";
+			Files.writeString(hubLeasePath, stalledOwnerLease, StandardCharsets.UTF_8);
+
+			// Hold hub.lock on sharedDir (modeling a temporarily unresponsive co-located Hub process that still owns hub.lock)
+			FileChannel heldChannel = FileChannel.open(sharedDir.resolve("hub.lock"), StandardOpenOption.CREATE,
+					StandardOpenOption.WRITE);
+			FileLock heldLock = heldChannel.tryLock();
+			assertNotNull(heldLock, "Expected test to acquire initial hub.lock");
+
+			try (TestClusterNode coLocatedSpoke = startTestClusterNode(sharedDir, null, secret, true, 0, 0L)) {
+				Thread.sleep(250);
+				coLocatedSpoke.nodeCluster.triggerFailoverElection();
+				Thread.sleep(200);
+
+				assertEquals(ClusterMode.SPOKE, coLocatedSpoke.nodeCluster.mode(),
+						"Co-located Spoke with remote quorum must NOT promote while another process holds hub.lock");
+				assertEquals(0, announcementsSeen.get(),
+						"Failed hub.lock acquisition must not broadcast LeaderAnnouncement");
+				assertTrue(Files.readString(hubLeasePath, StandardCharsets.UTF_8).contains("stalled-local-hub"),
+						"Failed hub.lock acquisition must not overwrite hub.json");
+
+				// Release hub.lock: next failover election acquires hub.lock, promotes to HUB, updates hub.json & announces!
+				heldLock.release();
+				heldLock = null;
+				heldChannel.close();
+				heldChannel = null;
+
+				coLocatedSpoke.nodeCluster.triggerFailoverElection();
+				awaitMode(coLocatedSpoke.nodeCluster, ClusterMode.HUB, 5_000L);
+				awaitConditionMs(3_000L, () -> announcementsSeen.get() >= 1);
+				assertTrue(Files.readString(hubLeasePath, StandardCharsets.UTF_8)
+						.contains(coLocatedSpoke.nodeCluster.nodeId()));
+				long electedTerm = coLocatedSpoke.nodeStore.currentPersistedEpoch();
+
+				// A second co-located sibling sharing sharedDir finds the local hub.json owner directly without bumping voted_for_epoch or setting pending_sync_epoch!
+				try (TestClusterNode siblingSpoke = startTestClusterNode(sharedDir, null, secret, true, 0, 0L)) {
+					siblingSpoke.nodeCluster.triggerFailoverElection();
+					Thread.sleep(150);
+					assertEquals(ClusterMode.SPOKE, siblingSpoke.nodeCluster.mode());
+					assertEquals(coLocatedSpoke.baseUrl, siblingSpoke.nodeCluster.currentHealth().activeHubUrl());
+					assertEquals(0L, coLocatedSpoke.nodeStore.readPersistedReplicaState().pendingSyncEpoch());
+					assertEquals(electedTerm, coLocatedSpoke.nodeStore.currentPersistedEpoch());
+				}
+			} finally {
+				if (heldLock != null && heldLock.isValid()) {
+					heldLock.release();
+				}
+				if (heldChannel != null && heldChannel.isOpen()) {
+					heldChannel.close();
+				}
+			}
+		} finally {
+			remotePeerVoter.close().toCompletionStage().toCompletableFuture().get(2, TimeUnit.SECONDS);
+		}
+	}
+
+	@Test
+	void sharedDatabaseAttachmentWithoutLeaseFileKeepsDurableReadinessAndPreservesNewerPendingEpoch() throws Exception {
+		Path tempBase = Path.of("target", "test-data");
+		Files.createDirectories(tempBase);
+		Path tempDir = Files.createTempDirectory(tempBase, "shared-store-leaseless-");
+		String secret = "shared-store-leaseless-secret";
+		Path sharedDir = tempDir.resolve("shared/.tigerteam-mcp");
+		Files.createDirectories(sharedDir);
+
+		long hubEpoch;
+		// 1. Start Hub on sharedDir, delete hub.json, and attach a co-located Spoke via explicit Hub URL!
+		try (TestClusterNode localHub = startTestClusterNode(sharedDir, null, secret, true, 0, 6L)) {
+			assertEquals(ClusterMode.HUB, localHub.nodeCluster.mode());
+			hubEpoch = localHub.nodeCluster.currentHealth().epoch();
+			localHub.nodeStore.joinChannel("shared-ch", "coord", "Coord", "agy", null, null, "COORDINATOR", false,
+					"Shared seed");
+
+			Files.deleteIfExists(sharedDir.resolve("hub.json"));
+
+			try (TestClusterNode coLocatedSpoke = startTestClusterNode(sharedDir, localHub.baseUrl, secret, false, 0,
+					0L)) {
+				assertEquals(ClusterMode.SPOKE, coLocatedSpoke.nodeCluster.mode());
+				assertEquals(0L, localHub.nodeStore.readPersistedReplicaState().pendingSyncEpoch(),
+						"Confirmed same-storageInstanceId attachment must NOT write pending_sync_epoch even when hub.json is missing");
+
+				// Also verify backstop cleanup: if an unconfirmed 3-arg transition wrote pending_sync_epoch <= hubEpoch,
+				// a verified SHARED_STORAGE sync clears it without altering Hub metadata, whereas a newer pending_sync_epoch > hubEpoch is preserved!
+				Files.deleteIfExists(sharedDir.resolve("hub.json"));
+				coLocatedSpoke.nodeCluster.becomeSpoke(localHub.nodeCluster.nodeId(), localHub.baseUrl, hubEpoch + 1L);
+				localHub.nodeStore.recordPendingSpokeTransition(hubEpoch, localHub.nodeCluster.nodeId(), true);
+				// Re-align Hub to hubEpoch + 1L and run shared-storage sync -> clears pending_sync_epoch <= hubEpoch + 1L!
+				localHub.nodeStore.recordLocalHubLeadership(hubEpoch + 1L);
+				localHub.nodeStore.recordPendingSpokeTransition(hubEpoch + 1L, localHub.nodeCluster.nodeId(), true);
+				assertEquals(hubEpoch + 1L, localHub.nodeStore.readPersistedReplicaState().pendingSyncEpoch());
+				ClusterSnapshot sharedSnap = localHub.nodeStore.exportClusterSnapshot(localHub.nodeCluster.nodeId(),
+						hubEpoch + 1L);
+				assertEquals(SnapshotImportOutcome.SHARED_STORAGE,
+						coLocatedSpoke.nodeStore.importClusterSnapshotWithOutcome(sharedSnap));
+				assertEquals(0L, localHub.nodeStore.readPersistedReplicaState().pendingSyncEpoch(),
+						"Verified SHARED_STORAGE snapshot must clear matching/older pending_sync_epoch");
+
+				// Newer pending epoch (e.g. from a newer remote Hub at hubEpoch + 5) MUST NOT be cleared by an older shared snapshot!
+				localHub.nodeStore.recordPendingSpokeTransition(hubEpoch + 5L, "newer-remote-hub", true);
+				assertEquals(SnapshotImportOutcome.SHARED_STORAGE,
+						coLocatedSpoke.nodeStore.importClusterSnapshotWithOutcome(sharedSnap));
+				assertEquals(hubEpoch + 5L, localHub.nodeStore.readPersistedReplicaState().pendingSyncEpoch(),
+						"Older SHARED_STORAGE snapshot must preserve newer pending_sync_epoch");
+
+				// Clear via verified shared snapshot at hubEpoch + 5L before stopping both processes
+				localHub.nodeStore.recordLocalHubLeadership(hubEpoch + 5L);
+				localHub.nodeStore.recordPendingSpokeTransition(hubEpoch + 5L, localHub.nodeCluster.nodeId(), true);
+				ClusterSnapshot currentSharedSnap = localHub.nodeStore
+						.exportClusterSnapshot(localHub.nodeCluster.nodeId(), hubEpoch + 5L);
+				assertEquals(SnapshotImportOutcome.SHARED_STORAGE,
+						coLocatedSpoke.nodeStore.importClusterSnapshotWithOutcome(currentSharedSnap));
+				assertEquals(0L, localHub.nodeStore.readPersistedReplicaState().pendingSyncEpoch());
+			}
+		}
+
+		// 2. Both processes stopped; delete hub.json and cold-start a single node on sharedDir -> must hold durable verified state and elect HUB!
+		Files.deleteIfExists(sharedDir.resolve("hub.json"));
+		try (TestClusterNode coldRestart = startTestClusterNode(sharedDir, null, secret, true, 0, 0L)) {
+			assertTrue(coldRestart.nodeStore.readPersistedReplicaState().hasDurableVerifiedState());
+			assertEquals(ClusterMode.HUB, coldRestart.nodeCluster.mode(),
+					"Shared database after lease-less shared Spoke sync and full stop must restart cleanly as HUB");
+			assertTrue(coldRestart.nodeCluster.currentHealth().epoch() > hubEpoch + 5L);
+		}
+	}
+
+	@Test
+	void spokeLeaveChannelForwardsCachedAgentTokenBeforeUnbindingAndPreservesBindingOnFailure() throws Exception {
+		Path tempBase = Path.of("target", "test-data");
+		Files.createDirectories(tempBase);
+		Path tempDir = Files.createTempDirectory(tempBase, "spoke-leave-");
+		String secret = "spoke-leave-token-secret";
+		Path hubDir = tempDir.resolve("leave-hub/.tigerteam-mcp");
+		Path spokeDir = tempDir.resolve("leave-spoke/.tigerteam-mcp");
+		Files.createDirectories(hubDir);
+		Files.createDirectories(spokeDir);
+
+		AtomicReference<McpConnection.Status> connAStatus = new AtomicReference<>(McpConnection.Status.IN_OPERATION);
+		McpConnection spokeConnA = stubMcpConnection("conn-spoke-leave-a", false, connAStatus);
+		AtomicReference<McpConnection.Status> connBStatus = new AtomicReference<>(McpConnection.Status.IN_OPERATION);
+		McpConnection spokeConnB = stubMcpConnection("conn-spoke-leave-b", false, connBStatus);
+
+		TestClusterNode hub = startTestClusterNode(hubDir, null, secret, true, 0, 0L);
+		try (TestClusterNode spoke = startTestClusterNode(spokeDir, hub.baseUrl, secret, false, 0, 0L)) {
+			assertEquals(ClusterMode.HUB, hub.nodeCluster.mode());
+			assertEquals(ClusterMode.SPOKE, spoke.nodeCluster.mode());
+
+			// 1. Two agents join #leave-spoke-ch via the Spoke's TigerTeamTools (minting & caching session reconnectTokens)
+			ToolResponse joinA = spoke.nodeTools.joinChannel("leave-spoke-ch", "collab-a", "Collab A", "agy",
+					"Gemini Neon", "high", "/wt", "main", "COORDINATOR", false, null, null, null, null, null, 10,
+					spokeConnA, null);
+			assertFalse(joinA.isError());
+			ToolResponse joinB = spoke.nodeTools.joinChannel("leave-spoke-ch", "collab-b", "Collab B", "codex", "GPT-6",
+					null, "/wt", "main", "COLLABORATOR", false, null, null, null, null, null, 10, spokeConnB, null);
+			assertFalse(joinB.isError());
+
+			assertNotNull(spoke.nodeEventHub.knownReconnectToken("leave-spoke-ch", "collab-a"));
+			assertNotNull(spoke.nodeEventHub.knownReconnectToken("leave-spoke-ch", "collab-b"));
+			assertEquals(2, hub.nodeStore.listAgents("leave-spoke-ch", null, Set.of()).size());
+
+			// 2. Happy path: collab-a calls leaveChannel on the Spoke -> forwards cached agentToken to Hub RPC BEFORE unbinding locally!
+			String leaveJsonA = spoke.nodeTools.leaveChannel("leave-spoke-ch", null, "winding down shell", spokeConnA);
+			assertEquals(1, mapper.readTree(leaveJsonA).path("memberCount").asInt());
+			assertNull(spoke.nodeEventHub.knownReconnectToken("leave-spoke-ch", "collab-a"),
+					"Local token cache must be unbound after leaveChannel RPC succeeds");
+
+			// 3. Failure-retry path: take Hub offline -> leaveChannel for collab-b fails closed WITHOUT wiping local session/token, then succeeds once Hub returns!
+			hub.close();
+			hub = null;
+			assertThrows(ToolCallException.class,
+					() -> spoke.nodeTools.leaveChannel("leave-spoke-ch", null, "attempt during outage", spokeConnB));
+			assertNotNull(spoke.nodeEventHub.knownReconnectToken("leave-spoke-ch", "collab-b"),
+					"Failed leaveChannel RPC must NOT wipe local session/token state prematurely");
+
+			hub = startTestClusterNode(hubDir, null, secret, true, 0, 0L);
+			awaitMode(hub.nodeCluster, ClusterMode.HUB, 5_000L);
+			spoke.nodeCluster.becomeSpoke(hub.nodeCluster.nodeId(), hub.baseUrl,
+					hub.nodeCluster.currentHealth().epoch());
+
+			String leaveJsonB = spoke.nodeTools.leaveChannel("leave-spoke-ch", null, "retry after hub recovery",
+					spokeConnB);
+			assertEquals(0, mapper.readTree(leaveJsonB).path("memberCount").asInt());
+			assertNull(spoke.nodeEventHub.knownReconnectToken("leave-spoke-ch", "collab-b"));
+			assertEquals(0, hub.nodeStore.listAgents("leave-spoke-ch", null, Set.of()).size());
+		} finally {
+			if (hub != null) {
+				hub.close();
+			}
+		}
+	}
+
+	private static void awaitMode(TigerTeamClusterService svc, ClusterMode expected, long timeoutMs) throws Exception {
+		long deadline = System.currentTimeMillis() + timeoutMs;
+		while (System.currentTimeMillis() < deadline) {
+			if (svc.mode() == expected) {
+				return;
+			}
+			Thread.sleep(40);
+		}
+		assertEquals(expected, svc.mode(), "Mode did not converge; health=" + svc.currentHealth() + ", persisted="
+				+ svc.store.readPersistedReplicaState() + ", voters=" + svc.store.listClusterVoters());
+	}
+
+	private static void awaitConditionMs(long timeoutMs, java.util.concurrent.Callable<Boolean> check)
+			throws Exception {
+		long deadline = System.currentTimeMillis() + timeoutMs;
+		while (System.currentTimeMillis() < deadline) {
+			if (Boolean.TRUE.equals(check.call())) {
+				return;
+			}
+			Thread.sleep(40);
+		}
+		assertTrue(Boolean.TRUE.equals(check.call()), "Condition did not become true within " + timeoutMs + "ms");
+	}
+
+	private TestClusterNode openStoreOnly(Path dataDir) throws Exception {
+		TigerTeamConfig cfg = buildNodeConfig(dataDir, null, null, false);
+		TigerTeamStore s = new TigerTeamStore();
+		s.config = cfg;
+		s.applicationVersion = "0.1.0-SNAPSHOT";
+		s.init();
+		return new TestClusterNode(s, null, null, null, null, -1, "");
+	}
+
+	private TigerTeamClusterService bootClusterAgainstExistingStoreForTest(TigerTeamStore existingStore, Path dataDir) {
+		TigerTeamConfig cfg = buildNodeConfig(dataDir, null, "broken-store-secret", false);
+		TigerTeamEventHub eh = new TigerTeamEventHub();
+		eh.store = existingStore;
+		eh.config = cfg;
+		eh.mapper = mapper;
+		eh.init();
+
+		TigerTeamClusterService svc = new TigerTeamClusterService();
+		svc.config = cfg;
+		svc.store = existingStore;
+		svc.eventHub = eh;
+		svc.injectedMapper = mapper;
+		svc.initWireMapper();
+		svc.vertx = vertx;
+		svc.applicationVersion = "0.1.0-SNAPSHOT";
+		svc.workerInstructions = "";
+		svc.setTestBoundHttpPortOverride(59999);
+		svc.onStart(null);
+		return svc;
+	}
+
+	private TestClusterNode startTestClusterNode(
+		Path dataDir, String optionalHubUrl, String authToken, boolean peerElectionRpcEnabled, int requestedPort,
+		long initialFloorEpoch) throws Exception {
+		TigerTeamConfig cfg = buildNodeConfig(dataDir, optionalHubUrl, authToken, peerElectionRpcEnabled);
+		TigerTeamStore nodeStore = new TigerTeamStore();
+		nodeStore.config = cfg;
+		nodeStore.applicationVersion = "0.1.0-SNAPSHOT";
+		nodeStore.init();
+		if (initialFloorEpoch > 1L) {
+			nodeStore.allocateNextHubEpoch(initialFloorEpoch - 1L);
+		}
+
+		TigerTeamEventHub nodeEventHub = new TigerTeamEventHub();
+		nodeEventHub.store = nodeStore;
+		nodeEventHub.config = cfg;
+		nodeEventHub.mapper = mapper;
+		nodeEventHub.init();
+
+		TigerTeamClusterService nodeCluster = new TigerTeamClusterService();
+		nodeCluster.config = cfg;
+		nodeCluster.store = nodeStore;
+		nodeCluster.eventHub = nodeEventHub;
+		nodeCluster.injectedMapper = mapper;
+		nodeCluster.initWireMapper();
+		nodeCluster.vertx = vertx;
+		nodeCluster.applicationVersion = "0.1.0-SNAPSHOT";
+		nodeCluster.workerInstructions = "";
+
+		Router router = Router.router(vertx);
+		nodeCluster.registerClusterRoutes(router);
+		io.vertx.core.http.HttpServer srv = vertx
+				.createHttpServer(new HttpServerOptions().setHost("127.0.0.1").setPort(requestedPort))
+				.requestHandler(router);
+		srv.listen().toCompletionStage().toCompletableFuture().get(5, TimeUnit.SECONDS);
+		int actualPort = srv.actualPort();
+		nodeCluster.setTestBoundHttpPortOverride(actualPort);
+		nodeCluster.onStart(null);
+		nodeCluster.onHttpServerStart(null);
+
+		TigerTeamTools nodeTools = new TigerTeamTools();
+		nodeTools.cluster = nodeCluster;
+		nodeTools.store = nodeStore;
+		nodeTools.eventHub = nodeEventHub;
+		nodeTools.mapper = mapper;
+		nodeTools.applicationVersion = "0.1.0-SNAPSHOT";
+
+		return new TestClusterNode(nodeStore, nodeEventHub, nodeCluster, nodeTools, srv, actualPort,
+				"http://127.0.0.1:" + actualPort);
+	}
+
+	private static TigerTeamConfig buildNodeConfig(
+		Path dataDir, String optionalHubUrl, String authToken, boolean peerElectionRpcEnabled) {
+		return new TigerTeamConfig() {
+			@Override
+			public String dataDir() {
+				return dataDir.toAbsolutePath().toString();
+			}
+
+			@Override
+			public boolean mirrorMarkdown() {
+				return false;
+			}
+
+			@Override
+			public boolean allowAgentCoordinatorClaim() {
+				return true;
+			}
+
+			@Override
+			public int maxWaitSeconds() {
+				return 5;
+			}
+
+			@Override
+			public Optional<String> hubUrl() {
+				return Optional.ofNullable(optionalHubUrl);
+			}
+
+			@Override
+			public Optional<String> authToken() {
+				return Optional.ofNullable(authToken);
+			}
+
+			@Override
+			public Optional<String> operatorToken() {
+				return Optional.empty();
+			}
+
+			@Override
+			public Optional<Boolean> lanEnabled() {
+				return Optional.of(false);
+			}
+
+			@Override
+			public int lanPort() {
+				return 0;
+			}
+
+			@Override
+			public Optional<String> lanAdvertiseHost() {
+				return Optional.empty();
+			}
+
+			@Override
+			public boolean clusterEnabled() {
+				return true;
+			}
+
+			@Override
+			public boolean peerElectionRpcEnabled() {
+				return peerElectionRpcEnabled;
+			}
+
+			@Override
+			public int discoveryTimeoutMs() {
+				return 40;
+			}
+
+			@Override
+			public int heartbeatIntervalSeconds() {
+				return 1;
+			}
+
+			@Override
+			public int leaseTimeoutSeconds() {
+				return 4;
+			}
+
+			@Override
+			public int lockDefaultTtlSeconds() {
+				return 1800;
+			}
+
+			@Override
+			public int lockMaxTtlSeconds() {
+				return 86400;
+			}
+
+			@Override
+			public int lockOfflineGraceSeconds() {
+				return 30;
+			}
+
+			@Override
+			public Mdns mdns() {
+				return new Mdns() {
+					@Override
+					public boolean enabled() {
+						return false;
+					}
+
+					@Override
+					public int port() {
+						return 5353;
+					}
+
+					@Override
+					public String group() {
+						return "224.0.0.251";
+					}
+
+					@Override
+					public int announceIntervalSeconds() {
+						return 15;
+					}
+				};
+			}
+		};
+	}
+
+	private record TestClusterNode(TigerTeamStore nodeStore, TigerTeamEventHub nodeEventHub,
+			TigerTeamClusterService nodeCluster, TigerTeamTools nodeTools, io.vertx.core.http.HttpServer httpServer,
+			int port, String baseUrl) implements AutoCloseable {
+		@Override
+		public void close() {
+			if (nodeCluster != null) {
+				try {
+					nodeCluster.onStop(null);
+				} catch (Exception ignored) {
+				}
+			}
+			if (nodeEventHub != null) {
+				try {
+					nodeEventHub.shutdown();
+				} catch (Exception ignored) {
+				}
+			}
+			if (httpServer != null) {
+				try {
+					httpServer.close().toCompletionStage().toCompletableFuture().get(2, TimeUnit.SECONDS);
+				} catch (Exception ignored) {
+				}
+			}
 		}
 	}
 

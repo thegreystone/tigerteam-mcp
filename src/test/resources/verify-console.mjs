@@ -1682,5 +1682,110 @@ console.log('[PASS] §6 Case 8: Monotonic rollups (2->3->3->3), paged cursor (20
   assert.equal(h.elementsById.get('docConflictBanner').style.display, 'none');
 }
 
-console.log('[PASS] Round 2/3/4 Regression Suite: Codex P1-1..P1-3, P2, R2 and Claude C-1..C-4, R-1 all deterministically verified');
+// 5.14 N-1, N-2, N-3 (Claude): In-flight reply/main/save across same-channel reload, post-reload revision refresh, and typing during stalled refresh GET + reload
+{
+  let slowRefreshDef = null;
+  const inFlightReplyDef = deferred();
+  const inFlightMainDef = deferred();
+  const inFlightPutDef = deferred();
+  let serverVer = 1;
+  let revisionsAsked = 0;
+  const root60 = msgEv(60, 1, 'a', 'bob', 'PROPOSAL', 'Root 60');
+
+  const h = createHarness(async (url, init) => {
+    if (url.endsWith('/threads')) return jsonResp(200, { threads: [] });
+    if (url.includes('/api/channels/a?')) {
+      return jsonResp(200, {
+        channel: { name: 'a', coordinatorId: 'gemini', lastEventSeq: 60, lastChannelSeq: 1 },
+        members: [{ agentId: 'gemini', role: 'COORDINATOR' }],
+        documents: [{ name: 'PLAN.md', version: serverVer, updatedBy: 'gemini' }],
+        recentEvents: [root60]
+      });
+    }
+    if (url.includes('/api/channels/a/docs?name=PLAN.md')) {
+      if (slowRefreshDef) return slowRefreshDef.promise;
+      return jsonResp(200, { summary: { name: 'PLAN.md', version: serverVer, updatedBy: 'gemini', acl: {} }, content: 'PLAN v' + serverVer });
+    }
+    if (url.endsWith('/api/channels/a/docs') && (!init || !init.method || init.method === 'GET')) {
+      return jsonResp(200, [{ name: 'PLAN.md', version: serverVer, updatedBy: 'gemini' }]);
+    }
+    if (url.endsWith('/api/channels/a/docs') && init && init.method === 'PUT') {
+      const b = JSON.parse(init.body);
+      if (b.content === 'In-flight save across reload') return inFlightPutDef.promise;
+      serverVer = b.expectedVersion + 1;
+      return jsonResp(200, { name: 'PLAN.md', version: serverVer, updatedBy: 'operator', acl: {} });
+    }
+    if (url.includes('/docs/revisions')) {
+      revisionsAsked++;
+      const revs = [];
+      for (let v = serverVer; v >= 1; v--) revs.push({ version: v, updatedBy: 'operator', summary: 'v' + v });
+      return jsonResp(200, { revisions: revs });
+    }
+    if (url.includes('/threads/60')) {
+      return jsonResp(200, { channel: 'a', threadSeq: 60, threadChannelSeq: 1, root: root60, replyCount: 0, participants: ['bob'], notifyOnOperatorReply: ['bob'], hasOperatorAdvice: false, lastReplySeq: 0, lastReplyAt: '', hasMoreReplies: false, replies: [] });
+    }
+    if (url.endsWith('/api/channels/a/messages') && init && init.method === 'POST') {
+      const p = JSON.parse(init.body);
+      if (p.replyToSeq) return inFlightReplyDef.promise;
+      return inFlightMainDef.promise;
+    }
+    return jsonResp(200, {});
+  });
+
+  h.api.bindUiEvents();
+  await h.api.selectChannel('a', true);
+  await flushMicrotasks(12);
+  await h.api.openThreadDrawer(60);
+
+  // N-1: Start reply POST, main POST, and doc PUT, click "Reload channel" while all 3 are in flight, then resolve all 3!
+  h.elementsById.get('threadMsgBody').value = 'In-flight reply';
+  const pReply = h.api.submitThreadReply();
+  h.elementsById.get('msgBody').value = 'In-flight main';
+  const pMain = h.api.sendMainChannelMsg();
+  h.elementsById.get('docEditor').value = 'In-flight save across reload';
+  const pPut = h.api.saveDoc();
+
+  await h.api.selectChannel('a', true);
+  await flushMicrotasks(12);
+
+  serverVer = 2;
+  inFlightReplyDef.resolve(jsonResp(200, msgEv(61, 2, 'a', 'operator', 'COMMENT', 'In-flight reply', { threadSeq: 60 })));
+  inFlightMainDef.resolve(jsonResp(200, msgEv(62, 3, 'a', 'operator', 'DIRECTIVE', 'In-flight main')));
+  inFlightPutDef.resolve(jsonResp(200, { name: 'PLAN.md', version: 2, updatedBy: 'operator', acl: {} }));
+  await Promise.all([pReply, pMain, pPut]);
+  await flushMicrotasks(12);
+
+  assert.equal(h.elementsById.get('threadMsgBody').value, '', 'N-1: In-flight reply cleared across same-channel reload');
+  assert.equal(h.elementsById.get('msgBody').value, '', 'N-1: In-flight main message cleared across same-channel reload');
+  assert.equal(h.api.getState().editorDirty, false, 'N-1: In-flight save cleared dirty across same-channel reload');
+  assert.equal(h.api.getState().currentDocVersion, 2);
+  assert.equal(h.elementsById.get('docConflictBanner').style.display, 'none', 'N-1: Zero false conflict banner');
+
+  // N-2: Save after a same-channel reload refreshes #docRevisionSelect with every server version
+  h.elementsById.get('docEditor').value = 'Post-reload save v3';
+  await h.api.saveDoc();
+  await flushMicrotasks(10);
+  const revOptions = h.elementsById.get('docRevisionSelect').querySelectorAll('option');
+  assert.equal(revOptions.length, 4, 'N-2: Latest + v3, v2, v1 all loaded into #docRevisionSelect');
+
+  // N-3: Remote update triggers stalled GET refresh -> user types while GET is stalled -> clicks "Reload channel" -> typed text survives!
+  slowRefreshDef = deferred();
+  serverVer = 4;
+  h.api.handleLiveEvent({
+    seq: 70, channelSeq: 4, channel: 'a', type: 'DOCUMENT_UPDATED',
+    actorId: 'codex', targetId: 'PLAN.md', summary: 'PLAN.md v4',
+    details: { document: 'PLAN.md', version: 4 }, mentions: [], createdAt: '2026-12-21T23:10:00Z'
+  });
+  await flushMicrotasks(4);
+  assert.equal(h.api.getState().docLoading, true);
+  h.elementsById.get('docEditor').value = 'Typed while refresh GET stalled';
+
+  slowRefreshDef = null;
+  await h.api.selectChannel('a', true);
+  await flushMicrotasks(12);
+  assert.equal(h.elementsById.get('docEditor').value, 'Typed while refresh GET stalled', 'N-3: Text typed during stalled refresh GET survives Reload channel');
+  assert.equal(h.api.getState().editorDirty, true);
+}
+
+console.log('[PASS] Round 2/3/4/5 Regression Suite: Codex P1-1..P1-3, P2, R2 and Claude C-1..C-4, R-1, N-1..N-3 all deterministically verified');
 console.log('ALL CONSOLE VERIFICATION SUITES PASSED!');

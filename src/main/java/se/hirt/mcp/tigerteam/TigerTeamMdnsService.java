@@ -34,14 +34,18 @@ import org.jboss.logging.Logger;
 import java.io.ByteArrayOutputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
-import java.net.DatagramPacket;
 import java.net.Inet4Address;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
-import java.net.MulticastSocket;
 import java.net.NetworkInterface;
+import java.net.SocketAddress;
+import java.net.StandardProtocolFamily;
 import java.net.StandardSocketOptions;
 import java.net.URI;
+import java.nio.ByteBuffer;
+import java.nio.channels.ClosedChannelException;
+import java.nio.channels.DatagramChannel;
+import java.nio.channels.MembershipKey;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -168,25 +172,39 @@ public final class TigerTeamMdnsService implements AutoCloseable {
 			LOG.warn("No multicast-capable IPv4 network interfaces found for mDNS");
 			return;
 		}
-		InetSocketAddress groupSockAddr = new InetSocketAddress(multicastGroup, port);
 		for (NicAddress nic : nics) {
+			DatagramChannel ch = null;
 			try {
-				MulticastSocket sock = new MulticastSocket(null);
-				sock.setReuseAddress(true);
-				sock.bind(new InetSocketAddress(port));
-				sock.setOption(StandardSocketOptions.IP_MULTICAST_TTL, 255);
-				sock.setOption(StandardSocketOptions.IP_MULTICAST_LOOP, true);
-				sock.setOption(StandardSocketOptions.IP_MULTICAST_IF, nic.networkInterface());
-				sock.joinGroup(groupSockAddr, nic.networkInterface());
-				BoundInterface bound = new BoundInterface(nic.networkInterface(), nic.ipv4(), sock, nic.priority());
+				// Use an explicit IPv4 AF_INET DatagramChannel rather than dual-stack MulticastSocket so loopback
+				// multicast (e.g. macOS lo0 with default java.net.preferIPv4Stack=false) delivers IPv4 224.0.0.251.
+				ch = DatagramChannel.open(StandardProtocolFamily.INET);
+				ch.setOption(StandardSocketOptions.SO_REUSEADDR, true);
+				if (ch.supportedOptions().contains(StandardSocketOptions.SO_REUSEPORT)) {
+					try {
+						ch.setOption(StandardSocketOptions.SO_REUSEPORT, true);
+					} catch (UnsupportedOperationException | IOException ignored) {
+					}
+				}
+				ch.bind(new InetSocketAddress(port));
+				ch.setOption(StandardSocketOptions.IP_MULTICAST_TTL, 255);
+				ch.setOption(StandardSocketOptions.IP_MULTICAST_LOOP, true);
+				ch.setOption(StandardSocketOptions.IP_MULTICAST_IF, nic.networkInterface());
+				MembershipKey key = ch.join(multicastGroup, nic.networkInterface());
+				BoundInterface bound = new BoundInterface(nic.networkInterface(), nic.ipv4(), ch, key, nic.priority());
 				sockets.add(bound);
-			} catch (IOException e) {
+			} catch (IOException | RuntimeException e) {
+				if (ch != null) {
+					try {
+						ch.close();
+					} catch (IOException ignored) {
+					}
+				}
 				LOG.debugf("Skipping mDNS bind on interface %s (%s): %s", nic.networkInterface().getName(),
 						nic.ipv4().getHostAddress(), e.getMessage());
 			}
 		}
 		if (sockets.isEmpty()) {
-			throw new IOException("Could not bind mDNS MulticastSocket on port " + port + " across any interface");
+			throw new IOException("Could not bind mDNS DatagramChannel on port " + port + " across any interface");
 		}
 
 		running = true;
@@ -227,8 +245,7 @@ public final class TigerTeamMdnsService implements AutoCloseable {
 		byte[] packet = encodePtrQueryPacket(SERVICE_TYPE);
 		for (BoundInterface bound : sockets) {
 			try {
-				DatagramPacket dp = new DatagramPacket(packet, packet.length, multicastGroup, port);
-				bound.socket().send(dp);
+				sendToMulticastGroup(bound, packet);
 			} catch (IOException e) {
 				LOG.debugf("mDNS query send failed on %s: %s", bound.networkInterface().getName(), e.getMessage());
 			}
@@ -282,13 +299,17 @@ public final class TigerTeamMdnsService implements AutoCloseable {
 		}
 		clearAdvertisedHubAndSendGoodbye();
 		running = false;
-		InetSocketAddress groupSockAddr = new InetSocketAddress(multicastGroup, port);
 		for (BoundInterface bound : sockets) {
 			try {
-				bound.socket().leaveGroup(groupSockAddr, bound.networkInterface());
+				if (bound.membershipKey().isValid()) {
+					bound.membershipKey().drop();
+				}
+			} catch (Exception ignored) {
+			}
+			try {
+				bound.channel().close();
 			} catch (IOException ignored) {
 			}
-			bound.socket().close();
 		}
 		sockets.clear();
 		for (Thread t : receiverThreads) {
@@ -297,12 +318,15 @@ public final class TigerTeamMdnsService implements AutoCloseable {
 		receiverThreads.clear();
 	}
 
+	private void sendToMulticastGroup(BoundInterface bound, byte[] packet) throws IOException {
+		bound.channel().send(ByteBuffer.wrap(packet), new InetSocketAddress(multicastGroup, port));
+	}
+
 	private void sendAnnouncementPackets(AdvertisedHub hub, int ttlSeconds) {
 		for (BoundInterface bound : sockets) {
 			try {
 				byte[] pkt = encodeAnnouncementPacket(hub, bound.ipv4(), ttlSeconds);
-				DatagramPacket dp = new DatagramPacket(pkt, pkt.length, multicastGroup, port);
-				bound.socket().send(dp);
+				sendToMulticastGroup(bound, pkt);
 			} catch (IOException e) {
 				LOG.debugf("mDNS announce send failed on %s: %s", bound.networkInterface().getName(), e.getMessage());
 			}
@@ -310,15 +334,24 @@ public final class TigerTeamMdnsService implements AutoCloseable {
 	}
 
 	private void receiveLoop(BoundInterface bound) {
-		byte[] buf = new byte[4096];
-		while (running && !bound.socket().isClosed()) {
+		byte[] array = new byte[4096];
+		ByteBuffer buf = ByteBuffer.wrap(array);
+		while (running && bound.channel().isOpen()) {
 			try {
-				DatagramPacket packet = new DatagramPacket(buf, buf.length);
-				bound.socket().receive(packet);
-				handleIncomingPacket(bound, packet.getData(), packet.getOffset(), packet.getLength(),
-						packet.getAddress());
+				buf.clear();
+				SocketAddress sender = bound.channel().receive(buf);
+				if (sender == null) {
+					continue;
+				}
+				InetAddress senderAddr = (sender instanceof InetSocketAddress isa) ? isa.getAddress() : null;
+				int len = buf.position();
+				if (len > 0) {
+					handleIncomingPacket(bound, array, 0, len, senderAddr);
+				}
+			} catch (ClosedChannelException closed) {
+				break;
 			} catch (IOException e) {
-				if (running && !bound.socket().isClosed()) {
+				if (running && bound.channel().isOpen()) {
 					LOG.debugf("mDNS receive error on %s: %s", bound.networkInterface().getName(), e.getMessage());
 				}
 			} catch (Exception e) {
@@ -339,7 +372,7 @@ public final class TigerTeamMdnsService implements AutoCloseable {
 					&& !(bound.ipv4().isLoopbackAddress() && isRemoteNonLoopbackSender(senderAddress))) {
 				try {
 					byte[] resp = encodeAnnouncementPacket(hub, bound.ipv4(), DEFAULT_TTL_SECONDS);
-					bound.socket().send(new DatagramPacket(resp, resp.length, multicastGroup, port));
+					sendToMulticastGroup(bound, resp);
 				} catch (IOException ignored) {
 				}
 			}
@@ -892,8 +925,8 @@ public final class TigerTeamMdnsService implements AutoCloseable {
 	private record NicAddress(NetworkInterface networkInterface, Inet4Address ipv4, int priority) {
 	}
 
-	private record BoundInterface(NetworkInterface networkInterface, Inet4Address ipv4, MulticastSocket socket,
-			int priority) {
+	private record BoundInterface(NetworkInterface networkInterface, Inet4Address ipv4, DatagramChannel channel,
+			MembershipKey membershipKey, int priority) {
 	}
 
 	private record SrvData(int port, String targetHost) {

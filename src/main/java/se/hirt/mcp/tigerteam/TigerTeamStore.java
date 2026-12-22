@@ -304,10 +304,97 @@ public class TigerTeamStore {
 		}
 	}
 
+	public record PersistedReplicaState(long localHubEpoch, long lastImportedEpoch, long lastImportedSeq,
+			long verifiedLogEpoch, long votedForEpoch, String votedForNodeId, long pendingSyncEpoch, long globalLastSeq,
+			boolean hasChannelsOrVoters, boolean readSucceeded) {
+		public PersistedReplicaState {
+			votedForNodeId = votedForNodeId != null ? votedForNodeId.trim() : "";
+		}
+
+		public static PersistedReplicaState unavailable() {
+			return new PersistedReplicaState(0L, 0L, 0L, 0L, 0L, "", 0L, 0L, false, false);
+		}
+
+		public long authoritativeLogEpoch() {
+			return verifiedLogEpoch;
+		}
+
+		public boolean hasDurableVerifiedState() {
+			if (!readSucceeded || pendingSyncEpoch > 0L || verifiedLogEpoch <= 0L) {
+				return false;
+			}
+			if (localHubEpoch > 0L && localHubEpoch >= lastImportedEpoch) {
+				return true;
+			}
+			return lastImportedEpoch > 0L && globalLastSeq == lastImportedSeq;
+		}
+
+		public boolean isFreshUninitializedStore() {
+			return readSucceeded && localHubEpoch == 0L && lastImportedEpoch == 0L && verifiedLogEpoch == 0L
+					&& votedForEpoch == 0L && pendingSyncEpoch == 0L && globalLastSeq == 0L && !hasChannelsOrVoters;
+		}
+	}
+
+	public PersistedReplicaState readPersistedReplicaState() {
+		try (Connection conn = openConnection();
+				PreparedStatement ps = conn.prepareStatement(
+						"""
+								SELECT local_hub_epoch, last_imported_epoch, last_imported_seq, verified_log_epoch,
+								       voted_for_epoch, voted_for_node_id, pending_sync_epoch,
+								       (SELECT COALESCE(MAX(seq), 0) FROM channel_events),
+								       (SELECT CASE WHEN EXISTS(SELECT 1 FROM channels) OR EXISTS(SELECT 1 FROM cluster_voters) THEN 1 ELSE 0 END)
+								FROM cluster_meta WHERE id = 1
+								""");
+				ResultSet rs = ps.executeQuery()) {
+			if (rs.next()) {
+				return new PersistedReplicaState(Math.max(0L, rs.getLong(1)), Math.max(0L, rs.getLong(2)),
+						Math.max(0L, rs.getLong(3)), Math.max(0L, rs.getLong(4)), Math.max(0L, rs.getLong(5)),
+						rs.getString(6), Math.max(0L, rs.getLong(7)), Math.max(0L, rs.getLong(8)), rs.getInt(9) != 0,
+						true);
+			}
+		} catch (SQLException e) {
+			LOG.warn("Failed to read persisted replica state; failing closed", e);
+		}
+		return PersistedReplicaState.unavailable();
+	}
+
 	public long currentPersistedEpoch() {
 		try (Connection conn = openConnection();
 				PreparedStatement ps = conn.prepareStatement(
-						"SELECT MAX(last_imported_epoch, local_hub_epoch, voted_for_epoch) FROM cluster_meta WHERE id = 1");
+						"SELECT MAX(last_imported_epoch, local_hub_epoch, verified_log_epoch, pending_sync_epoch, voted_for_epoch) FROM cluster_meta WHERE id = 1");
+				ResultSet rs = ps.executeQuery()) {
+			return rs.next() ? Math.max(0L, rs.getLong(1)) : 0L;
+		} catch (SQLException e) {
+			return 0L;
+		}
+	}
+
+	/**
+	 * Highest leader epoch actually observed or committed by this store (excluding solo/peer
+	 * {@code voted_for_epoch} ballots that never attached to an elected Hub). Used to fence out
+	 * stale same-cluster leaders and stale snapshots across restarts even when an earlier
+	 * attachment to a higher-epoch leader was interrupted before snapshot import completed.
+	 */
+	public long lastObservedLeaderEpoch() {
+		try (Connection conn = openConnection();
+				PreparedStatement ps = conn.prepareStatement(
+						"SELECT MAX(last_imported_epoch, local_hub_epoch, verified_log_epoch, pending_sync_epoch) FROM cluster_meta WHERE id = 1");
+				ResultSet rs = ps.executeQuery()) {
+			return rs.next() ? Math.max(0L, rs.getLong(1)) : 0L;
+		} catch (SQLException e) {
+			return 0L;
+		}
+	}
+
+	/**
+	 * Highest epoch whose log state is durably verified in this SQLite store (advanced only upon
+	 * local Hub promotion, sequence-verified snapshot import, or one-time migration of a pre-TT-5c
+	 * database). Used as Raft candidate and voter {@code lastLogEpoch}.
+	 */
+	public long verifiedLogEpoch() {
+		try (Connection conn = openConnection();
+				PreparedStatement ps = conn
+						.prepareStatement("SELECT verified_log_epoch FROM cluster_meta WHERE id = 1");
 				ResultSet rs = ps.executeQuery()) {
 			return rs.next() ? Math.max(0L, rs.getLong(1)) : 0L;
 		} catch (SQLException e) {
@@ -316,14 +403,7 @@ public class TigerTeamStore {
 	}
 
 	public long lastAuthoritativeEpoch() {
-		try (Connection conn = openConnection();
-				PreparedStatement ps = conn.prepareStatement(
-						"SELECT MAX(last_imported_epoch, local_hub_epoch) FROM cluster_meta WHERE id = 1");
-				ResultSet rs = ps.executeQuery()) {
-			return rs.next() ? Math.max(0L, rs.getLong(1)) : 0L;
-		} catch (SQLException e) {
-			return 0L;
-		}
+		return verifiedLogEpoch();
 	}
 
 	/**
@@ -337,10 +417,10 @@ public class TigerTeamStore {
 				try {
 					long persistedMax = 0L;
 					try (PreparedStatement ps = conn.prepareStatement(
-							"SELECT last_imported_epoch, local_hub_epoch, voted_for_epoch FROM cluster_meta WHERE id = 1");
+							"SELECT MAX(last_imported_epoch, local_hub_epoch, verified_log_epoch, pending_sync_epoch, voted_for_epoch) FROM cluster_meta WHERE id = 1");
 							ResultSet rs = ps.executeQuery()) {
 						if (rs.next()) {
-							persistedMax = Math.max(Math.max(rs.getLong(1), rs.getLong(2)), rs.getLong(3));
+							persistedMax = Math.max(0L, rs.getLong(1));
 						}
 					}
 					long next = Math.max(Math.max(1L, floorEpoch), persistedMax + 1L);
@@ -348,12 +428,16 @@ public class TigerTeamStore {
 							"""
 									UPDATE cluster_meta
 									SET local_hub_epoch = ?,
-									    last_imported_epoch = CASE WHEN last_imported_epoch < ? THEN ? ELSE last_imported_epoch END
+									    verified_log_epoch = CASE WHEN verified_log_epoch < ? THEN ? ELSE verified_log_epoch END,
+									    last_imported_epoch = CASE WHEN last_imported_epoch < ? THEN ? ELSE last_imported_epoch END,
+									    pending_sync_epoch = 0
 									WHERE id = 1
 									""")) {
 						upd.setLong(1, next);
 						upd.setLong(2, next);
 						upd.setLong(3, next);
+						upd.setLong(4, next);
+						upd.setLong(5, next);
 						upd.executeUpdate();
 					}
 					conn.commit();
@@ -380,16 +464,104 @@ public class TigerTeamStore {
 			try (Connection conn = openConnection(); PreparedStatement ps = conn.prepareStatement("""
 					UPDATE cluster_meta
 					SET local_hub_epoch = CASE WHEN local_hub_epoch < ? THEN ? ELSE local_hub_epoch END,
-					    last_imported_epoch = CASE WHEN last_imported_epoch < ? THEN ? ELSE last_imported_epoch END
+					    verified_log_epoch = CASE WHEN verified_log_epoch < ? THEN ? ELSE verified_log_epoch END,
+					    last_imported_epoch = CASE WHEN last_imported_epoch < ? THEN ? ELSE last_imported_epoch END,
+					    pending_sync_epoch = 0
 					WHERE id = 1
 					""")) {
 				ps.setLong(1, hubEpoch);
 				ps.setLong(2, hubEpoch);
 				ps.setLong(3, hubEpoch);
 				ps.setLong(4, hubEpoch);
+				ps.setLong(5, hubEpoch);
+				ps.setLong(6, hubEpoch);
 				ps.executeUpdate();
 			} catch (SQLException e) {
 				LOG.debug("Could not update local hub epoch metadata", e);
+			}
+		}
+	}
+
+	public void recordPendingSpokeTransition(long observedLeaderEpoch, String leaderNodeId, boolean markSyncPending) {
+		if (observedLeaderEpoch <= 0L) {
+			return;
+		}
+		String normLeader = leaderNodeId != null ? leaderNodeId.trim() : "";
+		synchronized (writeLock) {
+			try (Connection conn = openConnection(); PreparedStatement ps = conn.prepareStatement("""
+					UPDATE cluster_meta
+					SET voted_for_node_id = CASE WHEN voted_for_epoch < ? THEN ? ELSE voted_for_node_id END,
+					    voted_for_epoch = CASE WHEN voted_for_epoch < ? THEN ? ELSE voted_for_epoch END,
+					    pending_sync_epoch = CASE
+					        WHEN ? <> 0 THEN MAX(pending_sync_epoch, ?)
+					        ELSE pending_sync_epoch
+					    END
+					WHERE id = 1
+					""")) {
+				ps.setLong(1, observedLeaderEpoch);
+				ps.setString(2, normLeader);
+				ps.setLong(3, observedLeaderEpoch);
+				ps.setLong(4, observedLeaderEpoch);
+				ps.setInt(5, markSyncPending ? 1 : 0);
+				ps.setLong(6, observedLeaderEpoch);
+				ps.executeUpdate();
+			} catch (SQLException e) {
+				LOG.debug("Could not record pending spoke transition metadata", e);
+			}
+		}
+	}
+
+	public void recordObservedClusterTerm(long observedTerm, String leaderNodeId) {
+		recordPendingSpokeTransition(observedTerm, leaderNodeId, false);
+	}
+
+	public void recordVerifiedReplicaSync(long verifiedHubEpoch, long verifiedSeq) {
+		if (verifiedHubEpoch <= 0L) {
+			return;
+		}
+		synchronized (writeLock) {
+			try (Connection conn = openConnection(); PreparedStatement ps = conn.prepareStatement("""
+					UPDATE cluster_meta
+					SET verified_log_epoch = CASE WHEN verified_log_epoch < ? THEN ? ELSE verified_log_epoch END,
+					    last_imported_epoch = CASE WHEN last_imported_epoch < ? THEN ? ELSE last_imported_epoch END,
+					    last_imported_seq = ?,
+					    voted_for_epoch = CASE WHEN voted_for_epoch < ? THEN ? ELSE voted_for_epoch END,
+					    pending_sync_epoch = 0
+					WHERE id = 1
+					""")) {
+				ps.setLong(1, verifiedHubEpoch);
+				ps.setLong(2, verifiedHubEpoch);
+				ps.setLong(3, verifiedHubEpoch);
+				ps.setLong(4, verifiedHubEpoch);
+				ps.setLong(5, Math.max(0L, verifiedSeq));
+				ps.setLong(6, verifiedHubEpoch);
+				ps.setLong(7, verifiedHubEpoch);
+				ps.executeUpdate();
+			} catch (SQLException e) {
+				LOG.debug("Could not update verified replica sync metadata", e);
+			}
+		}
+	}
+
+	/**
+	 * Safely clears any spurious {@code pending_sync_epoch <= verifiedHubEpoch} on a database
+	 * shared directly with a co-located Hub (for example if {@code hub.json} was missing during an
+	 * earlier attachment) without altering Hub sequence metadata or clearing a newer pending epoch.
+	 */
+	public void clearSharedStoragePendingSyncAtOrBelow(long verifiedHubEpoch) {
+		if (verifiedHubEpoch <= 0L) {
+			return;
+		}
+		synchronized (writeLock) {
+			try (Connection conn = openConnection(); PreparedStatement ps = conn.prepareStatement("""
+					UPDATE cluster_meta
+					SET pending_sync_epoch = 0
+					WHERE id = 1 AND pending_sync_epoch > 0 AND pending_sync_epoch <= ?
+					""")) {
+				ps.setLong(1, verifiedHubEpoch);
+				ps.executeUpdate();
+			} catch (SQLException e) {
+				LOG.debug("Could not reconcile shared-storage pending sync metadata", e);
 			}
 		}
 	}
@@ -410,21 +582,28 @@ public class TigerTeamStore {
 				try {
 					long localEpoch = 0L;
 					long lastImpEpoch = 0L;
+					long verifiedEpoch = 0L;
 					long votedEpoch = 0L;
 					String votedFor = "";
-					try (PreparedStatement ps = conn.prepareStatement("""
-							SELECT local_hub_epoch, last_imported_epoch, voted_for_epoch, voted_for_node_id
-							FROM cluster_meta WHERE id = 1
-							"""); ResultSet rs = ps.executeQuery()) {
+					long pendingSyncEpoch = 0L;
+					try (PreparedStatement ps = conn.prepareStatement(
+							"""
+									SELECT local_hub_epoch, last_imported_epoch, verified_log_epoch, voted_for_epoch, voted_for_node_id, pending_sync_epoch
+									FROM cluster_meta WHERE id = 1
+									""");
+							ResultSet rs = ps.executeQuery()) {
 						if (rs.next()) {
 							localEpoch = rs.getLong(1);
 							lastImpEpoch = rs.getLong(2);
-							votedEpoch = rs.getLong(3);
-							String v = rs.getString(4);
+							verifiedEpoch = rs.getLong(3);
+							votedEpoch = rs.getLong(4);
+							String v = rs.getString(5);
 							votedFor = v != null ? v : "";
+							pendingSyncEpoch = rs.getLong(6);
 						}
 					}
-					long currentTerm = Math.max(Math.max(localEpoch, lastImpEpoch), votedEpoch);
+					long currentTerm = Math.max(Math.max(Math.max(localEpoch, lastImpEpoch), verifiedEpoch),
+							Math.max(votedEpoch, pendingSyncEpoch));
 					if (candidateEpoch < currentTerm) {
 						conn.rollback();
 						return false;
@@ -504,10 +683,10 @@ public class TigerTeamStore {
 			while (rs.next()) {
 				out.add(new ClusterVoter(rs.getString(1), rs.getString(2), rs.getString(3), rs.getString(4)));
 			}
+			return out;
 		} catch (SQLException e) {
-			LOG.debug("Failed to list cluster voters", e);
+			throw new IllegalStateException("Failed to list cluster voters", e);
 		}
-		return out;
 	}
 
 	/**
@@ -834,17 +1013,15 @@ public class TigerTeamStore {
 							last_imported_epoch INTEGER NOT NULL DEFAULT 0,
 							last_imported_seq INTEGER NOT NULL DEFAULT 0,
 							local_hub_epoch INTEGER NOT NULL DEFAULT 0,
+							verified_log_epoch INTEGER NOT NULL DEFAULT 0,
 							voted_for_epoch INTEGER NOT NULL DEFAULT 0,
 							voted_for_node_id TEXT NOT NULL DEFAULT '',
+							pending_sync_epoch INTEGER NOT NULL DEFAULT 0,
 							schema_version INTEGER NOT NULL DEFAULT 1,
 							min_reader_schema_version INTEGER NOT NULL DEFAULT 1
 						)
 						""");
-				ensureColumn(conn, "cluster_meta", "local_hub_epoch", "INTEGER NOT NULL DEFAULT 0");
-				ensureColumn(conn, "cluster_meta", "voted_for_epoch", "INTEGER NOT NULL DEFAULT 0");
-				ensureColumn(conn, "cluster_meta", "voted_for_node_id", "TEXT NOT NULL DEFAULT ''");
-				ensureColumn(conn, "cluster_meta", "schema_version", "INTEGER NOT NULL DEFAULT 1");
-				ensureColumn(conn, "cluster_meta", "min_reader_schema_version", "INTEGER NOT NULL DEFAULT 1");
+				migrateClusterMetaColumnsAtomically(conn);
 				try (PreparedStatement metaIns = conn.prepareStatement("""
 						INSERT OR IGNORE INTO cluster_meta (
 							id, cluster_id, storage_instance_id, last_imported_epoch, last_imported_seq,
@@ -1113,16 +1290,55 @@ public class TigerTeamStore {
 		}
 	}
 
-	private static void ensureColumn(Connection conn, String table, String column, String columnDef)
-			throws SQLException {
-		Set<String> cols = new LinkedHashSet<>();
+	private static void migrateClusterMetaColumnsAtomically(Connection conn) throws SQLException {
+		boolean prevAutoCommit = conn.getAutoCommit();
+		conn.setAutoCommit(false);
+		try {
+			boolean hadVerifiedLogEpoch = hasColumn(conn, "cluster_meta", "verified_log_epoch");
+			ensureColumn(conn, "cluster_meta", "local_hub_epoch", "INTEGER NOT NULL DEFAULT 0");
+			ensureColumn(conn, "cluster_meta", "verified_log_epoch", "INTEGER NOT NULL DEFAULT 0");
+			ensureColumn(conn, "cluster_meta", "voted_for_epoch", "INTEGER NOT NULL DEFAULT 0");
+			ensureColumn(conn, "cluster_meta", "voted_for_node_id", "TEXT NOT NULL DEFAULT ''");
+			ensureColumn(conn, "cluster_meta", "pending_sync_epoch", "INTEGER NOT NULL DEFAULT 0");
+			ensureColumn(conn, "cluster_meta", "schema_version", "INTEGER NOT NULL DEFAULT 1");
+			ensureColumn(conn, "cluster_meta", "min_reader_schema_version", "INTEGER NOT NULL DEFAULT 1");
+			if (!hadVerifiedLogEpoch) {
+				// Pre-TT-5c databases stored verified Hub/Spoke log epochs in local_hub_epoch and
+				// last_imported_epoch before verified_log_epoch existed. Seed inside the exact same
+				// DDL transaction as ALTER TABLE ADD COLUMN so a crash can never leave an unseeded column.
+				try (Statement st = conn.createStatement()) {
+					st.execute("""
+							UPDATE cluster_meta
+							SET verified_log_epoch = MAX(last_imported_epoch, local_hub_epoch)
+							WHERE id = 1
+							""");
+				}
+			}
+			conn.commit();
+		} catch (SQLException | RuntimeException e) {
+			conn.rollback();
+			throw e;
+		} finally {
+			conn.setAutoCommit(prevAutoCommit);
+		}
+	}
+
+	private static boolean hasColumn(Connection conn, String table, String column) throws SQLException {
+		String target = column.toLowerCase(Locale.ROOT);
 		try (Statement st = conn.createStatement();
 				ResultSet rs = st.executeQuery("PRAGMA table_info(" + table + ")")) {
 			while (rs.next()) {
-				cols.add(rs.getString("name").toLowerCase(Locale.ROOT));
+				if (target.equals(rs.getString("name").toLowerCase(Locale.ROOT))) {
+					return true;
+				}
 			}
 		}
-		if (!cols.contains(column.toLowerCase(Locale.ROOT))) {
+		return false;
+	}
+
+	private static void ensureColumn(Connection conn, String table, String column, String columnDef)
+			throws SQLException {
+		if (!hasColumn(conn, table, column)) {
 			try (Statement st = conn.createStatement()) {
 				st.execute("ALTER TABLE " + table + " ADD COLUMN " + column + " " + columnDef);
 			}
@@ -5821,8 +6037,24 @@ public class TigerTeamStore {
 					+ TigerTeamModel.formatProtocolRange(localProtocolVersion, localMinProtocolVersion)
 					+ "); upgrade tigerteam-mcp-server");
 		}
+		long maxIncomingEventSeq = 0L;
+		if (snapshot.events() != null) {
+			for (ChannelEvent ev : snapshot.events()) {
+				if (ev != null && ev.seq() > maxIncomingEventSeq) {
+					maxIncomingEventSeq = ev.seq();
+				}
+			}
+		}
+		if (maxIncomingEventSeq > snapshot.globalLastSeq()) {
+			throw new IllegalArgumentException(
+					"Malformed cluster snapshot from " + snapshot.hubNodeId() + ": event tail seq="
+							+ maxIncomingEventSeq + " exceeds declared globalLastSeq=" + snapshot.globalLastSeq());
+		}
 		if (snapshot.hubStorageInstanceId() != null && !snapshot.hubStorageInstanceId().isBlank()
 				&& snapshot.hubStorageInstanceId().equals(this.storageInstanceId)) {
+			if (maxIncomingEventSeq == snapshot.globalLastSeq() && snapshot.hubEpoch() > 0L) {
+				clearSharedStoragePendingSyncAtOrBelow(snapshot.hubEpoch());
+			}
 			return SnapshotImportOutcome.SHARED_STORAGE;
 		}
 
@@ -5834,26 +6066,34 @@ public class TigerTeamStore {
 					long lastImportedEpoch = 0L;
 					long lastImportedSeq = 0L;
 					long localHubEpoch = 0L;
-					try (PreparedStatement ps = conn.prepareStatement("""
-							SELECT cluster_id, last_imported_epoch, last_imported_seq, local_hub_epoch
-							FROM cluster_meta WHERE id = 1
-							"""); ResultSet rs = ps.executeQuery()) {
+					long verifiedLogEpoch = 0L;
+					long pendingSyncEpoch = 0L;
+					try (PreparedStatement ps = conn.prepareStatement(
+							"""
+									SELECT cluster_id, last_imported_epoch, last_imported_seq, local_hub_epoch, verified_log_epoch, pending_sync_epoch
+									FROM cluster_meta WHERE id = 1
+									""");
+							ResultSet rs = ps.executeQuery()) {
 						if (rs.next()) {
 							localClusterId = rs.getString(1);
 							lastImportedEpoch = rs.getLong(2);
 							lastImportedSeq = rs.getLong(3);
 							localHubEpoch = rs.getLong(4);
+							verifiedLogEpoch = rs.getLong(5);
+							pendingSyncEpoch = rs.getLong(6);
 						}
 					}
 
 					long localChannelCount = 0L;
 					long localEventCount = 0L;
+					long localMaxEventSeq = 0L;
 					try (PreparedStatement ps = conn.prepareStatement(
-							"SELECT (SELECT COUNT(*) FROM channels), (SELECT COUNT(*) FROM channel_events)");
+							"SELECT (SELECT COUNT(*) FROM channels), (SELECT COUNT(*) FROM channel_events), (SELECT COALESCE(MAX(seq), 0) FROM channel_events)");
 							ResultSet rs = ps.executeQuery()) {
 						if (rs.next()) {
 							localChannelCount = rs.getLong(1);
 							localEventCount = rs.getLong(2);
+							localMaxEventSeq = rs.getLong(3);
 						}
 					}
 
@@ -5870,8 +6110,8 @@ public class TigerTeamStore {
 							&& !incomingClusterId.equals(localClusterId) && localChannelCount == 0
 							&& localEventCount == 0 && lastImportedSeq == 0L;
 
-					long minAcceptableEpoch = adoptingExistingClusterIntoEmptyStore ? 1L
-							: Math.max(lastImportedEpoch, localHubEpoch);
+					long minAcceptableEpoch = adoptingExistingClusterIntoEmptyStore ? 1L : Math.max(
+							Math.max(lastImportedEpoch, localHubEpoch), Math.max(verifiedLogEpoch, pendingSyncEpoch));
 					if (snapshot.hubEpoch() < minAcceptableEpoch
 							|| (!adoptingExistingClusterIntoEmptyStore && snapshot.hubEpoch() == lastImportedEpoch
 									&& snapshot.globalLastSeq() < lastImportedSeq)) {
@@ -5891,8 +6131,10 @@ public class TigerTeamStore {
 							localReqCount = rs.getLong(2);
 						}
 					}
-					if (!adoptingExistingClusterIntoEmptyStore && lastImportedEpoch > 0
+					if (!adoptingExistingClusterIntoEmptyStore && pendingSyncEpoch == 0L
+							&& verifiedLogEpoch >= snapshot.hubEpoch() && lastImportedEpoch > 0
 							&& snapshot.hubEpoch() == lastImportedEpoch && snapshot.globalLastSeq() == lastImportedSeq
+							&& localMaxEventSeq == snapshot.globalLastSeq()
 							&& localChannelCount == snapshot.channels().size() && localVoterCount == incomingVoterCount
 							&& localReqCount == incomingReqCount) {
 						// Equal counts are not equal contents. A lock call can complete without an event (a renewal, a
@@ -6154,21 +6396,28 @@ public class TigerTeamStore {
 
 					insertProcessedRequestsInTx(conn, snapshot);
 
+					long importedMaxSeq = ordered.isEmpty() ? 0L : ordered.get(ordered.size() - 1).seq();
+					boolean seqVerified = (importedMaxSeq == snapshot.globalLastSeq());
 					if (adoptingExistingClusterIntoEmptyStore) {
 						try (PreparedStatement metaUpd = conn.prepareStatement("""
 								UPDATE cluster_meta
 								SET cluster_id = ?,
 								    last_imported_epoch = ?,
 								    last_imported_seq = ?,
-								    local_hub_epoch = ?,
-								    voted_for_epoch = 0,
-								    voted_for_node_id = ''
+								    local_hub_epoch = 0,
+								    verified_log_epoch = ?,
+								    voted_for_epoch = CASE WHEN voted_for_epoch < ? THEN ? ELSE voted_for_epoch END,
+								    voted_for_node_id = '',
+								    pending_sync_epoch = ?
 								WHERE id = 1
 								""")) {
 							metaUpd.setString(1, incomingClusterId);
 							metaUpd.setLong(2, snapshot.hubEpoch());
-							metaUpd.setLong(3, snapshot.globalLastSeq());
-							metaUpd.setLong(4, snapshot.hubEpoch());
+							metaUpd.setLong(3, importedMaxSeq);
+							metaUpd.setLong(4, seqVerified ? snapshot.hubEpoch() : 0L);
+							metaUpd.setLong(5, snapshot.hubEpoch());
+							metaUpd.setLong(6, snapshot.hubEpoch());
+							metaUpd.setLong(7, seqVerified ? 0L : Math.max(pendingSyncEpoch, snapshot.hubEpoch()));
 							metaUpd.executeUpdate();
 						}
 					} else {
@@ -6177,15 +6426,28 @@ public class TigerTeamStore {
 								SET cluster_id = CASE WHEN ? <> '' THEN ? ELSE cluster_id END,
 								    last_imported_epoch = ?,
 								    last_imported_seq = ?,
-								    local_hub_epoch = CASE WHEN local_hub_epoch < ? THEN ? ELSE local_hub_epoch END
+								    verified_log_epoch = CASE
+								        WHEN ? <> 0 AND verified_log_epoch < ? THEN ?
+								        ELSE verified_log_epoch
+								    END,
+								    voted_for_epoch = CASE WHEN voted_for_epoch < ? THEN ? ELSE voted_for_epoch END,
+								    pending_sync_epoch = CASE
+								        WHEN ? <> 0 THEN 0
+								        ELSE MAX(pending_sync_epoch, ?)
+								    END
 								WHERE id = 1
 								""")) {
 							metaUpd.setString(1, incomingClusterId);
 							metaUpd.setString(2, incomingClusterId);
 							metaUpd.setLong(3, snapshot.hubEpoch());
-							metaUpd.setLong(4, snapshot.globalLastSeq());
-							metaUpd.setLong(5, snapshot.hubEpoch());
+							metaUpd.setLong(4, importedMaxSeq);
+							metaUpd.setInt(5, seqVerified ? 1 : 0);
 							metaUpd.setLong(6, snapshot.hubEpoch());
+							metaUpd.setLong(7, snapshot.hubEpoch());
+							metaUpd.setLong(8, snapshot.hubEpoch());
+							metaUpd.setLong(9, snapshot.hubEpoch());
+							metaUpd.setInt(10, seqVerified ? 1 : 0);
+							metaUpd.setLong(11, snapshot.hubEpoch());
 							metaUpd.executeUpdate();
 						}
 					}

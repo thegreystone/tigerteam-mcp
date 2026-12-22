@@ -86,6 +86,8 @@ public class OperatorWebConsole {
 	private static final TypeReference<Map<String, Object>> JSON_MAP = new TypeReference<>() {
 	};
 
+	static final String WORKSPACE_ROOT_HTML_MARKER = "id=\"paneThread\"";
+
 	private static final String CONSOLE_CSP = "default-src 'self'; style-src 'unsafe-inline'; "
 			+ "script-src 'unsafe-inline'; img-src 'none'; connect-src 'self'; "
 			+ "frame-ancestors 'none'; base-uri 'none'; form-action 'none'";

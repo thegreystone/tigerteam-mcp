@@ -34,6 +34,7 @@ import org.junit.jupiter.api.io.TempDir;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 
+import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.URI;
@@ -324,7 +325,10 @@ class NativeImageSanityIT {
 			HttpResponse<String> consoleResp = http.send(HttpRequest.newBuilder(URI.create(loopbackBaseUrl + "/"))
 					.timeout(Duration.ofSeconds(5)).GET().build(), HttpResponse.BodyHandlers.ofString());
 			assertEquals(200, consoleResp.statusCode(), "Operator Console / must return 200 in native mode");
-			assertTrue(consoleResp.body().contains("TigerTeam MCP"), "Expected Operator Console HTML");
+			assertTrue(
+					consoleResp.body().contains("TigerTeam MCP")
+							&& consoleResp.body().contains(OperatorWebConsole.WORKSPACE_ROOT_HTML_MARKER),
+					"Expected Operator Console HTML");
 
 			HttpResponse<String> channelsResp = http
 					.send(HttpRequest.newBuilder(URI.create(loopbackBaseUrl + "/api/channels"))
@@ -425,7 +429,7 @@ class NativeImageSanityIT {
 		long deadline = System.currentTimeMillis() + timeoutMs;
 		String idToken = "\"id\":" + expectedId;
 		String idTokenSpaced = "\"id\": " + expectedId;
-		StringBuilder sb = new StringBuilder();
+		ByteArrayOutputStream lineBytes = new ByteArrayOutputStream(512);
 		while (System.currentTimeMillis() < deadline) {
 			if (stdout.available() > 0) {
 				int b = stdout.read();
@@ -433,19 +437,19 @@ class NativeImageSanityIT {
 					break;
 				}
 				if (b == '\n') {
-					String line = sb.toString().trim();
-					sb.setLength(0);
+					String line = lineBytes.toString(StandardCharsets.UTF_8).trim();
+					lineBytes.reset();
 					if (!line.isEmpty() && (line.contains(idToken) || line.contains(idTokenSpaced))) {
 						return line;
 					}
 				} else {
-					sb.append((char) b);
+					lineBytes.write(b);
 				}
 			} else {
 				Thread.sleep(25);
 			}
 		}
-		String remaining = sb.toString().trim();
+		String remaining = lineBytes.toString(StandardCharsets.UTF_8).trim();
 		return (!remaining.isEmpty() && (remaining.contains(idToken) || remaining.contains(idTokenSpaced))) ? remaining
 				: null;
 	}

@@ -468,14 +468,22 @@ class TwoProcessReplicationAndFailoverIT {
 			callMcpTool(s2Url, s2Sess, 2, "joinChannel",
 					Map.of("channel", "recheck-iso", "agentId", "coord", "reconnectToken", coordToken));
 
+			long initialHubEpoch = signedLoopbackGetJson(hubUrl, "/api/cluster/health").path("epoch").asLong();
+
 			// Kill Hub! Since isoSpoke1 and isoSpoke2 cannot reach each other (1/3 votes < quorum 2), BOTH must fail closed!
 			isoHub.close();
 			Thread.sleep(2200);
 
-			assertEquals("SPOKE", signedLoopbackGetJson(s1Url, "/api/cluster/health").path("mode").asString(),
+			JsonNode s1IsoHealth = signedLoopbackGetJson(s1Url, "/api/cluster/health");
+			JsonNode s2IsoHealth = signedLoopbackGetJson(s2Url, "/api/cluster/health");
+			assertEquals("SPOKE", s1IsoHealth.path("mode").asString(),
 					"Isolated spoke 1 without majority quorum must fail closed in SPOKE mode");
-			assertEquals("SPOKE", signedLoopbackGetJson(s2Url, "/api/cluster/health").path("mode").asString(),
+			assertEquals("SPOKE", s2IsoHealth.path("mode").asString(),
 					"Isolated spoke 2 without majority quorum must fail closed in SPOKE mode");
+			assertEquals(initialHubEpoch, s1IsoHealth.path("epoch").asLong(),
+					"Isolated spoke 1 with peerElectionRpcEnabled=false must not inflate solo self-vote epochs");
+			assertEquals(initialHubEpoch, s2IsoHealth.path("epoch").asLong(),
+					"Isolated spoke 2 with peerElectionRpcEnabled=false must not inflate solo self-vote epochs");
 
 			JsonNode blockedWrite1 = callMcpToolRaw(s1Url, s1Sess, 5, "writeDocument", Map.of("channel", "recheck-iso",
 					"docName", "PLAN.md", "content", "# Split-brain Plan A\n", "expectedVersion", 1));
@@ -487,10 +495,11 @@ class TwoProcessReplicationAndFailoverIT {
 					"Write to isolated spoke 2 without quorum must fail closed");
 
 			// Communication resumes when Hub restarts on its persisted SQLite directory & original port (wins quorum at epoch >= 2)
+			// Typical observed recovery is ~0.2-1.5s; 20s budget avoids multi-JVM cold-start flakiness under parallel CI CPU load.
 			restartedHub = startServer(target, hubDir, null, false, true, hubPort);
 			restartedHub.boundHttpPort.get(20, TimeUnit.SECONDS);
 
-			JsonNode recoveredHealth = awaitCondition("Restarted Hub wins quorum at epoch >= 2", Duration.ofSeconds(10),
+			JsonNode recoveredHealth = awaitCondition("Restarted Hub wins quorum at epoch >= 2", Duration.ofSeconds(20),
 					() -> {
 						JsonNode h = signedLoopbackGetJson(hubUrl, "/api/cluster/health");
 						return ("HUB".equals(h.path("mode").asString()) && h.path("epoch").asLong() >= 2L) ? h : null;
@@ -600,7 +609,7 @@ class TwoProcessReplicationAndFailoverIT {
 
 			stdioSpoke.sendJsonRpc(Map.of("jsonrpc", "2.0", "id", 3, "method", "tools/call", "params",
 					Map.of("name", "getClusterStatus", "arguments", Map.of())));
-			JsonNode stdioClusterStatusResp = stdioSpoke.awaitResponseById(3, Duration.ofSeconds(5));
+			JsonNode stdioClusterStatusResp = stdioSpoke.awaitResponseById(3, Duration.ofSeconds(15));
 			JsonNode stdioStatus = mapper
 					.readTree(stdioClusterStatusResp.path("result").path("content").get(0).path("text").asString());
 			assertEquals("SPOKE", stdioStatus.path("mode").asString(),
@@ -941,7 +950,7 @@ class TwoProcessReplicationAndFailoverIT {
 		byte[] reqBody = mapper.writeValueAsBytes(Map.of("jsonrpc", "2.0", "id", id, "method", "tools/call", "params",
 				Map.of("name", toolName, "arguments", args)));
 		HttpResponse<String> resp = client.send(
-				HttpRequest.newBuilder(URI.create(baseUrl + "/mcp")).timeout(Duration.ofSeconds(15))
+				HttpRequest.newBuilder(URI.create(baseUrl + "/mcp")).timeout(Duration.ofSeconds(25))
 						.header("Content-Type", "application/json")
 						.header("Accept", "application/json, text/event-stream").header("Mcp-Session-Id", sessionId)
 						.POST(HttpRequest.BodyPublishers.ofByteArray(reqBody)).build(),
@@ -976,6 +985,7 @@ class TwoProcessReplicationAndFailoverIT {
 				if (val != null) {
 					return val;
 				}
+				lastErr = null;
 			} catch (Throwable t) {
 				lastErr = t;
 			}

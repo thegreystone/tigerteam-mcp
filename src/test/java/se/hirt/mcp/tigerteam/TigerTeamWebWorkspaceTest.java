@@ -118,6 +118,8 @@ class TigerTeamWebWorkspaceTest {
 
 		String html = htmlResp.asString();
 		assertTrue(html.contains("<title>TigerTeam MCP — Live Operator Console</title>"));
+		assertTrue(html.contains(OperatorWebConsole.WORKSPACE_ROOT_HTML_MARKER),
+				"Console HTML must contain shared workspace marker: " + OperatorWebConsole.WORKSPACE_ROOT_HTML_MARKER);
 		for (String forbidden : List.of(".innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval(",
 				"new Function(", "<form")) {
 			assertFalse(html.contains(forbidden), "Console HTML must not contain forbidden substring: " + forbidden);

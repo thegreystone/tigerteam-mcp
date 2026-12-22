@@ -1795,7 +1795,6 @@
     const preserveSameChannelDocBinding = !switching
       && loadedDocChannel === name
       && Boolean(loadedDocName)
-      && !docLoading
       && !docLoadFailed;
     const preserveSameChannelThread = !switching && openThreadSeq !== null;
 
@@ -1839,6 +1838,7 @@
     docPreviewCache.clear();
 
     if (preserveSameChannelDocBinding) {
+      docLoading = false;
       loadedDocSelectionGen = selGen;
       loadedDocLoadSeq = docLoadSeq;
     } else {
@@ -3239,9 +3239,9 @@
     const newVer = Number(ev.details && ev.details.version) || null;
     if (newVer !== null) {
       remoteDocVersion = newVer;
-    if ( editorDirty === false && !docSaveInFlight && viewingHistoricalVersion === null && newVer !== currentDocVersion) {
-      openDoc(currentDoc, false);
-    } else {
+      if (!editorDirty && !docSaveInFlight && viewingHistoricalVersion === null && newVer !== currentDocVersion) {
+        openDoc(currentDoc, false);
+      } else {
         updateDraftControls();
       }
     }

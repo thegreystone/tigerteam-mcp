@@ -220,9 +220,10 @@ public class TigerTeamEventHub {
 			return;
 		}
 		String normChannel = TigerTeamStore.normalizeChannelName(channel);
-		knownAgentTokens.remove(normChannel + "::" + agentId.trim());
-		sessionsByKey.entrySet()
-				.removeIf(e -> normChannel.equals(e.getValue().channel()) && agentId.equals(e.getValue().agentId()));
+		String trimmedAgent = agentId.trim();
+		knownAgentTokens.remove(normChannel + "::" + trimmedAgent);
+		sessionsByKey.entrySet().removeIf(
+				e -> normChannel.equals(e.getValue().channel()) && trimmedAgent.equals(e.getValue().agentId()));
 	}
 
 	/**
@@ -521,6 +522,9 @@ public class TigerTeamEventHub {
 		try {
 			for (ChannelSummary ch : store.listChannels()) {
 				lastObservedSeqByChannel.put(ch.name(), ch.lastEventSeq());
+				if (resourceManager == null) {
+					continue;
+				}
 				ensureChannelCoreResources(ch.name());
 				for (DocumentSummary doc : store.listDocuments(ch.name(), TigerTeamModel.OPERATOR_ACTOR)) {
 					ensureDocumentResource(ch.name(), doc.name(), doc.mimeType());
@@ -532,6 +536,9 @@ public class TigerTeamEventHub {
 	}
 
 	private void registerResourcesFromStore() {
+		if (resourceManager == null) {
+			return;
+		}
 		try {
 			for (ChannelSummary ch : store.listChannels()) {
 				ensureChannelCoreResources(ch.name());
@@ -545,6 +552,9 @@ public class TigerTeamEventHub {
 	}
 
 	private void syncChannelResources(String channel, String docName, boolean deleted) {
+		if (resourceManager == null) {
+			return;
+		}
 		try {
 			ensureChannelCoreResources(channel);
 			if (docName == null) {
@@ -636,6 +646,9 @@ public class TigerTeamEventHub {
 	}
 
 	private void sendResourceUpdate(String uri) {
+		if (resourceManager == null) {
+			return;
+		}
 		ResourceInfo info = registeredResources.get(uri);
 		if (info == null) {
 			info = resourceManager.getResource(uri);

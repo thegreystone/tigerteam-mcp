@@ -341,8 +341,8 @@ public class TigerTeamTools {
 		String reason, McpConnection connection) {
 		String actor = requireActor(agentId, connection, channel, "leaveChannel");
 		try {
-			eventHub.unbindAgentSession(channel, actor);
 			ChannelSummary summary = cluster.leaveChannel(channel, actor, reason);
+			eventHub.unbindAgentSession(channel, actor);
 			return toJson(summary);
 		} catch (Exception e) {
 			throw failure("leaveChannel failed", e);

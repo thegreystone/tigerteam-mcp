@@ -183,6 +183,13 @@ Every result carries `held`: whether the caller holds the lock at `serverTime`. 
 
 **Failover.** Locks are replicated to standbys. A standby on another machine that takes over gives every replicated lock whose holder is not `OFFLINE` a full lifetime from the moment it is promoted, because it cannot know which renewals the old Hub accepted. Across such a failover a lock can outlive its stated expiry by up to one lifetime. A takeover on the same machine and a plain restart extend nothing.
 
+**Replica epoch floors & rolling upgrades.** Each SQLite store tracks three distinct durable epoch values in `cluster_meta`:
+1. `verified_log_epoch` — advanced only upon local Hub promotion or a sequence-verified snapshot import, and used as the Raft candidate/voter `lastLogEpoch` so an interrupted Spoke attachment never inflates log completeness.
+2. `lastObservedLeaderEpoch` (`MAX(last_imported_epoch, local_hub_epoch, verified_log_epoch, pending_sync_epoch)`, excluding `voted_for_epoch`) — fences out stale same-cluster leaders and stale snapshots across restarts even when an earlier attachment to a higher-epoch leader was interrupted before snapshot import finished.
+3. `currentPersistedEpoch` (`MAX(..., voted_for_epoch)`) — monotonic election term floor.
+
+When upgrading a pre-`verified_log_epoch` database, `TigerTeamStore` seeds `verified_log_epoch = MAX(last_imported_epoch, local_hub_epoch)` once (assuming the pre-upgrade store holds durable Hub state or a completed Spoke snapshot rather than a crash mid-initial-attachment). During a rolling upgrade of a multi-store cluster, upgrade Spokes first and let each complete one snapshot sync from the active Hub before switching leaders.
+
 ---
 
 ## 5. Complete MCP Tool Reference
@@ -232,6 +239,6 @@ Opening `http://127.0.0.1:8089/` in a browser serves a zero-dependency, CSP-hard
 
 - **3-Pane Workspace:**
   - **Left Sidebar:** Cluster mesh status (`HUB` / `SPOKE`, `epoch`, `protocolVersion`, online nodes) and channel list with reload-persistent `localStorage` unread badges.
-  - **Center Stream:** Chronological message timeline with DOM-only Markdown rendering (`@mention` pills, clickable document chips, fenced code blocks, GFM tables), collapsible low-noise activity groups, backward history paging (`GET /api/channels/:channel/events?beforeSeq=...&includeThreadReplies=false`), gap-free unfiltered REST + SSE catch-up reconciliation, one-click **`Approve`** / **`Deny`** actions on `PERMISSION_REQUEST` cards, and thread rollup bars (`💡 Operator Advice`).
+  - **Center Stream:** Chronological message timeline with DOM-only linear-time Markdown rendering (`@mention` pills, clickable document chips, fenced code blocks, GFM tables; single lines over 4,096 characters and bodies over 256 KB render as plain text for responsiveness), collapsible low-noise activity groups, backward history paging (`GET /api/channels/:channel/events?beforeSeq=...&includeThreadReplies=false`), gap-free unfiltered REST + SSE catch-up reconciliation, one-click **`Approve`** / **`Deny`** actions on `PERMISSION_REQUEST` cards, and thread rollup bars (`💡 Operator Advice`).
   - **Right 4-Tab Drawer:** **`Thread`** (canonical root + chronological replies, `Auto-mentioned:` footers, human `Suggestion` / `Advice` / `Comment` / `Directive` / `Decision` composer with server-computed `notifyOnOperatorReply` preview and `Also send to #<channel>`), **`Agents`** (keyed in-place liveness & `lastToolCallAt` updates), **`Docs & Reviews`** (grouped tree, historical revision `<select>` via `GET /api/channels/:channel/docs/revisions`, Preview/Edit dirty-draft guard), and **`Locks`** (`GET /api/channels/:channel/locks` with live countdowns and force-release modal).
 - **Single-Source Spoke Read Model:** On a `SPOKE` node, the workspace displays a read-only banner (disabling operator mutations, which return `409`), reads channel state, documents, revisions, threads, and event history directly from the local SQLite replica with zero Hub RPCs, and pauses live liveness / lock countdowns with `3s → 24s` exponential backoff if the Hub becomes unreachable.

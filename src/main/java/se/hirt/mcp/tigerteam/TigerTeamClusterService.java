@@ -315,6 +315,7 @@ public class TigerTeamClusterService {
 	private FileChannel hubLockChannel;
 	private FileLock hubFileLock;
 
+	private volatile int testBoundHttpPortOverride = -1;
 	private volatile int localHttpPort;
 	private volatile int localLanTlsPort;
 	private volatile String localBaseUrl = "http://127.0.0.1:0";
@@ -564,7 +565,17 @@ public class TigerTeamClusterService {
 			if (bootstrapped.get() || shuttingDown.get()) {
 				return;
 			}
+			TigerTeamStore.PersistedReplicaState persisted = store.readPersistedReplicaState();
 			this.epoch = Math.max(this.epoch, Math.max(1L, store.currentPersistedEpoch()));
+			// Restore failover/quorum candidacy only from durable proof of prior local Hub leadership
+			// or a completed, sequence-verified snapshot sync with no interrupted spoke transition
+			// pending (pending_sync_epoch == 0). Both former Hubs and former synced Spokes stay safe:
+			// multi-store clusters still require a majority quorum, and handleVoteRequest enforces
+			// Raft log completeness against each voter's (lastAuthoritativeEpoch, globalLastEventSeq).
+			if (persisted.hasDurableVerifiedState()) {
+				this.verifiedReplicaReady = true;
+				this.verifiedLocalSeq = persisted.globalLastSeq();
+			}
 			detectLocalAddresses();
 			int hbSec = Math.max(1, config.heartbeatIntervalSeconds());
 
@@ -734,6 +745,10 @@ public class TigerTeamClusterService {
 
 	void setPeerElectionRpcEnabledForTest(boolean enabled) {
 		this.peerElectionRpcEnabled = enabled;
+	}
+
+	void setTestBoundHttpPortOverride(int port) {
+		this.testBoundHttpPortOverride = port;
 	}
 
 	void setProtocolVersionForTest(int protocolVersion, int minProtocolVersion) {
@@ -1509,6 +1524,9 @@ public class TigerTeamClusterService {
 	}
 
 	private int queryQuarkusBoundHttpPort() {
+		if (testBoundHttpPortOverride > 0) {
+			return testBoundHttpPortOverride;
+		}
 		try {
 			if (quarkusHttpServer != null && quarkusHttpServer.isResolvable()) {
 				int bound = quarkusHttpServer.get().getPort();
@@ -1591,7 +1609,7 @@ public class TigerTeamClusterService {
 				if (initialBoot) {
 					HubCandidate verified = verifyConfiguredHubOnBoot(candidateUrl);
 					return transitionToSpokeLocked(verified.health().nodeId(), verified.url(),
-							verified.health().epoch());
+							verified.health().epoch(), verified.health().storageInstanceId());
 				}
 				HubHealth health = probeHubHealth(candidateUrl);
 				if (health != null && health.mode() == ClusterMode.SPOKE && health.activeHubUrl() != null
@@ -1599,28 +1617,32 @@ public class TigerTeamClusterService {
 					String redirected = stripTrailingSlash(health.activeHubUrl().trim());
 					HubHealth leaderHealth = probeHubHealth(redirected);
 					if (leaderHealth != null && leaderHealth.mode() == ClusterMode.HUB
-							&& !nodeId.equals(leaderHealth.nodeId()) && isCompatibleCluster(leaderHealth.clusterId())) {
-						return transitionToSpokeLocked(leaderHealth.nodeId(), redirected, leaderHealth.epoch());
+							&& !nodeId.equals(leaderHealth.nodeId()) && isCompatibleCluster(leaderHealth.clusterId())
+							&& !isSameClusterStaleEpoch(leaderHealth)) {
+						return transitionToSpokeLocked(leaderHealth.nodeId(), redirected, leaderHealth.epoch(),
+								leaderHealth.storageInstanceId());
 					}
 				} else if (health != null && health.mode() == ClusterMode.HUB && !nodeId.equals(health.nodeId())
-						&& isCompatibleCluster(health.clusterId())) {
-					return transitionToSpokeLocked(health.nodeId(), candidateUrl, health.epoch());
+						&& isCompatibleCluster(health.clusterId()) && !isSameClusterStaleEpoch(health)) {
+					return transitionToSpokeLocked(health.nodeId(), candidateUrl, health.epoch(),
+							health.storageInstanceId());
 				}
 			}
 		}
 
 		// 2. Local hub.json rendezvous file in shared dataDir
 		HubLeaseFile lease = readHubLeaseFile();
-		if (lease != null && !nodeId.equals(lease.nodeId())) {
+		if (lease != null && !nodeId.equals(lease.nodeId()) && isRemotePeerUrl(lease.url())) {
 			if (!isLocalProtocolCompatibleWith(lease.protocolVersion(), lease.minProtocolVersion())) {
 				LOG.warn(formatProtocolIncompatibilityMessage("local hub.json " + lease.nodeId(),
 						lease.protocolVersion(), lease.minProtocolVersion()));
 			} else {
 				HubHealth health = probeHubHealth(lease.url());
 				if (health != null && health.mode() == ClusterMode.HUB && !nodeId.equals(health.nodeId())
-						&& isCompatibleCluster(health.clusterId())
+						&& isCompatibleCluster(health.clusterId()) && !isSameClusterStaleEpoch(health)
 						&& isLocalProtocolCompatibleWith(health.protocolVersion(), health.minProtocolVersion())) {
-					return transitionToSpokeLocked(health.nodeId(), lease.url(), health.epoch());
+					return transitionToSpokeLocked(health.nodeId(), lease.url(), health.epoch(),
+							health.storageInstanceId());
 				}
 			}
 		}
@@ -1629,7 +1651,8 @@ public class TigerTeamClusterService {
 		HubCandidate voterHub = findBestReachableVoterHub(initialBoot ? null : activeHubUrl,
 				initialBoot ? null : activeHubNodeId);
 		if (voterHub != null) {
-			return transitionToSpokeLocked(voterHub.health().nodeId(), voterHub.url(), voterHub.health().epoch());
+			return transitionToSpokeLocked(voterHub.health().nodeId(), voterHub.url(), voterHub.health().epoch(),
+					voterHub.health().storageInstanceId());
 		}
 
 		// 3. mDNS LAN discovery query (_tigerteam-mcp._tcp.local.)
@@ -1645,21 +1668,30 @@ public class TigerTeamClusterService {
 			}
 			HubCandidate best = findBestReachableMdnsHub(mdns);
 			if (best != null) {
-				return transitionToSpokeLocked(best.health().nodeId(), best.url(), best.health().epoch());
+				return transitionToSpokeLocked(best.health().nodeId(), best.url(), best.health().epoch(),
+						best.health().storageInstanceId());
 			}
 		}
 
-		// 4. Refuse promoting an unverified standby replica during failover
-		if (!initialBoot && (!verifiedReplicaReady || store.globalLastEventSeq() < verifiedLocalSeq)) {
+		// 4. Refuse promoting an unverified standby replica (both on initial boot of an interrupted or
+		// unverified replica and during runtime failover); only genuinely fresh uninitialized stores may
+		// bootstrap a brand-new standalone cluster without prior verified state.
+		if (!canPromoteLocalStoreLocked(initialBoot)) {
 			LOG.warnf(
-					"Hub %s (%s) is unreachable, but local standby replica has never completed a verified sync; "
-							+ "staying in SPOKE mode rather than promoting an empty/unverified replica.",
+					"Hub %s (%s) is unreachable, and local store does not hold a verified replica; "
+							+ "staying in SPOKE mode rather than promoting an unverified replica.",
 					activeHubNodeId, activeHubUrl);
 			return null;
 		}
 
 		// 4b. Multi-store / multi-host quorum requirement: never promote unilaterally across separate SQLite stores!
-		List<ClusterVoter> knownVoters = store.listClusterVoters();
+		final List<ClusterVoter> knownVoters;
+		try {
+			knownVoters = store.listClusterVoters();
+		} catch (RuntimeException e) {
+			LOG.warn("Refusing Hub promotion: failed to read cluster_voters from local store", e);
+			return null;
+		}
 		Set<String> distinctVoterStores = new LinkedHashSet<>();
 		distinctVoterStores.add(store.storageInstanceId());
 		for (ClusterVoter v : knownVoters) {
@@ -1678,12 +1710,15 @@ public class TigerTeamClusterService {
 			long waitDeadline = System.currentTimeMillis() + 3_500L;
 			while (System.currentTimeMillis() < waitDeadline && !shuttingDown.get()) {
 				HubLeaseFile contenderLease = readHubLeaseFile();
-				if (contenderLease != null && !nodeId.equals(contenderLease.nodeId())) {
+				if (contenderLease != null && !nodeId.equals(contenderLease.nodeId())
+						&& isRemotePeerUrl(contenderLease.url())) {
 					HubHealth contenderHealth = probeHubHealth(contenderLease.url());
 					if (contenderHealth != null && contenderHealth.mode() == ClusterMode.HUB
-							&& !nodeId.equals(contenderHealth.nodeId())) {
+							&& !nodeId.equals(contenderHealth.nodeId())
+							&& isCompatibleCluster(contenderHealth.clusterId())
+							&& !isSameClusterStaleEpoch(contenderHealth)) {
 						return transitionToSpokeLocked(contenderHealth.nodeId(), contenderLease.url(),
-								contenderHealth.epoch());
+								contenderHealth.epoch(), contenderHealth.storageInstanceId());
 					}
 				}
 				if (tryAcquireLocalHubFileLock()) {
@@ -1698,10 +1733,11 @@ public class TigerTeamClusterService {
 			}
 			if (!holdsLocalHubFileLock()) {
 				HubLeaseFile finalLease = readHubLeaseFile();
-				if (finalLease != null && !nodeId.equals(finalLease.nodeId())) {
+				if (finalLease != null && !nodeId.equals(finalLease.nodeId()) && isRemotePeerUrl(finalLease.url())) {
 					HubHealth h = probeHubHealth(finalLease.url());
-					if (h != null && h.mode() == ClusterMode.HUB) {
-						return transitionToSpokeLocked(h.nodeId(), finalLease.url(), h.epoch());
+					if (h != null && h.mode() == ClusterMode.HUB && isCompatibleCluster(h.clusterId())
+							&& !isSameClusterStaleEpoch(h)) {
+						return transitionToSpokeLocked(h.nodeId(), finalLease.url(), h.epoch(), h.storageInstanceId());
 					}
 				}
 				throw new IllegalStateException("Another local tigerteam-mcp process holds hub.lock in "
@@ -1758,12 +1794,30 @@ public class TigerTeamClusterService {
 					"Configured TIGERTEAM_HUB_URL '" + targetUrl + "' belongs to clusterId=" + targetHealth.clusterId()
 							+ ", refusing to overwrite non-empty local database (clusterId=" + store.clusterId() + ")");
 		}
+		if (isSameClusterStaleEpoch(targetHealth)) {
+			throw new IllegalStateException("Configured TIGERTEAM_HUB_URL '" + targetUrl + "' reports stale epoch="
+					+ targetHealth.epoch() + " below local observed leader epoch=" + store.lastObservedLeaderEpoch());
+		}
 		return new HubCandidate(targetUrl, targetHealth);
+	}
+
+	private boolean canPromoteLocalStoreLocked(boolean allowFreshStoreBootstrap) {
+		if (verifiedReplicaReady && store.globalLastEventSeq() >= verifiedLocalSeq) {
+			return true;
+		}
+		return allowFreshStoreBootstrap && store.readPersistedReplicaState().isFreshUninitializedStore();
 	}
 
 	private boolean isOwnLocalUrl(String candidateUrl) {
 		return candidateUrl.equalsIgnoreCase(localBaseUrl)
 				|| (!localLanTlsUrl.isEmpty() && candidateUrl.equalsIgnoreCase(localLanTlsUrl));
+	}
+
+	private boolean isRemotePeerUrl(String rawUrl) {
+		if (rawUrl == null || rawUrl.isBlank()) {
+			return false;
+		}
+		return !isOwnLocalUrl(stripTrailingSlash(rawUrl.trim()));
 	}
 
 	private boolean holdsLocalHubFileLock() {
@@ -1853,8 +1907,8 @@ public class TigerTeamClusterService {
 				continue;
 			}
 			if (isSameClusterStaleEpoch(h)) {
-				LOG.debugf("Ignoring discovered same-cluster Hub %s (%s) with stale epoch=%d (localAuthoritative=%d)",
-						h.nodeId(), reachable.url(), h.epoch(), store.lastAuthoritativeEpoch());
+				LOG.debugf("Ignoring discovered same-cluster Hub %s (%s) with stale epoch=%d (localObservedLeader=%d)",
+						h.nodeId(), reachable.url(), h.epoch(), store.lastObservedLeaderEpoch());
 				continue;
 			}
 			if (best == null || outranks(h.epoch(), h.globalLastSeq(), h.nodeId(), best.health().epoch(),
@@ -1888,7 +1942,7 @@ public class TigerTeamClusterService {
 
 	private boolean isSameClusterStaleEpoch(HubHealth h) {
 		return h != null && h.clusterId() != null && !h.clusterId().isBlank() && h.clusterId().equals(store.clusterId())
-				&& h.epoch() < store.lastAuthoritativeEpoch();
+				&& h.epoch() < store.lastObservedLeaderEpoch();
 	}
 
 	private String advertisedClusterUrl() {
@@ -1911,8 +1965,12 @@ public class TigerTeamClusterService {
 	}
 
 	private void promoteSelfToHubLocked(long newEpoch) {
+		if (newEpoch < this.epoch) {
+			throw new IllegalStateException("Refusing to promote local node " + nodeId
+					+ " with superseded candidate epoch " + newEpoch + " below current epoch " + this.epoch);
+		}
 		stopSpokeReplicationStream();
-		this.epoch = Math.max(this.epoch, newEpoch);
+		this.epoch = newEpoch;
 		this.activeHubEpoch = this.epoch;
 		this.activeHubNodeId = this.nodeId;
 		this.verifiedReplicaReady = true;
@@ -1936,35 +1994,50 @@ public class TigerTeamClusterService {
 	}
 
 	void becomeSpoke(String leaderNodeId, String leaderUrl, long leaderEpoch) {
+		becomeSpoke(leaderNodeId, leaderUrl, leaderEpoch, null);
+	}
+
+	void becomeSpoke(String leaderNodeId, String leaderUrl, long leaderEpoch, String leaderStorageInstanceId) {
 		SpokeTransition transition;
 		synchronized (electionLock) {
-			transition = transitionToSpokeLocked(leaderNodeId, leaderUrl, leaderEpoch);
+			transition = transitionToSpokeLocked(leaderNodeId, leaderUrl, leaderEpoch, leaderStorageInstanceId);
 		}
 		if (transition != null && transition.changedLeader()) {
 			completeSpokeTransitionOutsideLock(transition.leaderNodeId(), transition.leaderUrl(), false);
 		}
 	}
 
-	private SpokeTransition transitionToSpokeLocked(String leaderNodeId, String leaderUrl, long leaderEpoch) {
+	private SpokeTransition transitionToSpokeLocked(
+		String leaderNodeId, String leaderUrl, long leaderEpoch, String leaderStorageInstanceId) {
 		String normUrl = stripTrailingSlash(leaderUrl);
+		long normalizedEpoch = Math.max(1L, leaderEpoch);
 		if (mode == ClusterMode.SPOKE && Objects.equals(leaderNodeId, activeHubNodeId) && activeHubUrl != null
-				&& !activeHubUrl.isBlank() && leaderEpoch <= this.activeHubEpoch) {
-			// Already attached to this exact Hub node; avoid multi-NIC URL churn across interfaces
+				&& !activeHubUrl.isBlank() && normalizedEpoch <= this.activeHubEpoch) {
+			// Already attached to this exact Hub node at an equal-or-older epoch; avoid multi-NIC URL churn
 			return new SpokeTransition(activeHubNodeId, activeHubUrl, false);
 		}
-		boolean changedLeader = mode != ClusterMode.SPOKE || !leaderNodeId.equals(activeHubNodeId)
-				|| !normUrl.equals(activeHubUrl);
+		boolean changedLeader = mode != ClusterMode.SPOKE || !Objects.equals(leaderNodeId, activeHubNodeId)
+				|| !Objects.equals(normUrl, activeHubUrl) || normalizedEpoch > this.activeHubEpoch;
+		String myStorageId = store.storageInstanceId();
+		String trimmedLeaderStorage = leaderStorageInstanceId != null ? leaderStorageInstanceId.trim() : "";
+		boolean confirmedSharedStore = !trimmedLeaderStorage.isEmpty() && trimmedLeaderStorage.equals(myStorageId);
+		boolean confirmedRemoteStore = !trimmedLeaderStorage.isEmpty() && !trimmedLeaderStorage.equals(myStorageId);
+		HubLeaseFile localLease = (!confirmedSharedStore && !confirmedRemoteStore) ? readHubLeaseFile() : null;
+		boolean sameSharedDataDir = confirmedSharedStore
+				|| (!confirmedRemoteStore && localLease != null && Objects.equals(localLease.nodeId(), leaderNodeId));
 
 		if (changedLeader) {
 			stopSpokeReplicationStream();
-			this.verifiedReplicaReady = false;
+			if (!sameSharedDataDir) {
+				this.verifiedReplicaReady = false;
+			}
 		}
-		this.activeHubEpoch = Math.max(1L, leaderEpoch);
-		this.epoch = Math.max(this.epoch, leaderEpoch);
+		this.activeHubEpoch = normalizedEpoch;
+		this.epoch = Math.max(this.epoch, normalizedEpoch);
 		this.activeHubNodeId = leaderNodeId;
 		this.activeHubUrl = normUrl;
 		this.mode = ClusterMode.SPOKE;
-		store.recordLocalHubLeadership(this.activeHubEpoch);
+		store.recordPendingSpokeTransition(this.activeHubEpoch, leaderNodeId, changedLeader && !sameSharedDataDir);
 
 		TigerTeamMdnsService mdns = this.mdnsService;
 		if (mdns != null) {
@@ -2029,17 +2102,21 @@ public class TigerTeamClusterService {
 									this.epoch, store.globalLastEventSeq(), this.nodeId)) {
 						LOG.infof("Stepping down from HUB to SPOKE: peer %s outranks us (epoch %d vs %d)",
 								cand.health().nodeId(), cand.health().epoch(), this.epoch);
-						becomeSpoke(cand.health().nodeId(), cand.url(), cand.health().epoch());
+						becomeSpoke(cand.health().nodeId(), cand.url(), cand.health().epoch(),
+								cand.health().storageInstanceId());
 					}
 				});
 			}
-		} else if (mode == ClusterMode.SPOKE && !peer.nodeId().equals(activeHubNodeId) && peer.epoch() > this.epoch) {
+		} else if (mode == ClusterMode.SPOKE && !peer.nodeId().equals(activeHubNodeId)
+				&& peer.epoch() > this.activeHubEpoch && peer.epoch() >= store.lastObservedLeaderEpoch()) {
 			clusterScheduler.execute(() -> {
 				TigerTeamMdnsService mdns = this.mdnsService;
 				HubCandidate cand = probePeerCandidates(mdns, peer);
 				if (cand != null && isCompatibleCluster(cand.health().clusterId())
-						&& cand.health().epoch() >= this.epoch) {
-					becomeSpoke(cand.health().nodeId(), cand.url(), cand.health().epoch());
+						&& !isSameClusterStaleEpoch(cand.health())
+						&& cand.health().epoch() >= Math.max(this.activeHubEpoch, store.lastObservedLeaderEpoch())) {
+					becomeSpoke(cand.health().nodeId(), cand.url(), cand.health().epoch(),
+							cand.health().storageInstanceId());
 				}
 			});
 		}
@@ -2156,15 +2233,16 @@ public class TigerTeamClusterService {
 		}
 		HubHealth h = (activeHubUrl == null || activeHubUrl.isBlank()) ? null
 				: probeHubHealthShort(activeHubUrl, Duration.ofMillis(900));
-		if (h == null || h.mode() != ClusterMode.HUB) {
+		if (h == null || h.mode() != ClusterMode.HUB || isSameClusterStaleEpoch(h)) {
 			if (activeHubUrl != null && !activeHubUrl.isBlank()) {
 				this.lastUnreachableHubUrl = activeHubUrl;
 				this.lastHubUnreachableAtMs = System.currentTimeMillis();
 			}
-			LOG.infof("Active HUB %s (%s) is unreachable — starting failover election", activeHubNodeId, activeHubUrl);
+			LOG.infof("Active HUB %s (%s) is unreachable or stale — starting failover election", activeHubNodeId,
+					activeHubUrl);
 			triggerFailoverElection();
 		} else if (!h.nodeId().equals(activeHubNodeId) || h.epoch() > this.activeHubEpoch) {
-			becomeSpoke(h.nodeId(), activeHubUrl, h.epoch());
+			becomeSpoke(h.nodeId(), activeHubUrl, h.epoch(), h.storageInstanceId());
 		}
 	}
 
@@ -2172,7 +2250,7 @@ public class TigerTeamClusterService {
 		HubHealth h = (activeHubUrl == null || activeHubUrl.isBlank()) ? null
 				: probeHubHealthShort(activeHubUrl, Duration.ofMillis(900));
 		if (h != null && h.mode() == ClusterMode.HUB && !nodeId.equals(h.nodeId()) && !isSameClusterStaleEpoch(h)) {
-			becomeSpoke(h.nodeId(), activeHubUrl, h.epoch());
+			becomeSpoke(h.nodeId(), activeHubUrl, h.epoch(), h.storageInstanceId());
 		} else {
 			if (activeHubUrl != null && !activeHubUrl.isBlank()) {
 				this.lastUnreachableHubUrl = activeHubUrl;
@@ -2195,19 +2273,15 @@ public class TigerTeamClusterService {
 					|| (Objects.equals(activeHubUrl, lastUnreachableHubUrl)
 							&& (System.currentTimeMillis() - lastHubUnreachableAtMs) < 1_500L)) ? null
 									: probeHubHealthShort(activeHubUrl, Duration.ofMillis(700));
-			if (current != null && current.mode() == ClusterMode.HUB) {
-				if (!current.nodeId().equals(activeHubNodeId) || current.epoch() > this.epoch) {
-					transition = transitionToSpokeLocked(current.nodeId(), activeHubUrl, current.epoch());
+			if (current != null && current.mode() == ClusterMode.HUB && !isSameClusterStaleEpoch(current)) {
+				if (!current.nodeId().equals(activeHubNodeId) || current.epoch() > this.activeHubEpoch) {
+					transition = transitionToSpokeLocked(current.nodeId(), activeHubUrl, current.epoch(),
+							current.storageInstanceId());
 				}
 			} else {
 				if (activeHubUrl != null && !activeHubUrl.isBlank()) {
 					this.lastUnreachableHubUrl = activeHubUrl;
 					this.lastHubUnreachableAtMs = System.currentTimeMillis();
-				}
-				if (!verifiedReplicaReady || store.globalLastEventSeq() < verifiedLocalSeq) {
-					LOG.warnf("Skipping failover promotion on %s: standby replica never completed initial verification",
-							nodeId);
-					return;
 				}
 				transition = discoverOrElectHubLocked(Math.min(150, config.discoveryTimeoutMs()), false);
 			}
@@ -2221,13 +2295,48 @@ public class TigerTeamClusterService {
 		}
 	}
 
+	private HubCandidate findBestReachableLocalOrVoterHub(String skipDeadUrl, String skipDeadNodeId) {
+		String normSkip = (skipDeadUrl != null && !skipDeadUrl.isBlank()) ? stripTrailingSlash(skipDeadUrl) : null;
+		HubCandidate best = null;
+		HubLeaseFile localOwnerLease = readHubLeaseFile();
+		if (localOwnerLease != null && !nodeId.equals(localOwnerLease.nodeId())
+				&& isRemotePeerUrl(localOwnerLease.url())) {
+			String leaseUrl = stripTrailingSlash(localOwnerLease.url().trim());
+			if (!Objects.equals(leaseUrl, normSkip)
+					&& (skipDeadNodeId == null || !Objects.equals(localOwnerLease.nodeId(), skipDeadNodeId))
+					&& isLocalProtocolCompatibleWith(localOwnerLease.protocolVersion(),
+							localOwnerLease.minProtocolVersion())) {
+				HubHealth lh = probeHubHealthShort(leaseUrl, Duration.ofMillis(700));
+				if (lh != null && lh.mode() == ClusterMode.HUB && !nodeId.equals(lh.nodeId())
+						&& isCompatibleCluster(lh.clusterId()) && !isSameClusterStaleEpoch(lh)
+						&& isLocalProtocolCompatibleWith(lh.protocolVersion(), lh.minProtocolVersion())) {
+					best = new HubCandidate(leaseUrl, lh);
+				}
+			}
+		}
+		HubCandidate voterBest = findBestReachableVoterHub(skipDeadUrl, skipDeadNodeId);
+		if (voterBest != null && (best == null
+				|| outranks(voterBest.health().epoch(), voterBest.health().globalLastSeq(), voterBest.health().nodeId(),
+						best.health().epoch(), best.health().globalLastSeq(), best.health().nodeId()))) {
+			best = voterBest;
+		}
+		return best;
+	}
+
 	private HubCandidate findBestReachableVoterHub(String skipDeadUrl, String skipDeadNodeId) {
 		if (!isPeerElectionRpcEnabled()) {
 			return null;
 		}
 		String normSkip = (skipDeadUrl != null && !skipDeadUrl.isBlank()) ? stripTrailingSlash(skipDeadUrl) : null;
+		final List<ClusterVoter> voters;
+		try {
+			voters = store.listClusterVoters();
+		} catch (RuntimeException e) {
+			LOG.warn("Could not read cluster_voters while probing reachable Hub peers", e);
+			return null;
+		}
 		HubCandidate best = null;
-		for (ClusterVoter v : store.listClusterVoters()) {
+		for (ClusterVoter v : voters) {
 			if (v == null || v.clusterUrl() == null || v.clusterUrl().isBlank()
 					|| store.storageInstanceId().equals(v.storageInstanceId())) {
 				continue;
@@ -2277,14 +2386,22 @@ public class TigerTeamClusterService {
 					: (activeHubUrl != null && !activeHubUrl.isBlank() ? stripTrailingSlash(activeHubUrl) : null);
 			String knownDeadNodeId = initialBoot ? null : activeHubNodeId;
 
-			HubCandidate existingHub = findBestReachableVoterHub(knownDeadUrl, knownDeadNodeId);
+			HubCandidate existingHub = findBestReachableLocalOrVoterHub(knownDeadUrl, knownDeadNodeId);
 			if (existingHub != null) {
-				becomeSpoke(existingHub.health().nodeId(), existingHub.url(), existingHub.health().epoch());
+				becomeSpoke(existingHub.health().nodeId(), existingHub.url(), existingHub.health().epoch(),
+						existingHub.health().storageInstanceId());
 				return;
 			}
 
+			final List<ClusterVoter> persistedVoters;
+			try {
+				persistedVoters = store.listClusterVoters();
+			} catch (RuntimeException e) {
+				LOG.warn("Aborting quorum election: failed to read cluster_voters from local store", e);
+				return;
+			}
 			Map<String, ClusterVoter> votersByStorage = new LinkedHashMap<>();
-			for (ClusterVoter v : store.listClusterVoters()) {
+			for (ClusterVoter v : persistedVoters) {
 				if (v != null && v.storageInstanceId() != null && !v.storageInstanceId().isBlank()) {
 					votersByStorage.put(v.storageInstanceId(), v);
 				}
@@ -2315,15 +2432,23 @@ public class TigerTeamClusterService {
 				if (shuttingDown.get() || mode == ClusterMode.HUB) {
 					return;
 				}
-				HubCandidate winner = findBestReachableVoterHub(knownDeadUrl, knownDeadNodeId);
+				HubCandidate winner = findBestReachableLocalOrVoterHub(knownDeadUrl, knownDeadNodeId);
 				if (winner != null) {
-					becomeSpoke(winner.health().nodeId(), winner.url(), winner.health().epoch());
+					becomeSpoke(winner.health().nodeId(), winner.url(), winner.health().epoch(),
+							winner.health().storageInstanceId());
 					return;
 				}
 			}
 
+			if (!isPeerElectionRpcEnabled() && quorum > 1) {
+				LOG.warnf(
+						"Failover election skipped self-vote (peerElectionRpcEnabled=false, 1/%d votes < quorum=%d) — failing closed in SPOKE mode until quorum or active Hub is reachable",
+						totalVoters, quorum);
+				return;
+			}
+
 			long highestObservedTerm = 0L;
-			int maxRounds = isPeerElectionRpcEnabled() ? 3 : 1;
+			int maxRounds = isPeerElectionRpcEnabled() ? 4 : 1;
 
 			for (int round = 0; round < maxRounds; round++) {
 				if (shuttingDown.get() || mode == ClusterMode.HUB) {
@@ -2337,10 +2462,10 @@ public class TigerTeamClusterService {
 						Thread.currentThread().interrupt();
 						return;
 					}
-					HubCandidate grantedWinner = findBestReachableVoterHub(knownDeadUrl, knownDeadNodeId);
+					HubCandidate grantedWinner = findBestReachableLocalOrVoterHub(knownDeadUrl, knownDeadNodeId);
 					if (grantedWinner != null) {
 						becomeSpoke(grantedWinner.health().nodeId(), grantedWinner.url(),
-								grantedWinner.health().epoch());
+								grantedWinner.health().epoch(), grantedWinner.health().storageInstanceId());
 						return;
 					}
 				}
@@ -2351,20 +2476,21 @@ public class TigerTeamClusterService {
 					if (shuttingDown.get() || mode == ClusterMode.HUB) {
 						return;
 					}
-					if (!initialBoot && (!verifiedReplicaReady || store.globalLastEventSeq() < verifiedLocalSeq)) {
+					if (!canPromoteLocalStoreLocked(initialBoot)) {
 						return;
 					}
 					long baseTerm = Math.max(Math.max(this.epoch, store.currentPersistedEpoch()), highestObservedTerm);
-					myLastLogEpoch = store.lastAuthoritativeEpoch();
+					myLastLogEpoch = store.verifiedLogEpoch();
 					myLastSeq = store.globalLastEventSeq();
 					candidateEpoch = baseTerm + 1L;
 				}
 
 				if (!store.tryCastPersistedVote(candidateEpoch, nodeId)) {
 					highestObservedTerm = Math.max(highestObservedTerm, store.currentPersistedEpoch());
-					HubCandidate winner = findBestReachableVoterHub(knownDeadUrl, knownDeadNodeId);
+					HubCandidate winner = findBestReachableLocalOrVoterHub(knownDeadUrl, knownDeadNodeId);
 					if (winner != null) {
-						becomeSpoke(winner.health().nodeId(), winner.url(), winner.health().epoch());
+						becomeSpoke(winner.health().nodeId(), winner.url(), winner.health().epoch(),
+								winner.health().storageInstanceId());
 						return;
 					}
 					continue;
@@ -2405,8 +2531,8 @@ public class TigerTeamClusterService {
 										&& !Objects.equals(stripTrailingSlash(vr.activeHubUrl()), knownDeadUrl)) {
 									HubHealth hh = probeHubHealthShort(vr.activeHubUrl(), Duration.ofMillis(600));
 									if (hh != null && hh.mode() == ClusterMode.HUB && !nodeId.equals(hh.nodeId())
-											&& isCompatibleCluster(hh.clusterId()) && hh.epoch() >= myLastLogEpoch) {
-										becomeSpoke(hh.nodeId(), vr.activeHubUrl(), hh.epoch());
+											&& isCompatibleCluster(hh.clusterId()) && !isSameClusterStaleEpoch(hh)) {
+										becomeSpoke(hh.nodeId(), vr.activeHubUrl(), hh.epoch(), hh.storageInstanceId());
 										return;
 									}
 								}
@@ -2417,14 +2543,62 @@ public class TigerTeamClusterService {
 					}
 				}
 
+				if (highestObservedTerm > candidateEpoch) {
+					// Raft §5.1: a peer reported a higher term; immediately re-run at highestObservedTerm + 1
+					// so the elected leader's epoch strictly outranks all observed terms in the cluster.
+					continue;
+				}
+
 				if (grantedVoterStores.size() >= quorum) {
-					tryAcquireLocalHubFileLock();
 					boolean promoted = false;
+					boolean supersededRound = false;
+					boolean localLockBusy = false;
 					synchronized (electionLock) {
 						if (!shuttingDown.get() && mode != ClusterMode.HUB) {
-							promoteSelfToHubLocked(candidateEpoch);
-							promoted = true;
+							TigerTeamStore.PersistedReplicaState durableNow = store.readPersistedReplicaState();
+							long durableTermNow = store.currentPersistedEpoch();
+							boolean ballotStillOurs = durableNow.readSucceeded()
+									&& durableNow.votedForEpoch() == candidateEpoch
+									&& nodeId.equals(durableNow.votedForNodeId());
+							boolean readyNow = durableNow.hasDurableVerifiedState()
+									&& canPromoteLocalStoreLocked(initialBoot);
+							if (this.epoch == candidateEpoch && this.activeHubEpoch < candidateEpoch
+									&& durableTermNow == candidateEpoch && ballotStillOurs && readyNow) {
+								if (tryAcquireLocalHubFileLock()) {
+									promoteSelfToHubLocked(candidateEpoch);
+									promoted = true;
+								} else {
+									localLockBusy = true;
+								}
+							} else {
+								supersededRound = true;
+								highestObservedTerm = Math.max(highestObservedTerm,
+										Math.max(this.epoch, durableTermNow));
+							}
 						}
+					}
+					if (localLockBusy) {
+						LOG.warnf(
+								"Quorum obtained for candidateEpoch=%d on %s, but another local process holds hub.lock in %s — staying SPOKE",
+								candidateEpoch, nodeId, store.dataDirPath());
+						HubCandidate winner = findBestReachableLocalOrVoterHub(knownDeadUrl, knownDeadNodeId);
+						if (winner != null) {
+							becomeSpoke(winner.health().nodeId(), winner.url(), winner.health().epoch(),
+									winner.health().storageInstanceId());
+						}
+						return;
+					}
+					if (supersededRound) {
+						LOG.infof(
+								"Discarding superseded quorum round for candidateEpoch=%d on %s (currentEpoch=%d, persistedEpoch=%d)",
+								candidateEpoch, nodeId, this.epoch, store.currentPersistedEpoch());
+						HubCandidate winner = findBestReachableLocalOrVoterHub(knownDeadUrl, knownDeadNodeId);
+						if (winner != null) {
+							becomeSpoke(winner.health().nodeId(), winner.url(), winner.health().epoch(),
+									winner.health().storageInstanceId());
+							return;
+						}
+						continue;
 					}
 					if (promoted && isPeerElectionRpcEnabled()) {
 						LeaderAnnouncement ann = new LeaderAnnouncement(store.clusterId(), nodeId, myStorageId,
@@ -2483,8 +2657,7 @@ public class TigerTeamClusterService {
 				&& !activeHubUrl.isBlank() && !Objects.equals(req.candidateNodeId(), activeHubNodeId)
 				&& !isOwnLocalUrl(activeHubUrl)) {
 			HubHealth liveHub = probeHubHealthShort(activeHubUrl, Duration.ofMillis(500));
-			if (liveHub != null && liveHub.mode() == ClusterMode.HUB
-					&& liveHub.epoch() >= store.lastAuthoritativeEpoch()) {
+			if (liveHub != null && liveHub.mode() == ClusterMode.HUB && !isSameClusterStaleEpoch(liveHub)) {
 				return new VoteResponse(false, Math.max(this.epoch, liveHub.epoch()), store.storageInstanceId(),
 						liveHub.nodeId(), activeHubUrl);
 			}
@@ -2496,7 +2669,7 @@ public class TigerTeamClusterService {
 				return new VoteResponse(false, this.epoch, store.storageInstanceId(), activeHubNodeId, activeHubUrl);
 			}
 			long myTerm = Math.max(this.epoch, store.currentPersistedEpoch());
-			long myLastLogEpoch = store.lastAuthoritativeEpoch();
+			long myLastLogEpoch = store.verifiedLogEpoch();
 			long mySeq = store.globalLastEventSeq();
 			if (req.candidateEpoch() < myTerm || (mode == ClusterMode.HUB && req.candidateEpoch() <= myTerm)) {
 				return new VoteResponse(false, myTerm, store.storageInstanceId(),
@@ -2541,15 +2714,21 @@ public class TigerTeamClusterService {
 		if (h == null || h.mode() != ClusterMode.HUB || !ann.leaderNodeId().equals(h.nodeId())) {
 			return;
 		}
-		long minAuthoritativeEpoch = (mode == ClusterMode.HUB) ? this.epoch : store.lastAuthoritativeEpoch();
-		if (h.epoch() < minAuthoritativeEpoch && !outranks(h.epoch(), h.globalLastSeq(), h.nodeId(),
-				minAuthoritativeEpoch, store.globalLastEventSeq(), nodeId)) {
+		long minObservedLeaderEpoch = (mode == ClusterMode.HUB) ? Math.max(this.epoch, store.lastObservedLeaderEpoch())
+				: store.lastObservedLeaderEpoch();
+		if (h.epoch() < minObservedLeaderEpoch) {
 			return;
 		}
-		if (ann.leaderStorageId() != null && !ann.leaderStorageId().isBlank()) {
-			store.upsertClusterVoter(ann.leaderStorageId(), ann.leaderNodeId(), leaderUrl);
+		if (mode == ClusterMode.HUB && h.epoch() == this.epoch && !outranks(h.epoch(), h.globalLastSeq(), h.nodeId(),
+				this.epoch, store.globalLastEventSeq(), nodeId)) {
+			return;
 		}
-		becomeSpoke(ann.leaderNodeId(), leaderUrl, h.epoch());
+		String resolvedStorageId = (h.storageInstanceId() != null && !h.storageInstanceId().isBlank())
+				? h.storageInstanceId() : ann.leaderStorageId();
+		if (resolvedStorageId != null && !resolvedStorageId.isBlank()) {
+			store.upsertClusterVoter(resolvedStorageId, ann.leaderNodeId(), leaderUrl);
+		}
+		becomeSpoke(ann.leaderNodeId(), leaderUrl, h.epoch(), resolvedStorageId);
 	}
 
 	private void periodicClusterMaintenance() {
@@ -2568,7 +2747,7 @@ public class TigerTeamClusterService {
 									this.epoch, store.globalLastEventSeq(), this.nodeId)) {
 						LOG.infof("Stepping down from HUB to SPOKE: configured Hub %s (%s) is online at epoch=%d",
 								h.nodeId(), candidateUrl, h.epoch());
-						becomeSpoke(h.nodeId(), candidateUrl, h.epoch());
+						becomeSpoke(h.nodeId(), candidateUrl, h.epoch(), h.storageInstanceId());
 						return;
 					}
 				}
@@ -2576,7 +2755,7 @@ public class TigerTeamClusterService {
 
 			// 2. Check shared hub.json (using full outranks tie-break so equal-epoch races also converge!)
 			HubLeaseFile lease = readHubLeaseFile();
-			if (lease != null && !nodeId.equals(lease.nodeId())
+			if (lease != null && !nodeId.equals(lease.nodeId()) && isRemotePeerUrl(lease.url())
 					&& isLocalProtocolCompatibleWith(lease.protocolVersion(), lease.minProtocolVersion())) {
 				HubHealth h = probeHubHealth(lease.url());
 				if (h != null && h.mode() == ClusterMode.HUB && !nodeId.equals(h.nodeId())
@@ -2586,7 +2765,7 @@ public class TigerTeamClusterService {
 								store.globalLastEventSeq(), this.nodeId))) {
 					LOG.infof("Stepping down from HUB to SPOKE via hub.json lease (leader=%s, epoch=%d)", h.nodeId(),
 							h.epoch());
-					becomeSpoke(h.nodeId(), lease.url(), h.epoch());
+					becomeSpoke(h.nodeId(), lease.url(), h.epoch(), h.storageInstanceId());
 					return;
 				}
 			}
@@ -2597,7 +2776,8 @@ public class TigerTeamClusterService {
 					voterHub.health().nodeId(), this.epoch, store.globalLastEventSeq(), this.nodeId)) {
 				LOG.infof("Stepping down from HUB to SPOKE: voter Hub %s (%s) outranks us (epoch=%d vs %d)",
 						voterHub.health().nodeId(), voterHub.url(), voterHub.health().epoch(), this.epoch);
-				becomeSpoke(voterHub.health().nodeId(), voterHub.url(), voterHub.health().epoch());
+				becomeSpoke(voterHub.health().nodeId(), voterHub.url(), voterHub.health().epoch(),
+						voterHub.health().storageInstanceId());
 				return;
 			}
 			store.upsertClusterVoter(store.storageInstanceId(), nodeId, advertisedClusterUrl());
@@ -2689,17 +2869,29 @@ public class TigerTeamClusterService {
 						} else {
 							boolean adoptedNewClusterId = !Objects.equals(clusterIdBeforeImport, store.clusterId());
 							long localSeqNow = store.globalLastEventSeq();
-							if (sharedStorageWithHub || localSeqNow == snap.globalLastSeq()) {
+							if ((sharedStorageWithHub && localSeqNow >= snap.globalLastSeq())
+									|| localSeqNow == snap.globalLastSeq()) {
 								this.verifiedReplicaReady = true;
 								this.verifiedLeaderNodeId = this.activeHubNodeId;
 								this.verifiedLocalSeq = localSeqNow;
+								if (!sharedStorageWithHub) {
+									store.recordVerifiedReplicaSync(snap.hubEpoch(), localSeqNow);
+								} else {
+									store.clearSharedStoragePendingSyncAtOrBelow(snap.hubEpoch());
+								}
 							} else {
 								this.verifiedReplicaReady = false;
+								if (!sharedStorageWithHub) {
+									store.recordPendingSpokeTransition(Math.max(this.activeHubEpoch, snap.hubEpoch()),
+											this.activeHubNodeId, true);
+								}
 							}
 							this.activeHubEpoch = Math.max(this.activeHubEpoch, snap.hubEpoch());
 							this.epoch = adoptedNewClusterId ? Math.max(store.currentPersistedEpoch(), snap.hubEpoch())
 									: Math.max(this.epoch, snap.hubEpoch());
-							store.recordLocalHubLeadership(this.activeHubEpoch);
+							if (!sharedStorageWithHub && this.verifiedReplicaReady) {
+								store.recordObservedClusterTerm(this.activeHubEpoch, this.activeHubNodeId);
+							}
 						}
 					}
 				}
