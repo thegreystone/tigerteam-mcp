@@ -35,6 +35,7 @@ import tools.jackson.databind.ObjectMapper;
 
 import java.io.BufferedReader;
 import java.io.BufferedWriter;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStreamReader;
 import java.io.OutputStreamWriter;
@@ -83,6 +84,32 @@ class TwoProcessReplicationAndFailoverIT {
 			.build();
 
 	@Test
+	void coldWatcherBoundsClientStartupAndNeverBootstrapsData(
+		@TempDir
+		Path tempRoot) throws Exception {
+		Path unused = tempRoot.resolve("unused");
+		// A loopback port that accepts TCP connections but never responds to initialize.
+		try (var stalled = new java.net.ServerSocket(0, 1, java.net.InetAddress.getByName("127.0.0.1"))) {
+			var command = buildCommand(resolveLaunchTarget(), List.of(),
+					List.of("--watch", "--once", "--channel", "test", "--after", "0", "--max-wait", "1", "--endpoint",
+							"http://127.0.0.1:" + stalled.getLocalPort() + "/mcp"));
+			var builder = new ProcessBuilder(command);
+			builder.environment().put("TIGERTEAM_DATA_DIR", unused.toString());
+			Process watch = builder.start();
+			try {
+				assertTrue(watch.waitFor(5, TimeUnit.SECONDS), "Cold watcher exceeded its initialization deadline");
+				assertEquals(4, watch.exitValue(),
+						new String(watch.getErrorStream().readAllBytes(), StandardCharsets.UTF_8));
+				assertEquals(0, watch.getInputStream().readAllBytes().length);
+				assertFalse(Files.exists(unused));
+			} finally {
+				if (watch.isAlive())
+					watch.destroyForcibly();
+			}
+		}
+	}
+
+	@Test
 	void twoSeparateJvmsReplicateLiveOverTls13AdvertiseActualEphemeralPortAndPreserveFinalWriteAcrossFailover(
 		@TempDir
 		Path tempRoot) throws Exception {
@@ -98,6 +125,7 @@ class TwoProcessReplicationAndFailoverIT {
 		SpawnedServer hub = startServer(target, hubDataDir, null, true, true, 0);
 		SpawnedServer spokeA = null;
 		SpawnedServer spokeB = null;
+		Process watch = null;
 		try {
 			int hubHttpPort = hub.boundHttpPort.get(20, TimeUnit.SECONDS);
 			assertTrue(hubHttpPort > 0);
@@ -219,6 +247,31 @@ class TwoProcessReplicationAndFailoverIT {
 						&& hB.path("globalLastSeq").asLong() >= finalAckedSeq) ? Boolean.TRUE : null;
 			});
 
+			// Start the packaged watcher against a real Spoke, including one catch-up event.
+			Path watchOut = tempRoot.resolve("watch.ndjson");
+			Path watchErr = tempRoot.resolve("watch.err");
+			Path unusedData = tempRoot.resolve("unused-watch-data");
+			var watchCommand = buildCommand(target, List.of(),
+					List.of("--watch", "--stream", "--channel", "live-failover", "--endpoint",
+							spokeALoopbackUrl + "/mcp", "--after", Long.toString(finalAckedSeq - 1), "--event-types",
+							"MESSAGE_POSTED,DOCUMENT_UPDATED", "--max-wait", "40"));
+			var watcher = new ProcessBuilder(watchCommand).redirectOutput(watchOut.toFile())
+					.redirectError(watchErr.toFile());
+			watcher.environment().put("TIGERTEAM_DATA_DIR", unusedData.toString());
+			watch = watcher.start();
+			final Process liveWatch = watch;
+			JsonNode catchup = awaitCondition("watcher reads the last acknowledged message", Duration.ofSeconds(10),
+					() -> {
+						if (!liveWatch.isAlive())
+							throw new IllegalStateException(Files.readString(watchErr));
+						String output = Files.readString(watchOut);
+						return output.endsWith("\n") ? mapper.readTree(output.lines().findFirst().orElseThrow()) : null;
+					});
+			assertEquals(Long.toString(finalAckedSeq), catchup.path("events").path(0).path("seq").asString());
+			assertFalse(catchup.path("clusterId").asString("").isBlank());
+			assertFalse(Files.exists(unusedData));
+			assertFalse(Files.readString(watchOut).contains("Final acknowledged Hub message"));
+
 			// 6. Stop Hub abruptly -> 2/3 persisted Raft quorum must elect AT MOST ONE new HUB (the other attaches as SPOKE!)
 			hub.close();
 
@@ -286,6 +339,34 @@ class TwoProcessReplicationAndFailoverIT {
 			assertTrue(aSucceeded ^ bSucceeded,
 					"At most ONE conflicting expectedVersion=1 write across the two surviving spokes may succeed (a="
 							+ aSucceeded + ", b=" + bSucceeded + ")");
+			JsonNode wake = awaitCondition("watcher follows Hub failover", Duration.ofSeconds(22), () -> {
+				if (!liveWatch.isAlive())
+					throw new IllegalStateException(Files.readString(watchErr));
+				String output = Files.readString(watchOut);
+				if (!output.endsWith("\n"))
+					return null;
+				for (String line : output.lines().toList()) {
+					JsonNode batch = mapper.readTree(line);
+					for (JsonNode event : batch.path("events")) {
+						if ("DOCUMENT_UPDATED".equals(event.path("type").asString()))
+							return batch;
+					}
+				}
+				return null;
+			});
+			assertEquals(catchup.path("clusterId"), wake.path("clusterId"));
+			assertEquals(catchup.path("lastSeq"), wake.path("afterSeq"));
+			assertFalse(Files.exists(unusedData));
+			watch.destroy();
+
+			// A real poll clamps to afterSeq, so a channel-tail probe must catch this instead.
+			ByteArrayOutputStream errors = new ByteArrayOutputStream();
+			int mismatch = TigerTeamWatch.run(
+					new String[] {"--watch", "--once", "--channel", "live-failover", "--endpoint",
+							spokeALoopbackUrl + "/mcp", "--after", Long.toString(Long.MAX_VALUE), "--max-wait", "2"},
+					new java.io.PrintStream(java.io.OutputStream.nullOutputStream()), new java.io.PrintStream(errors));
+			assertEquals(6, mismatch, errors::toString);
+			assertTrue(errors.toString().contains("lastEventSeq"), errors::toString);
 
 			// Verify both replicas converge to the identical winning PLAN.md v2 and exact single copy of final message!
 			String expectedWinnerPlan = aSucceeded ? "# Plan A (from node A)\n" : "# Plan B (from node B)\n";
@@ -404,6 +485,8 @@ class TwoProcessReplicationAndFailoverIT {
 					.timeout(Duration.ofSeconds(5)).GET().build(), HttpResponse.BodyHandlers.ofString());
 			assertEquals(200, spokeRevsResp.statusCode());
 		} finally {
+			if (watch != null && watch.isAlive())
+				watch.destroyForcibly();
 			if (spokeB != null) {
 				spokeB.close();
 			}

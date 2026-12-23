@@ -319,6 +319,24 @@ class NativeImageSanityIT {
 
 			// 9. Co-hosted loopback HTTP Operator Console (/) + /api/channels + Streamable HTTP (/mcp)
 			String loopbackBaseUrl = awaitHubLoopbackUrl(tempDataDir.resolve("hub.json"), 5_000);
+			Path watchData = tempDataDir.resolve("unused-watch-data");
+			var watchBuilder = new ProcessBuilder(binary.toAbsolutePath().toString(), "--watch", "--once", "--endpoint",
+					loopbackBaseUrl + "/mcp", "--channel", "native-smoke", "--after", "0", "--max-wait", "8");
+			watchBuilder.environment().put("TIGERTEAM_DATA_DIR", watchData.toString());
+			Process watcher = watchBuilder.start();
+			try {
+				assertTrue(watcher.waitFor(12, java.util.concurrent.TimeUnit.SECONDS), "Native --watch stalled");
+				assertEquals(0, watcher.exitValue(),
+						new String(watcher.getErrorStream().readAllBytes(), StandardCharsets.UTF_8));
+				String line = new String(watcher.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+				assertEquals(1L, line.lines().count());
+				assertEquals("native-smoke",
+						new tools.jackson.databind.ObjectMapper().readTree(line).path("channel").asString());
+				assertFalse(Files.exists(watchData));
+			} finally {
+				if (watcher.isAlive())
+					watcher.destroyForcibly();
+			}
 			HttpClient http = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1)
 					.connectTimeout(Duration.ofSeconds(3)).build();
 

@@ -62,6 +62,10 @@ public final class TigerTeamMain {
 	}
 
 	public static void main(String[] args) {
+		if (java.util.Arrays.asList(args).contains("--watch")) {
+			System.exit(TigerTeamWatch.run(args, System.out, System.err));
+			return;
+		}
 		applyZeroConfigBootstrap(args, System.console() != null, System.getenv(), System.getProperties(),
 				TigerTeamMain::isTcpPortAvailable);
 		Quarkus.run(args);

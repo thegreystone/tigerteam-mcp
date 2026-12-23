@@ -139,7 +139,9 @@ public class TigerTeamTools {
 	public String getClusterStatus(McpConnection connection) {
 		eventHub.recordGlobalToolCall(connection, null);
 		try {
-			return toJson(cluster.getClusterStatus());
+			tools.jackson.databind.node.ObjectNode status = mapper.valueToTree(cluster.getClusterStatus());
+			status.put("clusterId", cluster.adoptedClusterId());
+			return toJson(status);
 		} catch (Exception e) {
 			throw failure("getClusterStatus failed", e);
 		}

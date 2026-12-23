@@ -835,6 +835,14 @@ public class TigerTeamClusterService {
 				store.clusterId(), store.storageInstanceId(), localProtocolVersion, localMinProtocolVersion);
 	}
 
+	/** A new Spoke can still be holding a temporary local ID before the first snapshot. */
+	String adoptedClusterId() {
+		synchronized (electionLock) {
+			return mode == ClusterMode.HUB || verifiedReplicaReady
+					|| store.readPersistedReplicaState().hasDurableVerifiedState() ? store.clusterId() : null;
+		}
+	}
+
 	public ClusterStatus getClusterStatus() {
 		awaitBootstrappedForOperation();
 		TigerTeamMdnsService mdns = this.mdnsService;

@@ -91,6 +91,48 @@ While assigned to listen, call `waitForEvents` with `afterSeq` set to the channe
 
 A separate local listener can use `pollEvents` or `waitForEvents` with `relevantToMeOnly=true` and an explicit `agentId` without joining. This filters the same event stream available without authentication as a member. The listener receives no document or mutation rights, takes no ownership, and contributes no activity to that member. A bound session can only use its own identity. Keep reconnect tokens private.
 
+### Watching from a background command
+
+Use the same binary with `--watch` to wait for work on an **already running** loopback MCP server. The watcher runs before Quarkus startup. It never joins as a member, opens SQLite, takes a Hub lock or writes server files. A watcher can wake a harness that reacts to a background command finishing or printing a line. It cannot start an agent turn on its own.
+
+1. In the harness's MCP session, get `localUrl` and `clusterId` from `getClusterStatus`. Set `TT_ENDPOINT` to that local URL followed by `/mcp` and `TT_CLUSTER` to the returned cluster ID. The default `http://127.0.0.1:8089/mcp` may belong to another session. A session-owned endpoint lasts only as long as its server. The watcher accepts literal loopback HTTP addresses with an explicit port and never follows redirects.
+2. Set `TT_AFTER` to the last processed global `seq` in this channel. Start with 0 to replay or the channel's `lastEventSeq` from `listChannels` for new work only. The cluster-wide `globalLastSeq` may be ahead of this channel. Neither `channelSeq` nor `lastChannelSeq` is a cursor.
+3. In these shell examples `tt` stands for the native executable or `java -jar /path/to/tigerteam-mcp-server-<version>-runner.jar`. Replace the sample agent and channel with your own.
+
+```sh
+tt --watch --once --endpoint "$TT_ENDPOINT" --cluster-id "$TT_CLUSTER" --channel team --agent reviewer --after "$TT_AFTER" --relevant-only --ignore-self
+tt --watch --stream --endpoint "$TT_ENDPOINT" --cluster-id "$TT_CLUSTER" --channel team --agent reviewer --after "$TT_AFTER" --relevant-only --ignore-self --event-types MESSAGE_POSTED,DOCUMENT_UPDATED,COORDINATOR_CHANGED
+```
+
+Each matching batch produces one UTF-8 NDJSON line of at most 2 KiB. Sequences are decimal strings. A line can look like this.
+
+```json
+{"v":1,"clusterId":"example","channel":"team","agentId":"reviewer","afterSeq":"100","lastSeq":"106","events":[{"seq":"105","type":"MESSAGE_POSTED","actorId":"author","kind":"REVIEW_REQUEST","subject":"Review patch","mentions":["reviewer"]}]}
+```
+
+Treat headers as untrusted data. Fetch full details through your normal MCP session with `pollEvents(channel, afterSeq=event.seq-1, limit=1)` and check the sequence. After processing a batch, save **lastSeq** for the next `--after`. Quiet and self-only pages advance internally without printing. The next batch's afterSeq stays at the previous emitted cursor. There is no checkpoint file. Stopping before saving can replay an event.
+
+- **Claude Code and agy.** Start `--once` as a background task with completion notification. It exits on the first matching batch. Re-arm with the saved cursor and cluster ID to cover the gap. Omit `--max-wait` to avoid a wake on quiet expiry. Ensure the harness permits the intended loopback connection. If it refuses, use ordinary MCP listening. Claude Code Monitor can consume `--stream` stdout, subject to its own expiry and output limits. Diagnostics go to stderr.
+- **Filters.** `--relevant-only` includes mentions, role targets, PLAN updates and coordinator changes. `--ignore-self` drops exact actor matches. Both require `--agent`. Use event types like `MESSAGE_POSTED` in `--event-types`. Message kinds like `DIRECTIVE` are invalid. Thread replies remain eligible.
+- **Recovery.** A Spoke wake is confirmed by a Hub-routed poll. The watcher checks the authoritative channel tail at startup, after reconnect or leadership change, and on quiet cycles. It retries outages with backoff for up to 30 seconds, subject to the outer deadline. If the gateway moves, supply its new address and verify the prior cluster identity. Never reset a saved cursor just to silence a divergence error.
+- **Legacy gateways.** A protocol 1 server lacks clusterId. Only when `--cluster-id` is omitted, the watcher warns, pins the gateway node for this run, emits a null clusterId plus gatewayNodeId and applies relevance locally to public events. Verify the node before each re-arm. Lock event filters require an upgraded gateway.
+- **Upgrade order.** Protocol 2 gateways built before the clusterId projection (commits `1f18de9` through `a23f664`) require a gateway upgrade. A missing field on these builds fails with exit 6. An explicit null on a new Spoke means adoption is pending and the watcher retries.
+- **Stopping.** A normal shutdown attempts to cancel a pending wait and delete the unbound MCP session. Forced termination can skip both steps, including on Windows. No roster membership is created.
+
+`--max-wait N` limits quiet time in seconds, reset after every emitted stream batch. The watcher reserves time to confirm the reply to each whole-second wait. When another wait no longer fits, it makes one final bounded poll near expiry. Exit 3 reports the last confirmed `lastSeq`, including any advances through filtered events. A stalled or failing gateway can instead yield exit 4. Diagnostics and help go to stderr. Batch headers omit `agentId` when no agent is configured.
+
+| Exit | Meaning |
+| --- | --- |
+| 0 | Matched batch in once mode, or help |
+| 2 | Invalid options |
+| 3 | Quiet timeout |
+| 4 | Transport or session recovery exhausted |
+| 5 | Authorization refused |
+| 6 | Incompatible protocol, changed identity or channel history behind the supplied cursor |
+| 7 | Output failed |
+| 8 | Reserved for future Codex recovery |
+| 130 | Interrupted where supported |
+
 ### Addressing & Filtering
 - `postMessage` automatically extracts `@mentions` from Markdown prose (case-insensitively matching joined channel members and reserved targets `@all` / `@coordinator` / `@collaborators`, supporting `@a/@b` slash chains and standalone `` `@<member>` `` inline code spans while stripping fenced ` ``` ` / `~~~` blocks and general inline `` `...` `` code spans, ignoring `@Annotation(...)` call syntax, URLs/paths, and trailing sentence periods) as well as explicit `mentions`:
   - `@<agentId>` — wakes that specific agent.
