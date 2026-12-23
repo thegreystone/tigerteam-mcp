@@ -1049,11 +1049,44 @@ public class TigerTeamClusterService {
 				recentEventLimit)));
 		String finalToken = (res.reconnectToken() != null && !res.reconnectToken().isBlank()) ? res.reconnectToken()
 				: (hasProvidedToken ? reconnectToken.trim() : spokeMintedToken);
-		JoinResult finalRes = new JoinResult(res.createdChannel(), res.member(),
-				TigerTeamEventView.FULL.apply(res.state(), recentEventLimit), finalToken, workerLoopHint());
+		JoinResult finalRes = withCallerGuidFromToken(new JoinResult(res.createdChannel(), res.member(),
+				TigerTeamEventView.FULL.apply(res.state(), recentEventLimit), finalToken, workerLoopHint()));
 		eventHub.rememberAgentToken(finalRes.member().channel(), finalRes.member().agentId(), finalToken);
 		syncSnapshotFromActiveHubAsync();
 		return finalRes;
+	}
+
+	/**
+	 * A Hub that predates session GUIDs answers a join without one. This node holds the reconnect
+	 * token of that join, so it states the caller's own GUID in the three places the answer names
+	 * the caller. Other members are left as the Hub sent them, and so is an answer that already
+	 * carries a GUID: a current Hub derives it from the hash it stored, which is the authority.
+	 */
+	static JoinResult withCallerGuidFromToken(JoinResult res) {
+		ChannelMember caller = res.member();
+		if (caller == null || !caller.agentGuid().isEmpty()) {
+			return res;
+		}
+		String guid = TigerTeamTlsAndAuth.agentGuidForToken(res.reconnectToken());
+		if (guid.isEmpty()) {
+			return res;
+		}
+		ChannelState state = res.state();
+		if (state != null) {
+			ChannelMember stateCaller = isCallerWithoutGuid(state.caller(), caller) ? state.caller().withAgentGuid(guid)
+					: state.caller();
+			List<ChannelMember> members = state.members() == null ? null : state.members().stream()
+					.map(m -> isCallerWithoutGuid(m, caller) ? m.withAgentGuid(guid) : m).toList();
+			state = new ChannelState(state.channel(), stateCaller, members, state.documents(), state.recentEvents(),
+					state.locks(), state.locksAvailable());
+		}
+		return new JoinResult(res.createdChannel(), caller.withAgentGuid(guid), state, res.reconnectToken(),
+				res.workerLoopHint());
+	}
+
+	private static boolean isCallerWithoutGuid(ChannelMember candidate, ChannelMember caller) {
+		return candidate != null && candidate.agentGuid().isEmpty() && caller.channel().equals(candidate.channel())
+				&& caller.agentId().equals(candidate.agentId());
 	}
 
 	public ChannelSummary leaveChannel(String channel, String agentId, String reason) {

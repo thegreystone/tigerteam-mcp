@@ -195,6 +195,11 @@
   .drawer-scroll { flex: 1; min-height: 0; overflow-y: auto; padding: 10px 12px; display: flex; flex-direction: column; gap: 8px; }
   .card { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 9px 10px; display: flex; flex-direction: column; gap: 5px; }
   .card.highlighted { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+  .agent-details summary { cursor: pointer; color: var(--muted); font-size: 11px; }
+  .agent-details dl { display: grid; grid-template-columns: max-content 1fr; align-items: baseline; gap: 2px 8px; margin: 5px 0 0; font-size: 11px; }
+  .agent-details dt { color: var(--muted); }
+  .agent-details dd { margin: 0; overflow-wrap: anywhere; }
+  .agent-details .guid { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; user-select: all; }
   .banner { display: none; background: var(--warn-bg); border: 1px solid var(--warn); color: var(--fg); border-radius: 6px; padding: 7px 9px; font-size: 11.5px; }
 
   .thread-composer { border-top: 1px solid var(--border); padding: 9px 12px; background: var(--panel); display: flex; flex-direction: column; gap: 6px; }
@@ -579,6 +584,24 @@
   let activeDrawerTab = 'agents';
   let drawerCollapsed = false;
   const memberCards = new Map();
+  const SESSION_GUID_UNAVAILABLE = 'Session GUID unavailable';
+  const AGENT_DETAIL_ROWS = [
+    { key: 'joinedAt', label: 'Member since', value: m => m.joinedAt },
+    { key: 'worktree', label: 'Worktree', value: m => m.worktree },
+    { key: 'branch', label: 'Branch', value: m => m.branch },
+    { key: 'ownerNodeId', label: 'Node', value: m => m.ownerNodeId },
+    { key: 'harness', label: 'Harness', value: m => [m.harness, m.agentVersion].filter(Boolean).join(' ') },
+    { key: 'mcpProtocolVersion', label: 'MCP protocol', value: m => m.mcpProtocolVersion },
+    { key: 'serverVersion', label: 'Server version', value: m => m.serverVersion },
+    { key: 'protocolVersion', label: 'Cluster protocol', value: m => m.protocolVersion ? ('v' + m.protocolVersion) : '' }
+  ];
+  const COPY_GUID_LABEL = 'Copy';
+  const COPY_GUID_TITLE = 'Copy session GUID';
+  // Counts roster requests, channel snapshots and membership events. A roster answer is applied only if
+  // none of these came after its request was sent: it may describe the state before them.
+  let agentsPollSeq = 0;
+  // Seq of the newest membership event that the member list reflects. An older or repeated event is not applied.
+  let memberEventSeq = 0;
   let agentsFailureStreak = 0;
   let agentsPollTimer = null;
   let agentsHubPaused = false;
@@ -1829,6 +1852,8 @@
     currentChannelSummary = null;
     staticMembersById = new Map();
     liveAgentsById = new Map();
+    agentsPollSeq++;
+    memberEventSeq = 0;
     currentDocuments = [];
     knownMembersLower = new Map();
     knownDocNames = new Set();
@@ -1978,7 +2003,12 @@
     if (byId('chTitle')) byId('chTitle').textContent = '#' + currentChannelSummary.name;
     if (byId('coordHeaderPill')) byId('coordHeaderPill').textContent = 'Coordinator: ' + coord;
 
+    // The snapshot is newer than any roster answer so far, and than a roster request still on its way.
+    // The server reads lastEventSeq before the member list, so the list reflects every event up to it.
+    // That does not hold for recentEvents, which it reads after the list.
     staticMembersById = new Map();
+    agentsPollSeq++;
+    memberEventSeq = Math.max(0, Number(currentChannelSummary.lastEventSeq) || 0);
     const memberIds = [];
     for (const m of (state.members || [])) {
       staticMembersById.set(m.agentId, m);
@@ -2106,6 +2136,7 @@
         if (ev.type === 'COORDINATOR_CHANGED' && ev.targetId && byId('coordHeaderPill')) {
           byId('coordHeaderPill').textContent = 'Coordinator: ' + ev.targetId;
         }
+        applyMembershipEvent(ev);
         triggerImmediateRosterRefresh();
       } else if (ev.type === 'LOCK_ACQUIRED' || ev.type === 'LOCK_RELEASED' || isLockMessagePosted(ev)) {
         triggerImmediateLocksRefresh();
@@ -3016,8 +3047,10 @@
       scheduleNextAgentsPoll(3000);
       return;
     }
+    const pollSeq = ++agentsPollSeq;
     try {
       const data = await api('/api/agents');
+      if (isSupersededRosterPoll(pollSeq)) return;
       agentsFailureStreak = 0;
       agentsHubPaused = false;
       const allAgents = Array.isArray(data.agents) ? data.agents : [];
@@ -3035,7 +3068,10 @@
       }
       liveAgentsById = currentLive;
       if (snapshotLoaded && currentChannel) {
-        const mergedIds = new Set([...staticMembersById.keys(), ...liveAgentsById.keys()]);
+        // From here on this answer is the member list, also while the Hub cannot be reached. The channel
+        // snapshot only seeded it: a member it lists may have left, and a session GUID it holds may be over.
+        staticMembersById = new Map(currentLive);
+        const mergedIds = new Set(staticMembersById.keys());
         bumpRenderContextIfChanged(mergedIds, knownDocNames);
         renderQuickMentionChips();
       }
@@ -3045,6 +3081,7 @@
       updateTabCounters();
       scheduleNextAgentsPoll(3000);
     } catch (_err) {
+      if (isSupersededRosterPoll(pollSeq)) return;
       agentsHubPaused = true;
       liveAgentsById.clear();
       setBannerText('agentsLivenessBanner', 'Hub unreachable — live liveness paused');
@@ -3054,6 +3091,63 @@
       agentsFailureStreak++;
       scheduleNextAgentsPoll(delay);
     }
+  }
+
+  // True when a later roster request or a channel snapshot overtook this one: its answer describes an
+  // older state and must not be shown. Polling goes on even if nothing else has scheduled the next request.
+  function isSupersededRosterPoll(pollSeq) {
+    if (pollSeq === agentsPollSeq) return false;
+    if (agentsPollTimer === null) scheduleNextAgentsPoll(3000);
+    return true;
+  }
+
+  // The session GUID that the member list holds for a member, '' when it holds none.
+  function memberGuid(agentId) {
+    const member = liveAgentsById.get(agentId) || staticMembersById.get(agentId);
+    return member && typeof member.agentGuid === 'string' ? member.agentGuid : '';
+  }
+
+  // Takes a member's session GUID out of the member list: the session has ended. The other data stays.
+  function clearMemberGuid(agentId) {
+    for (const map of [staticMembersById, liveAgentsById]) {
+      const member = map.get(agentId);
+      if (member && member.agentGuid) map.set(agentId, Object.assign({}, member, { agentGuid: '' }));
+    }
+  }
+
+  // The page has learned that a member's session ended, or that the member left. The member list is
+  // corrected at once, and a roster request still on its way is dropped: it may have been answered before.
+  function retireMemberSession(agentId, hasLeft) {
+    if (hasLeft) {
+      staticMembersById.delete(agentId);
+      liveAgentsById.delete(agentId);
+    } else {
+      clearMemberGuid(agentId);
+    }
+    agentsPollSeq++;
+    reconcileMemberCardsDom();
+  }
+
+  // Applies a membership event that has just arrived, without waiting for the roster. Events that the
+  // snapshot already covers, and events that arrive again, are left out. A join never sets a GUID here:
+  // the roster may already show a later session than the event's.
+  function applyMembershipEvent(ev) {
+    if (!snapshotLoaded || ev.seq <= memberEventSeq) return;
+    const details = ev.details || {};
+    const agentId = ev.targetId || ev.actorId;
+    const left = ev.type === 'MEMBER_LEFT';
+    const reset = ev.type === 'MEMBER_STATUS_UPDATED' && details.sessionTokenReset === true;
+    const joined = ev.type === 'MEMBER_JOINED';
+    if (!agentId || !(left || reset || joined)) return;
+    memberEventSeq = ev.seq;
+    if (joined) {
+      // A new session under the same ID ends the one shown, unless the roster was faster than the event.
+      if (details.newSession === true && memberGuid(agentId) !== details.agentGuid) clearMemberGuid(agentId);
+      agentsPollSeq++;
+      reconcileMemberCardsDom();
+      return;
+    }
+    retireMemberSession(agentId, left);
   }
 
   function setBannerText(id, text) {
@@ -3074,6 +3168,7 @@
     const allIds = Array.from(new Set([...staticMembersById.keys(), ...liveAgentsById.keys()]));
     for (const [existingId, refs] of Array.from(memberCards.entries())) {
       if (!staticMembersById.has(existingId) && !liveAgentsById.has(existingId)) {
+        resetCopyFeedback(refs);
         refs.root.remove();
         memberCards.delete(existingId);
       }
@@ -3144,6 +3239,25 @@
         refs.filesLine.style.display = 'none';
       }
 
+      // An empty GUID means no session, or a Hub too old to report one. The page cannot tell which.
+      const guid = typeof base.agentGuid === 'string' ? base.agentGuid : '';
+      if (refs.guid !== guid) {
+        // Copy feedback belongs to the GUID that was copied, never to the one shown after it.
+        resetCopyFeedback(refs);
+        refs.guid = guid;
+      }
+      const guidTitle = guid ? ('Session GUID ' + guid) : SESSION_GUID_UNAVAILABLE;
+      if (refs.nameEl.title !== guidTitle) refs.nameEl.title = guidTitle;
+      const guidLabel = guid || SESSION_GUID_UNAVAILABLE;
+      if (refs.guidText.textContent !== guidLabel) refs.guidText.textContent = guidLabel;
+      refs.guidText.className = guid ? 'guid' : 'muted';
+      refs.guidCopyBtn.style.display = guid ? 'inline-block' : 'none';
+      for (const row of AGENT_DETAIL_ROWS) {
+        const text = row.value(base) || '\u2014';
+        const cell = refs.detailCells[row.key];
+        if (cell.textContent !== text) cell.textContent = text;
+      }
+
       const canMutateCh = canMutateActiveChannel();
       refs.makeCoordBtn.style.display = role === 'COORDINATOR' ? 'none' : 'inline-block';
       refs.makeCoordBtn.disabled = !canMutateCh;
@@ -3189,8 +3303,94 @@
     const filesLine = makeEl('div', 'muted');
     filesLine.style.display = 'none';
 
-    root.append(top, metaLine, statusLine, activityLine, filesLine);
-    return { root, roleBadge, presenceBadge, listeningBadge, metaLine, statusLine, activityLine, filesLine, resetBtn, makeCoordBtn };
+    // Closed by default, so the card looks the same at rest. reconcileMemberCardsDom fills it in place.
+    const detailsEl = makeEl('details', 'agent-details');
+    const detailList = makeEl('dl');
+    const guidCell = makeEl('dd');
+    const guidText = makeEl('span', 'muted', SESSION_GUID_UNAVAILABLE);
+    const guidCopyBtn = makeEl('button', 'ghost', COPY_GUID_LABEL);
+    guidCopyBtn.type = 'button';
+    guidCopyBtn.title = COPY_GUID_TITLE;
+    guidCopyBtn.style.display = 'none';
+    guidCopyBtn.addEventListener('click', () => copyAgentGuid(agentId));
+    guidCell.append(guidText, guidCopyBtn);
+    detailList.append(makeEl('dt', null, 'Session GUID'), guidCell);
+    const detailCells = {};
+    for (const row of AGENT_DETAIL_ROWS) {
+      const cell = makeEl('dd');
+      detailCells[row.key] = cell;
+      detailList.append(makeEl('dt', null, row.label), cell);
+    }
+    detailsEl.append(makeEl('summary', null, 'Details'), detailList);
+
+    root.append(top, metaLine, statusLine, activityLine, filesLine, detailsEl);
+    return { root, nameEl, roleBadge, presenceBadge, listeningBadge, metaLine, statusLine, activityLine, filesLine,
+      resetBtn, makeCoordBtn, detailsEl, guidText, guidCopyBtn, detailCells, guid: '', copyAttempt: 0, copyTimer: null };
+  }
+
+  // Ends the copy feedback on a card. A clipboard answer or a label timer still on its way no longer applies.
+  function resetCopyFeedback(refs) {
+    refs.copyAttempt++;
+    if (refs.copyTimer !== null) {
+      clearTimeout(refs.copyTimer);
+      refs.copyTimer = null;
+    }
+    if (refs.guidCopyBtn.textContent !== COPY_GUID_LABEL) refs.guidCopyBtn.textContent = COPY_GUID_LABEL;
+    if (refs.guidCopyBtn.title !== COPY_GUID_TITLE) refs.guidCopyBtn.title = COPY_GUID_TITLE;
+  }
+
+  function copyAgentGuid(agentId) {
+    const refs = memberCards.get(agentId);
+    const guid = refs ? refs.guid : '';
+    if (!guid) return;
+    resetCopyFeedback(refs);
+    const attempt = refs.copyAttempt;
+    // The clipboard answers later. By then the card may show another session, or have been clicked again.
+    const stillShown = () => memberCards.get(agentId) === refs && refs.guid === guid && refs.copyAttempt === attempt;
+    const showFor = (label, title, ms) => {
+      if (!stillShown()) return;
+      refs.guidCopyBtn.textContent = label;
+      refs.guidCopyBtn.title = title;
+      const timer = setTimeout(() => {
+        if (refs.copyTimer === timer) refs.copyTimer = null;
+        if (stillShown()) resetCopyFeedback(refs);
+      }, ms);
+      refs.copyTimer = timer;
+    };
+    const notCopied = () => {
+      if (!stillShown()) return;
+      const selected = selectNodeText(refs.guidText);
+      showFor('Not copied', selected
+        ? 'The clipboard is not available. The GUID is selected: copy it with the keyboard.'
+        : 'The clipboard is not available. Click the GUID to select it, then copy it with the keyboard.', 4000);
+    };
+    if (!navigator.clipboard || !navigator.clipboard.writeText) {
+      notCopied();
+      return;
+    }
+    let answer;
+    try {
+      answer = navigator.clipboard.writeText(guid);
+    } catch (_err) {
+      notCopied();
+      return;
+    }
+    Promise.resolve(answer).then(() => showFor('Copied', COPY_GUID_TITLE, 1200), notCopied);
+  }
+
+  // Selects a node's text so that it can be copied with the keyboard. False when the page cannot do that.
+  function selectNodeText(node) {
+    try {
+      const selection = typeof window.getSelection === 'function' ? window.getSelection() : null;
+      if (!selection || typeof document.createRange !== 'function') return false;
+      const range = document.createRange();
+      range.selectNodeContents(node);
+      selection.removeAllRanges();
+      selection.addRange(range);
+      return true;
+    } catch (_err) {
+      return false;
+    }
   }
 
   function highlightAgentCard(agentId) {
@@ -3941,6 +4141,7 @@
         body: JSON.stringify({ reason: 'Reset by operator via web console' })
       });
       if (selGen === currentSelectionGen && currentChannel === chName) {
+        retireMemberSession(agentId, false);
         triggerImmediateRosterRefresh();
       }
     } catch (err) {
@@ -4314,6 +4515,7 @@
       openForceReleaseModal,
       submitForceReleaseModal,
       runLocksPollTick,
+      runAgentsPollTick,
       bindUiEvents,
       getState: () => ({
         currentChannel,

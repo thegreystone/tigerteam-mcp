@@ -105,6 +105,8 @@ public final class TigerTeamTlsAndAuth {
 
 	public static final String LOOPBACK_CHANNEL_BINDING = "loopback-http";
 	public static final String TLS_CERT_BINDING_PREFIX = "tls-cert-sha256:";
+	/** Fixed label that separates session GUIDs from every other use of the token hash. */
+	static final String AGENT_GUID_LABEL = "tigerteam/agent-guid/1\n";
 	public static final long MAX_CLOCK_SKEW_SECONDS = 300L;
 
 	private static final int MAX_NONCE_CACHE_SIZE = 16_384;
@@ -525,6 +527,39 @@ public final class TigerTeamTlsAndAuth {
 		byte[] buf = new byte[numBytes];
 		SECURE_RANDOM.nextBytes(buf);
 		return HexFormat.of().formatHex(buf);
+	}
+
+	/**
+	 * The public session GUID of a channel member: an RFC 9562 version 8 UUID taken from SHA-256
+	 * over a fixed label and the member's {@code session_token_hash}. One reconnect token gives one
+	 * GUID, so it stays the same across reconnects and changes when the session is replaced. Empty
+	 * when there is no session. It is for display only and is never accepted as proof of anything.
+	 */
+	public static String agentGuidForTokenHash(String sessionTokenHash) {
+		if (sessionTokenHash == null || sessionTokenHash.isBlank()) {
+			return "";
+		}
+		byte[] digest;
+		try {
+			digest = MessageDigest.getInstance("SHA-256")
+					.digest((AGENT_GUID_LABEL + sessionTokenHash.trim().toLowerCase(Locale.ROOT))
+							.getBytes(StandardCharsets.UTF_8));
+		} catch (GeneralSecurityException e) {
+			throw new IllegalStateException("SHA-256 unavailable", e);
+		}
+		digest[6] = (byte) ((digest[6] & 0x0f) | 0x80);
+		digest[8] = (byte) ((digest[8] & 0x3f) | 0x80);
+		String hex = HexFormat.of().formatHex(digest, 0, 16);
+		return hex.substring(0, 8) + "-" + hex.substring(8, 12) + "-" + hex.substring(12, 16) + "-"
+				+ hex.substring(16, 20) + "-" + hex.substring(20);
+	}
+
+	/** The session GUID for a reconnect token the caller holds; empty for a blank token. */
+	public static String agentGuidForToken(String reconnectToken) {
+		if (reconnectToken == null || reconnectToken.isBlank()) {
+			return "";
+		}
+		return agentGuidForTokenHash(sha256Hex(reconnectToken.trim().getBytes(StandardCharsets.UTF_8)));
 	}
 
 	public static boolean isLoopbackHost(String host) {

@@ -1600,24 +1600,31 @@ public class TigerTeamStore {
 				try {
 					ProcessedRequestRecord dup = findProcessedRequestInTx(conn, activeRequestId(), "joinChannel");
 					if (dup != null) {
-						ChannelMember prevMember = findMember(conn, channel, agentId);
-						if (prevMember != null) {
-							String prevHash = findMemberSessionTokenHash(conn, channel, agentId);
-							if (prevHash != null && !prevHash.isEmpty()) {
-								String checkHash = normProposedHash != null ? normProposedHash
-										: (reconnectToken != null && !reconnectToken.isBlank()
-												? sha256Hex(reconnectToken.trim().getBytes(StandardCharsets.UTF_8))
-												: "");
-								if (!TigerTeamTlsAndAuth.constantTimeEquals(prevHash, checkHash)) {
-									throw new SecurityException(
-											"Invalid reconnectToken on joinChannel replay for '" + agentId + "'");
-								}
-							}
-							ChannelState prevState = buildChannelState(conn, channel, agentId, recentEventLimit);
-							conn.rollback();
-							return new JoinResult(dup.resultVersion() == 1L, prevMember, prevState,
-									normProposedHash != null ? null : reconnectToken);
+						// A recorded join can only be answered again for the session it created or resumed.
+						// After a reset or a leave that session is gone: the replay must not recreate the
+						// member, hand out the old credential again or report a session that no longer exists.
+						if (!channel.equals(dup.channel()) || !agentId.equals(dup.targetId())) {
+							throw new IllegalArgumentException("Request ID '" + dup.requestId()
+									+ "' already used for a different joinChannel target");
 						}
+						ChannelMember prevMember = findMember(conn, channel, agentId);
+						String prevHash = prevMember != null ? findMemberSessionTokenHash(conn, channel, agentId) : "";
+						if (prevMember == null || prevHash == null || prevHash.isEmpty()) {
+							throw new SecurityException(
+									"joinChannel replay rejected: the session this request created for '" + agentId
+											+ "' in #" + channel + " has ended; send a new joinChannel request");
+						}
+						String checkHash = normProposedHash != null ? normProposedHash
+								: (reconnectToken != null && !reconnectToken.isBlank()
+										? sha256Hex(reconnectToken.trim().getBytes(StandardCharsets.UTF_8)) : "");
+						if (!TigerTeamTlsAndAuth.constantTimeEquals(prevHash, checkHash)) {
+							throw new SecurityException(
+									"Invalid reconnectToken on joinChannel replay for '" + agentId + "'");
+						}
+						ChannelState prevState = buildChannelState(conn, channel, agentId, recentEventLimit);
+						conn.rollback();
+						return new JoinResult(dup.resultVersion() == 1L, prevMember, prevState,
+								normProposedHash != null ? null : reconnectToken);
 					}
 
 					ChannelSummary summary = findChannelSummary(conn, channel);
@@ -1634,7 +1641,10 @@ public class TigerTeamStore {
 					String existingTokenHash = existing != null ? findMemberSessionTokenHash(conn, channel, agentId)
 							: "";
 					String effectiveTokenHash;
-					if (existing != null && existingTokenHash != null && !existingTokenHash.isEmpty()) {
+					// True when this join installs a token hash: a first join, or the join after a reset.
+					boolean newSession = !(existing != null && existingTokenHash != null
+							&& !existingTokenHash.isEmpty());
+					if (!newSession) {
 						if (normProposedHash != null
 								&& TigerTeamTlsAndAuth.constantTimeEquals(existingTokenHash, normProposedHash)) {
 							effectiveReconnectToken = null;
@@ -1654,6 +1664,13 @@ public class TigerTeamStore {
 							effectiveTokenHash = existingTokenHash;
 						}
 					} else if (normProposedHash != null) {
+						// One token is one session. A hash that another member row already holds would give two
+						// sessions the same GUID, and a node that mints its own tokens never proposes one.
+						if (sessionTokenHashHeldByAnotherMemberInTx(conn, normProposedHash, channel, agentId)) {
+							throw new SecurityException(
+									"Proposed session token hash for '" + agentId + "' in #" + channel
+											+ " is already held by another member session; mint a new token and retry");
+						}
 						effectiveReconnectToken = null;
 						effectiveTokenHash = normProposedHash;
 					} else {
@@ -1833,6 +1850,9 @@ public class TigerTeamStore {
 					details.put("os", nextOs);
 					details.put("arch", nextArch);
 					details.put("reconnected", existing != null);
+					// "reconnected" only says the member row existed. A join after a reset has a row and a new session.
+					details.put("newSession", newSession);
+					details.put("agentGuid", TigerTeamTlsAndAuth.agentGuidForTokenHash(effectiveTokenHash));
 					if (!effectiveWorktree.isEmpty()) {
 						details.put("worktree", effectiveWorktree);
 					}
@@ -1885,6 +1905,22 @@ public class TigerTeamStore {
 
 		fireMutations(emitted);
 		return new JoinResult(createdChannel, member, state, effectiveReconnectToken);
+	}
+
+	private static boolean sessionTokenHashHeldByAnotherMemberInTx(
+		Connection conn, String tokenHash, String channel, String agentId) throws SQLException {
+		try (PreparedStatement ps = conn.prepareStatement("""
+				SELECT 1 FROM channel_members
+				WHERE session_token_hash = ? AND NOT (channel = ? AND agent_id = ?)
+				LIMIT 1
+				""")) {
+			ps.setString(1, tokenHash);
+			ps.setString(2, channel);
+			ps.setString(3, agentId);
+			try (ResultSet rs = ps.executeQuery()) {
+				return rs.next();
+			}
+		}
 	}
 
 	private static String findMemberSessionTokenHash(Connection conn, String channel, String agentId)
@@ -1941,6 +1977,9 @@ public class TigerTeamStore {
 					Map<String, Object> details = new LinkedHashMap<>();
 					details.put("previousRole", existing.role().name());
 					details.put("leftCoordinatorVacant", wasCoordinator);
+					if (!existing.agentGuid().isEmpty()) {
+						details.put("agentGuid", existing.agentGuid());
+					}
 					if (reason != null && !reason.isBlank()) {
 						details.put("reason", reason.trim());
 					}
@@ -2026,6 +2065,9 @@ public class TigerTeamStore {
 					Map<String, Object> details = new LinkedHashMap<>();
 					details.put("sessionTokenReset", true);
 					details.put("resetBy", actorId);
+					if (!target.agentGuid().isEmpty()) {
+						details.put("previousAgentGuid", target.agentGuid());
+					}
 					if (reason != null && !reason.isBlank()) {
 						details.put("reason", reason.trim());
 					}
@@ -4616,7 +4658,8 @@ public class TigerTeamStore {
 				"""
 						SELECT channel, agent_id, display_name, role, presence, owner_node_id, harness, model, effort, os, arch,
 						       worktree, branch, status, active_milestone, files_touched, joined_at, last_seen_at,
-						       agent_version, mcp_protocol_version, server_version, protocol_version, last_tool_call_at, waiting_until_ms
+						       agent_version, mcp_protocol_version, server_version, protocol_version, last_tool_call_at, waiting_until_ms,
+						       session_token_hash
 						FROM channel_members
 						WHERE channel = ?
 						ORDER BY CASE WHEN role = 'COORDINATOR' THEN 0 ELSE 1 END, joined_at ASC, agent_id ASC
@@ -4693,7 +4736,8 @@ public class TigerTeamStore {
 				"""
 						SELECT channel, agent_id, display_name, role, presence, owner_node_id, harness, model, effort, os, arch,
 						       worktree, branch, status, active_milestone, files_touched, joined_at, last_seen_at,
-						       agent_version, mcp_protocol_version, server_version, protocol_version, last_tool_call_at, waiting_until_ms
+						       agent_version, mcp_protocol_version, server_version, protocol_version, last_tool_call_at, waiting_until_ms,
+						       session_token_hash
 						FROM channel_members
 						WHERE channel = ? AND agent_id = ?
 						""")) {
@@ -4927,7 +4971,10 @@ public class TigerTeamStore {
 				rs.getString("active_milestone"), rs.getString("files_touched"), rs.getString("joined_at"),
 				rs.getString("last_seen_at"), agentVersion != null ? agentVersion : "",
 				mcpProto != null ? mcpProto : "", serverVersion != null ? serverVersion : "", protoVersion,
-				protoVersion >= 2 && presence == AgentPresence.ONLINE && waiting, protoVersion >= 2 ? lastCall : "");
+				protoVersion >= 2 && presence == AgentPresence.ONLINE && waiting, protoVersion >= 2 ? lastCall : "",
+				// Derived on every read and never stored, so a snapshot from an older Hub cannot erase it.
+				// Only the GUID leaves the store. The hash itself stays here.
+				TigerTeamTlsAndAuth.agentGuidForTokenHash(rs.getString("session_token_hash")));
 	}
 
 	private static RawDocRow readRawDoc(ResultSet rs) throws SQLException {
@@ -5815,7 +5862,8 @@ public class TigerTeamStore {
 				"""
 						SELECT channel, agent_id, display_name, role, presence, owner_node_id, harness, model, effort, os, arch,
 						       worktree, branch, status, active_milestone, files_touched, joined_at, last_seen_at,
-						       agent_version, mcp_protocol_version, server_version, protocol_version, last_tool_call_at, waiting_until_ms
+						       agent_version, mcp_protocol_version, server_version, protocol_version, last_tool_call_at, waiting_until_ms,
+						       session_token_hash
 						FROM channel_members
 						WHERE 1 = 1
 						""");
@@ -5851,7 +5899,7 @@ public class TigerTeamStore {
 							m.ownerNodeId(), m.harness(), m.model(), m.effort(), m.os(), m.arch(), m.worktree(),
 							m.branch(), m.status(), m.activeMilestone(), m.filesTouched(), m.joinedAt(), m.lastSeenAt(),
 							m.agentVersion(), m.mcpProtocolVersion(), m.serverVersion(), m.protocolVersion(),
-							m.waitingForEvents(), m.lastToolCallAt()));
+							m.waitingForEvents(), m.lastToolCallAt(), m.agentGuid()));
 				}
 			}
 			return out;

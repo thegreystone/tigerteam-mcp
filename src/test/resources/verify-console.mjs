@@ -236,6 +236,12 @@ function createHarness(fetchHandler) {
     elementsById.set(m[1], el);
   }
   const storage = new Map();
+  const clipboardWrites = [];
+  // A test can swap writeText, or remove the clipboard, to model one that is slow, refuses or is missing.
+  const navigatorObj = { clipboard: { writeText: async (text) => { clipboardWrites.push(String(text)); } } };
+  // Timers are recorded and never run by themselves. A test runs the ones it wants.
+  const timers = new Map();
+  let nextTimerId = 1;
   const docObj = {
     hidden: false,
     getElementById(id) {
@@ -257,22 +263,23 @@ function createHarness(fetchHandler) {
     __TT_SKIP_AUTO_BOOT__: true,
     window: { location: { origin: 'http://127.0.0.1:8089' } },
     document: docObj,
-    navigator: { clipboard: { writeText: async () => {} } },
+    navigator: navigatorObj,
     localStorage: {
       getItem: (k) => storage.has(k) ? storage.get(k) : null,
       setItem: (k, v) => storage.set(k, String(v))
     },
     URL,
     fetch: (...args) => fetchHandler(...args),
-    setTimeout: () => 1,
-    clearTimeout: () => {},
+    setTimeout: (fn, ms) => { const id = nextTimerId++; timers.set(id, { fn, ms }); return id; },
+    clearTimeout: (id) => { timers.delete(id); },
     setInterval: () => 1,
     clearInterval: () => {},
     console
   };
   sandbox.globalThis = sandbox;
   vm.runInNewContext(scriptSource, sandbox, { filename: 'tigerteam-console.js' });
-  return { api: sandbox.__TT_CONSOLE_EXPORT__, elementsById, storage, docObj };
+  return { api: sandbox.__TT_CONSOLE_EXPORT__, elementsById, storage, docObj, clipboardWrites,
+    navigator: navigatorObj, window: sandbox.window, timers };
 }
 
 function deferred() {
@@ -1788,4 +1795,561 @@ console.log('[PASS] §6 Case 8: Monotonic rollups (2->3->3->3), paged cursor (20
 }
 
 console.log('[PASS] Round 2/3/4/5 Regression Suite: Codex P1-1..P1-3, P2, R2 and Claude C-1..C-4, R-1, N-1..N-3 all deterministically verified');
+
+// ── 6. TT-9: Session GUID on hover and in a closed details panel ──
+// The card shows no GUID at rest. An empty GUID reads "Session GUID unavailable" with no Copy button,
+// because the page cannot tell "no session" from "a Hub too old to report one". The roster refresh
+// updates the panel in place, so an open panel stays open.
+{
+  const GUID_1 = '3f2a9c1e-7b4d-8a56-9c0e-1d2f3a4b5c6d';
+  const GUID_2 = 'a1b2c3d4-e5f6-8789-8abc-def012345678';
+  const UNAVAILABLE = 'Session GUID unavailable';
+  const gemini = {
+    channel: 'g', agentId: 'gemini', role: 'COORDINATOR', presence: 'ONLINE', agentGuid: GUID_1,
+    joinedAt: '2026-12-21T11:27:37.211Z', worktree: 'C:\\work\\tt', branch: 'main', ownerNodeId: 'node-1',
+    harness: 'agy', agentVersion: 'v1.0.0', mcpProtocolVersion: '2025-11-25', serverVersion: '0.2.0', protocolVersion: 2
+  };
+  // As an older Hub reports a member: no agentGuid field at all.
+  const codex = { channel: 'g', agentId: 'codex', role: 'COLLABORATOR', presence: 'ONLINE', harness: 'codex', protocolVersion: 1 };
+  let liveAgents = [];
+  const h = createHarness(async (url) => {
+    if (url.endsWith('/threads')) return jsonResp(200, { threads: [] });
+    if (url.includes('/api/channels/g?')) {
+      return jsonResp(200, {
+        channel: { name: 'g', coordinatorId: 'gemini', lastEventSeq: 0, lastChannelSeq: 0 },
+        members: [gemini, codex],
+        documents: [],
+        recentEvents: []
+      });
+    }
+    if (url.includes('/api/agents')) return jsonResp(200, { agents: liveAgents });
+    return jsonResp(200, {});
+  });
+  await h.api.selectChannel('g', true);
+  await flushMicrotasks(10);
+
+  const cardOf = (id) => h.elementsById.get('memberList').querySelectorAll('.card').find(c => c.dataset.agentId === id);
+  const nameOf = (card) => card.querySelector('strong');
+  const panelOf = (card) => card.querySelector('.agent-details');
+  const copyOf = (card) => panelOf(card).querySelector('button');
+  const gemCard = cardOf('gemini');
+  const cdxCard = cardOf('codex');
+  assert.ok(gemCard && cdxCard, 'Both members have a card');
+
+  // Hover
+  assert.equal(nameOf(gemCard).title, 'Session GUID ' + GUID_1);
+  assert.equal(nameOf(cdxCard).title, UNAVAILABLE, 'An empty GUID is "unavailable", never "no active session"');
+
+  // At rest: a native <details>, closed, and no GUID text anywhere else on the card
+  const gemPanel = panelOf(gemCard);
+  assert.equal(gemPanel.tagName, 'DETAILS');
+  assert.equal(gemPanel.open, false, 'Details panel is closed by default');
+  const restText = gemCard.childNodes.filter(n => n !== gemPanel).map(n => n.textContent).join(' ');
+  assert.ok(!restText.includes(GUID_1), 'No GUID on the card face');
+  assert.equal(gemPanel.querySelector('summary').textContent, 'Details');
+
+  // Panel contents
+  const gemText = gemPanel.textContent;
+  for (const expected of ['Session GUID', GUID_1, 'Member since', '2026-12-21T11:27:37.211Z', 'C:\\work\\tt', 'main',
+    'node-1', 'agy v1.0.0', '2025-11-25', '0.2.0', 'v2']) {
+    assert.ok(gemText.includes(expected), 'Details panel shows ' + expected);
+  }
+  assert.equal(gemPanel.querySelector('.guid').textContent, GUID_1, 'GUID is in the monospace cell');
+  assert.equal(copyOf(gemCard).style.display, 'inline-block');
+  assert.ok(panelOf(cdxCard).textContent.includes(UNAVAILABLE));
+  assert.equal(panelOf(cdxCard).querySelector('.guid'), null, 'No monospace GUID cell for an empty GUID');
+  assert.equal(copyOf(cdxCard).style.display, 'none', 'No Copy button without a GUID');
+
+  // Copy takes the GUID shown now; a card without one copies nothing
+  copyOf(gemCard).click();
+  copyOf(cdxCard).click();
+  await flushMicrotasks();
+  assert.deepEqual(h.clipboardWrites, [GUID_1]);
+
+  // Roster refresh with a new session for gemini: same nodes, panel still open, new GUID everywhere
+  gemPanel.open = true;
+  liveAgents = [Object.assign({}, gemini, { agentGuid: GUID_2 }), codex];
+  await h.api.runAgentsPollTick();
+  await flushMicrotasks(10);
+  assert.equal(cardOf('gemini'), gemCard, 'Card is updated in place');
+  assert.equal(panelOf(gemCard), gemPanel, 'Panel is updated in place');
+  assert.equal(gemPanel.open, true, 'An open panel stays open across the roster refresh');
+  assert.equal(nameOf(gemCard).title, 'Session GUID ' + GUID_2);
+  assert.ok(gemPanel.textContent.includes(GUID_2) && !gemPanel.textContent.includes(GUID_1));
+  copyOf(gemCard).click();
+  await flushMicrotasks();
+  assert.deepEqual(h.clipboardWrites, [GUID_1, GUID_2]);
+
+  // After a session reset the GUID is empty until the next join
+  liveAgents = [Object.assign({}, gemini, { agentGuid: '' }), codex];
+  await h.api.runAgentsPollTick();
+  await flushMicrotasks(10);
+  assert.equal(nameOf(gemCard).title, UNAVAILABLE);
+  assert.ok(gemPanel.textContent.includes(UNAVAILABLE) && !gemPanel.textContent.includes(GUID_2));
+  assert.equal(copyOf(gemCard).style.display, 'none');
+  copyOf(gemCard).click();
+  await flushMicrotasks();
+  assert.deepEqual(h.clipboardWrites, [GUID_1, GUID_2], 'Nothing is copied once the GUID is gone');
+}
+
+console.log('[PASS] TT-9: session GUID on hover, closed details panel with Copy, "Session GUID unavailable", in-place refresh');
+
+// ── 7. TT-9: a roster answer replaces the member list from the channel snapshot ──
+// The snapshot is read once, when the channel is selected. After a reset or a leave it still holds the
+// GUID of the session that ended. That GUID must not come back when a later roster request fails or
+// omits the member, and an answer that was overtaken must not be shown at all.
+{
+  const [GUID_A, GUID_B, GUID_C, GUID_D, GUID_W] = ['a', 'b', 'c', 'd', 'e'].map(x => `${x.repeat(8)}-1111-8111-8111-${x.repeat(12)}`);
+  const UNAVAILABLE = 'Session GUID unavailable';
+  const member = (agentId, agentGuid, role = 'COLLABORATOR') =>
+    ({ channel: 'g', agentId, role, presence: 'ONLINE', agentGuid, protocolVersion: 2 });
+  const agents = (...list) => () => jsonResp(200, { agents: list });
+  let snapshotMembers = [member('gemini', GUID_A, 'COORDINATOR'), member('codex', GUID_C), member('walker', GUID_W)];
+  let agentsAnswer = () => { throw new Error('no roster request expected yet'); };
+  let snapshotGate = null; // when set, the snapshot answer waits for it
+  const h = createHarness(async (url) => {
+    if (url.endsWith('/threads')) return jsonResp(200, { threads: [] });
+    if (url.includes('/api/channels/g?')) {
+      if (snapshotGate) await snapshotGate.promise;
+      return jsonResp(200, {
+        channel: { name: 'g', coordinatorId: 'gemini', lastEventSeq: 0, lastChannelSeq: 0 },
+        members: snapshotMembers,
+        documents: [],
+        recentEvents: []
+      });
+    }
+    if (url.includes('/api/agents')) return agentsAnswer();
+    return jsonResp(200, {});
+  });
+  await h.api.selectChannel('g', true);
+  await flushMicrotasks(10);
+
+  const cardOf = (id) => h.elementsById.get('memberList').querySelectorAll('.card').find(c => c.dataset.agentId === id);
+  const copyOf = (id) => cardOf(id).querySelector('.agent-details').querySelector('button');
+  const paused = (id) => cardOf(id).querySelectorAll('.badge').some(b => b.textContent === 'PAUSED');
+  const poll = async (answer) => {
+    agentsAnswer = answer;
+    await h.api.runAgentsPollTick();
+    await flushMicrotasks(10);
+  };
+  // What the card shows for the member, in all three places, and what its Copy button would copy.
+  const assertShows = async (id, guid, why) => {
+    const card = cardOf(id);
+    const panelText = card.querySelector('.agent-details').textContent;
+    assert.equal(card.querySelector('strong').title, guid ? 'Session GUID ' + guid : UNAVAILABLE, why + ' (hover)');
+    assert.ok(panelText.includes(guid || UNAVAILABLE), why + ' (panel)');
+    for (const other of [GUID_A, GUID_B, GUID_C, GUID_D, GUID_W]) {
+      if (other !== guid) assert.ok(!panelText.includes(other), why + ' (no other GUID in the panel)');
+    }
+    assert.equal(copyOf(id).style.display, guid ? 'inline-block' : 'none', why + ' (Copy button)');
+    const before = h.clipboardWrites.length;
+    copyOf(id).click();
+    await flushMicrotasks();
+    assert.deepEqual(h.clipboardWrites.slice(before), guid ? [guid] : [], why + ' (what Copy copies)');
+  };
+
+  // Until the roster answers, the snapshot is all the page has.
+  await assertShows('gemini', GUID_A, 'snapshot GUID before the first roster answer');
+
+  // Reset, then the Hub becomes unreachable: the ended session's GUID stays gone.
+  await poll(agents(member('gemini', '', 'COORDINATOR'), member('codex', GUID_C), member('walker', GUID_W)));
+  await assertShows('gemini', '', 'reset seen by the roster');
+  await poll(() => { throw new Error('Hub unreachable'); });
+  assert.ok(paused('gemini'), 'the failed request paused liveness');
+  await assertShows('gemini', '', 'reset, then a failed roster request');
+  await assertShows('codex', GUID_C, 'a member whose session did not change keeps its GUID while paused');
+
+  // A new session, a leave and a member that joined after the snapshot. The roster omits walker.
+  const allGuidText = () => h.elementsById.get('memberList').querySelectorAll('.card')
+    .map(c => c.querySelector('strong').title + ' ' + c.querySelector('.agent-details').textContent).join(' ');
+  await poll(agents(member('gemini', GUID_B, 'COORDINATOR'), member('codex', GUID_C), member('newcomer', GUID_D)));
+  await assertShows('gemini', GUID_B, 'new session after the reset');
+  assert.equal(cardOf('walker'), undefined, 'a member the roster omits has left: no card from the snapshot');
+  assert.ok(!allGuidText().includes(GUID_W), 'and its GUID is nowhere on the page');
+  await poll(() => { throw new Error('Hub unreachable'); });
+  assert.equal(cardOf('walker'), undefined, 'leave, then a failed roster request: still no card');
+  assert.ok(!allGuidText().includes(GUID_W));
+  await assertShows('gemini', GUID_B, 'while paused the last roster answer is shown, not the snapshot');
+  await assertShows('newcomer', GUID_D, 'a member that joined after the snapshot stays while paused');
+
+  // An older request finishes after a newer one that saw a reset.
+  const slow = deferred();
+  agentsAnswer = () => slow.promise;
+  const older = h.api.runAgentsPollTick();
+  await flushMicrotasks(10);
+  await poll(agents(member('gemini', '', 'COORDINATOR'), member('codex', GUID_C)));
+  await assertShows('gemini', '', 'reset seen by the newer request');
+  slow.resolve(jsonResp(200, { agents: [member('gemini', GUID_B, 'COORDINATOR'), member('codex', GUID_C), member('walker', GUID_W)] }));
+  await older;
+  await flushMicrotasks(10);
+  await assertShows('gemini', '', 'the older answer is not shown');
+  assert.equal(cardOf('walker'), undefined, 'the older answer does not bring a departed member back');
+  assert.equal(cardOf('newcomer'), undefined, 'nor a member that left before the newer answer');
+
+  // An older request fails after a newer one succeeded: the page is not paused by it.
+  const slowFailure = deferred();
+  agentsAnswer = () => slowFailure.promise;
+  const olderFailing = h.api.runAgentsPollTick();
+  await flushMicrotasks(10);
+  await poll(agents(member('gemini', GUID_B, 'COORDINATOR'), member('codex', GUID_C)));
+  slowFailure.reject(new Error('late failure'));
+  await olderFailing;
+  await flushMicrotasks(10);
+  assert.ok(!paused('gemini'), 'a late failure of an older request does not pause liveness');
+  await assertShows('gemini', GUID_B, 'state after the late failure');
+
+  // A snapshot taken while a roster request is on its way is newer than that request's answer.
+  const overtaken = deferred();
+  agentsAnswer = () => overtaken.promise;
+  const inFlight = h.api.runAgentsPollTick();
+  await flushMicrotasks(10);
+  snapshotMembers = [member('gemini', GUID_D, 'COORDINATOR'), member('codex', GUID_C)];
+  h.docObj.hidden = true; // so that the selection itself schedules no roster request
+  await h.api.selectChannel('g', true);
+  await flushMicrotasks(10);
+  h.docObj.hidden = false;
+  assert.equal(cardOf('walker'), undefined, 'the new snapshot no longer lists the departed member');
+  const timersBefore = new Set(h.timers.keys());
+  overtaken.resolve(jsonResp(200, { agents: [member('gemini', GUID_B, 'COORDINATOR'), member('codex', GUID_C)] }));
+  await inFlight;
+  await flushMicrotasks(10);
+  // The overtaken request still keeps the polling going: nothing else had scheduled the next one.
+  const scheduled = [...h.timers.entries()].filter(([id]) => !timersBefore.has(id));
+  assert.equal(scheduled.length, 1, 'exactly one next roster request is scheduled');
+  assert.equal(scheduled[0][1].ms, 3000);
+  await assertShows('gemini', GUID_D, 'the snapshot is believed over the overtaken answer');
+  agentsAnswer = agents(member('gemini', GUID_A, 'COORDINATOR'), member('codex', GUID_C));
+  h.timers.delete(scheduled[0][0]);
+  await scheduled[0][1].fn();
+  await flushMicrotasks(10);
+  await assertShows('gemini', GUID_A, 'the next roster answer is applied again');
+
+  // A roster request sent while a snapshot is loading may have been answered before the snapshot was read.
+  snapshotMembers = [member('gemini', '', 'COORDINATOR'), member('codex', GUID_C)];
+  snapshotGate = deferred();
+  const selecting = h.api.selectChannel('g', true);
+  await flushMicrotasks(10);
+  const duringLoad = deferred();
+  agentsAnswer = () => duringLoad.promise;
+  const loadingPoll = h.api.runAgentsPollTick();
+  await flushMicrotasks(10);
+  snapshotGate.resolve();
+  await selecting;
+  await flushMicrotasks(10);
+  duringLoad.resolve(jsonResp(200, { agents: [member('gemini', GUID_A, 'COORDINATOR'), member('codex', GUID_C)] }));
+  await loadingPoll;
+  await flushMicrotasks(10);
+  await assertShows('gemini', '', 'a request sent while the snapshot was loading does not override the snapshot');
+}
+
+console.log('[PASS] TT-9: roster answers replace the snapshot member list (reset then failed poll, leave, late older answer, snapshot overtakes a request)');
+
+// ── 7b. TT-9: a reset, a leave or a new session is applied as soon as the page learns of it ──
+// The page hears of these through channel events and through the answer to the operator's own reset.
+// It must not wait for the next roster answer, and a roster request sent before must not undo them.
+{
+  const [GUID_A, GUID_B, GUID_C, GUID_W] = ['a', 'b', 'c', 'e'].map(x => `${x.repeat(8)}-3333-8333-8333-${x.repeat(12)}`);
+  const UNAVAILABLE = 'Session GUID unavailable';
+  const member = (agentId, agentGuid, role = 'COLLABORATOR') =>
+    ({ channel: 'g', agentId, role, presence: 'ONLINE', agentGuid, protocolVersion: 2 });
+  const memberEv = (seq, type, actorId, targetId, details) => ({
+    seq, channelSeq: seq, channel: 'g', type, actorId, targetId, summary: type + ' ' + targetId,
+    details, mentions: [], createdAt: '2026-12-23T16:00:00Z'
+  });
+  const resetEv = (seq, target, previousAgentGuid) =>
+    memberEv(seq, 'MEMBER_STATUS_UPDATED', 'operator', target, { sessionTokenReset: true, resetBy: 'operator', previousAgentGuid });
+  const leftEv = (seq, target, agentGuid) => memberEv(seq, 'MEMBER_LEFT', target, target, { previousRole: 'COLLABORATOR', agentGuid });
+  const joinedEv = (seq, target, agentGuid, newSession) =>
+    memberEv(seq, 'MEMBER_JOINED', target, target, { reconnected: true, newSession, agentGuid });
+  const allMembers = () => [member('gemini', GUID_A, 'COORDINATOR'), member('codex', GUID_C), member('walker', GUID_W)];
+  let agentsAnswer = () => jsonResp(200, { agents: allMembers() });
+  const resetCalls = [];
+  let resetAnswer = () => jsonResp(200, { ok: true });
+  const h = createHarness(async (url, init) => {
+    if (url.endsWith('/threads')) return jsonResp(200, { threads: [] });
+    if (url.endsWith('/reset-session')) {
+      resetCalls.push(url);
+      return resetAnswer();
+    }
+    if (url.includes('/api/channels/g?')) {
+      return jsonResp(200, {
+        channel: { name: 'g', coordinatorId: 'gemini', lastEventSeq: 50, lastChannelSeq: 50 },
+        members: allMembers(),
+        documents: [],
+        // The member list reflects the first two: gemini's present session began at seq 48. The third came
+        // after lastEventSeq. The server reads the events after the member list, so the list may lack it.
+        recentEvents: [resetEv(47, 'gemini', GUID_B), joinedEv(48, 'gemini', GUID_A, true), resetEv(52, 'walker', GUID_W)]
+      });
+    }
+    if (url.includes('/api/agents')) return agentsAnswer();
+    return jsonResp(200, {});
+  });
+  await h.api.selectChannel('g', true);
+  await flushMicrotasks(10);
+
+  const cardOf = (id) => h.elementsById.get('memberList').querySelectorAll('.card').find(c => c.dataset.agentId === id);
+  const shown = (id) => cardOf(id).querySelector('strong').title;
+  const copyShown = (id) => cardOf(id).querySelector('.agent-details').querySelector('button').style.display !== 'none';
+  const assertGuid = (id, guid, why) => {
+    assert.equal(shown(id), guid ? 'Session GUID ' + guid : UNAVAILABLE, why);
+    assert.equal(copyShown(id), Boolean(guid), why + ' (Copy button)');
+    assert.ok(cardOf(id).querySelector('.agent-details').textContent.includes(guid || UNAVAILABLE), why + ' (panel)');
+  };
+  const poll = async (list) => {
+    agentsAnswer = () => jsonResp(200, { agents: list });
+    await h.api.runAgentsPollTick();
+    await flushMicrotasks(10);
+  };
+  // Starts a roster request that stays unanswered until the returned function is called.
+  const startSlowPoll = async () => {
+    const d = deferred();
+    agentsAnswer = () => d.promise;
+    const done = h.api.runAgentsPollTick();
+    await flushMicrotasks(10);
+    return async (list) => {
+      d.resolve(jsonResp(200, { agents: list }));
+      await done;
+      await flushMicrotasks(10);
+    };
+  };
+  assertGuid('gemini', GUID_A, 'the snapshot, with its own recent events not applied a second time');
+
+  // Events that the snapshot covers, delivered again by the live stream, change nothing.
+  h.api.handleLiveEvent(resetEv(47, 'gemini', GUID_B));
+  h.api.handleLiveEvent(leftEv(50, 'codex', GUID_C));
+  assertGuid('gemini', GUID_A, 'a reset older than the snapshot is not applied');
+  assert.ok(cardOf('codex'), 'a leave that the snapshot covers is not applied');
+  assertGuid('walker', GUID_W, 'an event in the snapshot\'s event list is not applied from that list');
+  h.api.handleLiveEvent(resetEv(52, 'walker', GUID_W));
+  assertGuid('walker', '', 'an event after lastEventSeq is applied when it arrives, although the snapshot lists it');
+
+  // A reset event clears the GUID at once. The roster request sent before it is dropped.
+  let answerSlowPoll = await startSlowPoll();
+  h.api.handleLiveEvent(resetEv(60, 'gemini', GUID_A));
+  assertGuid('gemini', '', 'reset event, before any roster answer');
+  assertGuid('codex', GUID_C, 'the reset touches only its target');
+  await answerSlowPoll(allMembers());
+  assertGuid('gemini', '', 'the answer to a request from before the reset is dropped');
+
+  // The same event again, and an older one, are not applied again once the roster has moved on.
+  await poll([member('gemini', GUID_B, 'COORDINATOR'), member('codex', GUID_C), member('walker', GUID_W)]);
+  assertGuid('gemini', GUID_B, 'the new session from the roster');
+  h.api.handleLiveEvent(resetEv(60, 'gemini', GUID_A));
+  h.api.handleLiveEvent(resetEv(55, 'gemini', GUID_A));
+  assertGuid('gemini', GUID_B, 'a repeated or older reset event does not clear the new session');
+
+  // A join event for the session the roster already shows keeps it. One for another new session clears it.
+  h.api.handleLiveEvent(joinedEv(61, 'gemini', GUID_B, true));
+  assertGuid('gemini', GUID_B, 'the roster was faster than the join event');
+  h.api.handleLiveEvent(joinedEv(62, 'codex', GUID_C, false));
+  assertGuid('codex', GUID_C, 'a reconnect of the same session keeps its GUID');
+  answerSlowPoll = await startSlowPoll();
+  h.api.handleLiveEvent(joinedEv(63, 'codex', GUID_A, true));
+  assertGuid('codex', '', 'a new session ends the one shown, and the event sets no GUID by itself');
+  await answerSlowPoll([member('gemini', GUID_B, 'COORDINATOR'), member('codex', GUID_C), member('walker', GUID_W)]);
+  assertGuid('codex', '', 'the answer to a request from before the join is dropped');
+
+  // A leave event removes the card at once, and an older answer does not bring it back.
+  answerSlowPoll = await startSlowPoll();
+  h.api.handleLiveEvent(leftEv(64, 'walker', GUID_W));
+  assert.equal(cardOf('walker'), undefined, 'leave event, before any roster answer');
+  await answerSlowPoll([member('gemini', GUID_B, 'COORDINATOR'), member('codex', GUID_A), member('walker', GUID_W)]);
+  assert.equal(cardOf('walker'), undefined, 'the answer to a request from before the leave is dropped');
+  agentsAnswer = () => { throw new Error('Hub unreachable'); };
+  await h.api.runAgentsPollTick();
+  await flushMicrotasks(10);
+  assert.equal(cardOf('walker'), undefined, 'leave event, then a failed roster request');
+  assertGuid('gemini', GUID_B, 'the other members keep what the roster last reported');
+
+  // An event for another channel, and a status update without a reset, leave the member list alone.
+  await poll([member('gemini', GUID_B, 'COORDINATOR'), member('codex', GUID_A)]);
+  h.api.handleLiveEvent(Object.assign(resetEv(70, 'gemini', GUID_B), { channel: 'other' }));
+  h.api.handleLiveEvent(memberEv(71, 'MEMBER_STATUS_UPDATED', 'gemini', 'gemini', { status: 'IDLE' }));
+  assertGuid('gemini', GUID_B, 'neither event ends the session');
+
+  // The operator's own reset: cleared when the server confirms it, not before, and not when it refuses.
+  answerSlowPoll = await startSlowPoll();
+  const confirmed = deferred();
+  resetAnswer = () => confirmed.promise;
+  const resetting = h.api.resetMemberSession('codex');
+  await flushMicrotasks(10);
+  assert.equal(resetCalls.length, 1);
+  assertGuid('codex', GUID_A, 'not cleared before the server has answered');
+  confirmed.resolve(jsonResp(200, { ok: true }));
+  await resetting;
+  await flushMicrotasks(10);
+  assertGuid('codex', '', 'cleared as soon as the reset is confirmed');
+  await answerSlowPoll([member('gemini', GUID_B, 'COORDINATOR'), member('codex', GUID_A)]);
+  assertGuid('codex', '', 'the answer to a request from before the reset is dropped');
+  resetAnswer = () => jsonResp(403, { error: 'refused' });
+  await h.api.resetMemberSession('gemini');
+  await flushMicrotasks(10);
+  assert.equal(resetCalls.length, 2);
+  assertGuid('gemini', GUID_B, 'a refused reset ends no session');
+}
+
+console.log('[PASS] TT-9: reset, leave and new-session events and the operator reset are applied at once; earlier roster requests are dropped');
+
+// ── 8. TT-9: copy feedback stays with the GUID that was copied ──
+// The clipboard answers asynchronously and "Copied" stays for 1.2 s. In both windows the card can change
+// to another session. The label must then never read "Copied" beside a GUID that is not on the clipboard.
+{
+  const [GUID_1, GUID_2, GUID_3, GUID_4, GUID_5] = ['1', '2', '3', '4', '5'].map(x => `${x.repeat(8)}-2222-8222-8222-${x.repeat(12)}`);
+  const member = (agentId, agentGuid) => ({ channel: 'g', agentId, role: 'COORDINATOR', presence: 'ONLINE', agentGuid, protocolVersion: 2 });
+  let liveAgents = [];
+  const h = createHarness(async (url) => {
+    if (url.endsWith('/threads')) return jsonResp(200, { threads: [] });
+    if (url.includes('/api/channels/g?')) {
+      return jsonResp(200, {
+        channel: { name: 'g', coordinatorId: 'gemini', lastEventSeq: 0, lastChannelSeq: 0 },
+        members: [member('gemini', GUID_1)],
+        documents: [],
+        recentEvents: []
+      });
+    }
+    if (url.includes('/api/agents')) return jsonResp(200, { agents: liveAgents });
+    return jsonResp(200, {});
+  });
+  await h.api.selectChannel('g', true);
+  await flushMicrotasks(10);
+
+  const cardOf = (id) => h.elementsById.get('memberList').querySelectorAll('.card').find(c => c.dataset.agentId === id);
+  const button = (id = 'gemini') => cardOf(id).querySelector('.agent-details').querySelector('button');
+  const labelTimers = () => [...h.timers.entries()].filter(([, t]) => t.ms === 1200 || t.ms === 4000);
+  const show = async (...list) => {
+    liveAgents = list;
+    await h.api.runAgentsPollTick();
+    await flushMicrotasks(10);
+  };
+  const instantClipboard = () => {
+    h.navigator.clipboard = { writeText: async (text) => { h.clipboardWrites.push(String(text)); } };
+  };
+  const slowClipboard = () => {
+    const d = deferred();
+    h.navigator.clipboard = { writeText: (text) => { h.clipboardWrites.push(String(text)); return d.promise; } };
+    return d;
+  };
+  let selectedNode = null;
+  h.window.getSelection = () => ({
+    removeAllRanges() { selectedNode = null; },
+    addRange(range) { selectedNode = range.node; }
+  });
+  h.docObj.createRange = () => ({ node: null, selectNodeContents(node) { this.node = node; } });
+  const assertIdle = (why) => {
+    assert.equal(button().textContent, 'Copy', why);
+    assert.equal(button().title, 'Copy session GUID', why);
+    assert.equal(labelTimers().length, 0, why + ' (no label timer left)');
+  };
+
+  // The clipboard answers after the session changed, with an empty GUID in between.
+  let pending = slowClipboard();
+  button().click();
+  await flushMicrotasks();
+  assert.deepEqual(h.clipboardWrites, [GUID_1]);
+  assertIdle('nothing is confirmed before the clipboard answers');
+  await show(member('gemini', ''));
+  assert.equal(button().style.display, 'none');
+  await show(member('gemini', GUID_2));
+  pending.resolve();
+  await flushMicrotasks();
+  assertIdle('a late success for GUID 1 is not shown beside GUID 2');
+
+  // The session changes while "Copied" is showing.
+  instantClipboard();
+  button().click();
+  await flushMicrotasks();
+  assert.equal(button().textContent, 'Copied');
+  assert.equal(labelTimers().length, 1);
+  const [oldTimerId, oldTimer] = labelTimers()[0];
+  assert.equal(oldTimer.ms, 1200);
+  await show(member('gemini', GUID_3));
+  assert.ok(!h.timers.has(oldTimerId), 'the label timer of the old GUID is cancelled');
+  assertIdle('"Copied" does not stay beside the next GUID');
+
+  // A confirmation for the new GUID is not cleared by the old timer, should it fire anyway.
+  button().click();
+  await flushMicrotasks();
+  assert.deepEqual(h.clipboardWrites, [GUID_1, GUID_2, GUID_3]);
+  assert.equal(button().textContent, 'Copied');
+  oldTimer.fn();
+  assert.equal(button().textContent, 'Copied', 'an old timer cannot clear the new confirmation');
+  assert.equal(labelTimers().length, 1, 'the new timer is still pending');
+  const [newTimerId, newTimer] = labelTimers()[0];
+  h.timers.delete(newTimerId);
+  newTimer.fn();
+  assertIdle('the label returns to Copy when its own timer fires');
+
+  // Two clicks on one GUID: only the latest attempt gives feedback.
+  pending = slowClipboard();
+  button().click();
+  await flushMicrotasks();
+  instantClipboard();
+  button().click();
+  await flushMicrotasks();
+  assert.equal(button().textContent, 'Copied');
+  assert.equal(labelTimers().length, 1);
+  pending.resolve();
+  await flushMicrotasks();
+  assert.equal(labelTimers().length, 1, 'the overtaken attempt starts no second timer');
+  pending = slowClipboard();
+  button().click();
+  await flushMicrotasks();
+  assertIdle('a new attempt clears the previous confirmation until it is answered');
+  pending.reject(new Error('denied'));
+  await flushMicrotasks();
+
+  // The clipboard refuses: say so, and select the GUID so that it can be copied with the keyboard.
+  assert.equal(button().textContent, 'Not copied');
+  assert.ok(button().title.includes('The GUID is selected'), button().title);
+  assert.equal(selectedNode, cardOf('gemini').querySelector('.guid'), 'the GUID text is selected');
+  assert.equal(labelTimers().length, 1);
+  assert.equal(labelTimers()[0][1].ms, 4000);
+  const [refusedTimerId, refusedTimer] = labelTimers()[0];
+  h.timers.delete(refusedTimerId);
+  refusedTimer.fn();
+  assertIdle('the refusal notice ends by its timer');
+
+  // A refusal that arrives after the session changed says nothing about the GUID now shown.
+  pending = slowClipboard();
+  button().click();
+  await flushMicrotasks();
+  await show(member('gemini', GUID_4));
+  selectedNode = null;
+  pending.reject(new Error('denied'));
+  await flushMicrotasks();
+  assertIdle('a late refusal for GUID 3 is not shown beside GUID 4');
+  assert.equal(selectedNode, null, 'and selects nothing');
+
+  // A clipboard that throws at once, and a page without a clipboard or without text selection.
+  h.navigator.clipboard = { writeText: () => { throw new Error('not allowed'); } };
+  button().click();
+  assert.equal(button().textContent, 'Not copied');
+  await show(member('gemini', GUID_5));
+  assertIdle('the notice does not stay beside the next GUID');
+  h.navigator.clipboard = undefined;
+  h.window.getSelection = undefined;
+  button().click();
+  assert.equal(button().textContent, 'Not copied');
+  assert.ok(button().title.includes('Click the GUID to select it'), button().title);
+
+  // A roster refresh that leaves the GUID as it is does not disturb the notice.
+  await show(member('gemini', GUID_5), member('late', GUID_1));
+  assert.equal(button().textContent, 'Not copied', 'an unchanged GUID keeps its notice across a refresh');
+  const [noticeTimerId, noticeTimer] = labelTimers()[0];
+  h.timers.delete(noticeTimerId);
+  noticeTimer.fn();
+  assertIdle('the notice ends by its timer');
+
+  // A card that is removed while the clipboard has not answered takes its feedback with it.
+  pending = slowClipboard();
+  button('late').click();
+  await flushMicrotasks();
+  await show(member('gemini', GUID_5));
+  assert.equal(cardOf('late'), undefined, 'a member that is in neither list has no card');
+  pending.resolve();
+  await flushMicrotasks();
+  assert.equal(labelTimers().length, 0, 'no feedback for a card that is gone');
+}
+
+console.log('[PASS] TT-9: copy feedback stays with the copied GUID (late answer, old timer, empty GUID between, clipboard refused or missing)');
 console.log('ALL CONSOLE VERIFICATION SUITES PASSED!');

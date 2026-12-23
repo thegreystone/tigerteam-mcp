@@ -249,7 +249,17 @@ public final class TigerTeamModel {
 			AgentPresence presence, String ownerNodeId, String harness, String model, String effort, String os,
 			String arch, String worktree, String branch, String status, String activeMilestone, String filesTouched,
 			String joinedAt, String lastSeenAt, String agentVersion, String mcpProtocolVersion, String serverVersion,
-			int protocolVersion, Boolean waitingForEvents, String lastToolCallAt) {
+			int protocolVersion, Boolean waitingForEvents, String lastToolCallAt, String agentGuid) {
+
+		public ChannelMember(String channel, String agentId, String displayName, ChannelRole role,
+				AgentPresence presence, String ownerNodeId, String harness, String model, String effort, String os,
+				String arch, String worktree, String branch, String status, String activeMilestone, String filesTouched,
+				String joinedAt, String lastSeenAt, String agentVersion, String mcpProtocolVersion,
+				String serverVersion, int protocolVersion, Boolean waitingForEvents, String lastToolCallAt) {
+			this(channel, agentId, displayName, role, presence, ownerNodeId, harness, model, effort, os, arch, worktree,
+					branch, status, activeMilestone, filesTouched, joinedAt, lastSeenAt, agentVersion,
+					mcpProtocolVersion, serverVersion, protocolVersion, waitingForEvents, lastToolCallAt, "");
+		}
 
 		public ChannelMember(String channel, String agentId, String displayName, ChannelRole role,
 				AgentPresence presence, String ownerNodeId, String harness, String model, String effort, String os,
@@ -264,6 +274,8 @@ public final class TigerTeamModel {
 		public ChannelMember {
 			waitingForEvents = Boolean.TRUE.equals(waitingForEvents);
 			lastToolCallAt = lastToolCallAt == null ? "" : lastToolCallAt;
+			// Absent when an older node built the member: the session GUID is then unknown, not missing.
+			agentGuid = agentGuid == null ? "" : agentGuid;
 			agentVersion = agentVersion != null ? agentVersion : "";
 			mcpProtocolVersion = mcpProtocolVersion != null ? mcpProtocolVersion : "";
 			serverVersion = serverVersion != null ? serverVersion : "";
@@ -278,6 +290,14 @@ public final class TigerTeamModel {
 					branch, status, activeMilestone, filesTouched, joinedAt, lastSeenAt, "", "", "",
 					CLUSTER_PROTOCOL_VERSION);
 		}
+
+		/** This member with the given session GUID; every other component is kept. */
+		public ChannelMember withAgentGuid(String guid) {
+			return new ChannelMember(channel, agentId, displayName, role, presence, ownerNodeId, harness, model, effort,
+					os, arch, worktree, branch, status, activeMilestone, filesTouched, joinedAt, lastSeenAt,
+					agentVersion, mcpProtocolVersion, serverVersion, protocolVersion, waitingForEvents, lastToolCallAt,
+					guid);
+		}
 	}
 
 	@RegisterForReflection
@@ -285,7 +305,17 @@ public final class TigerTeamModel {
 			AgentPresence presence, String ownerNodeId, String harness, String model, String effort, String os,
 			String arch, String worktree, String branch, String status, String activeMilestone, String filesTouched,
 			String joinedAt, String lastSeenAt, String agentVersion, String mcpProtocolVersion, String serverVersion,
-			int protocolVersion, Boolean waitingForEvents, String lastToolCallAt) {
+			int protocolVersion, Boolean waitingForEvents, String lastToolCallAt, String agentGuid) {
+
+		public AgentInfo(String channel, String agentId, String displayName, ChannelRole role, AgentPresence presence,
+				String ownerNodeId, String harness, String model, String effort, String os, String arch,
+				String worktree, String branch, String status, String activeMilestone, String filesTouched,
+				String joinedAt, String lastSeenAt, String agentVersion, String mcpProtocolVersion,
+				String serverVersion, int protocolVersion, Boolean waitingForEvents, String lastToolCallAt) {
+			this(channel, agentId, displayName, role, presence, ownerNodeId, harness, model, effort, os, arch, worktree,
+					branch, status, activeMilestone, filesTouched, joinedAt, lastSeenAt, agentVersion,
+					mcpProtocolVersion, serverVersion, protocolVersion, waitingForEvents, lastToolCallAt, "");
+		}
 
 		public AgentInfo(String channel, String agentId, String displayName, ChannelRole role, AgentPresence presence,
 				String ownerNodeId, String harness, String model, String effort, String os, String arch,
@@ -300,6 +330,8 @@ public final class TigerTeamModel {
 		public AgentInfo {
 			waitingForEvents = Boolean.TRUE.equals(waitingForEvents);
 			lastToolCallAt = lastToolCallAt == null ? "" : lastToolCallAt;
+			// Absent when an older node built the entry: the session GUID is then unknown, not missing.
+			agentGuid = agentGuid == null ? "" : agentGuid;
 			agentVersion = agentVersion != null ? agentVersion : "";
 			mcpProtocolVersion = mcpProtocolVersion != null ? mcpProtocolVersion : "";
 			serverVersion = serverVersion != null ? serverVersion : "";

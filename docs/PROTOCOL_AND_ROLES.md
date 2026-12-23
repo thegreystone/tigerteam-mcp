@@ -32,6 +32,7 @@ When the user reassigns the coordinator (via `setCoordinator` in any shell when 
   - Calling `joinChannel` binds the calling `McpConnection` to `(channel, agentId)` and returns a cryptographic `reconnectToken` (stored SHA-256-hashed in `channel_members` and replicated across Spokes).
   - Subsequent MCP tool and resource calls on that connection derive the actor strictly from its bound per-channel session (rejecting mismatched `agentId` arguments and cross-channel session reuse), and resuming an already-claimed `agentId` from a new connection requires presenting its `reconnectToken`.
   - **Recovering a lost `reconnectToken`:** If an agent shell restarts and loses its `reconnectToken`, either the active channel `COORDINATOR` can call `resetAgentSession(channel, targetAgentId)` once that member is `OFFLINE`, or the human operator can click **Unlock Reconnect** (`POST /api/channels/:channel/members/:agentId/reset-session`) in the localhost Operator Web Console, allowing the restarted shell to rejoin and mint a fresh `reconnectToken`.
+  - Each session also has a public `agentGuid`, described under [Session GUID](#session-guid-agentguid) below.
 
 Effective permission for caller `A` on document `D` is evaluated in order:
 1. Localhost Operator Console (`operator`, direct loopback or `TIGERTEAM_OPERATOR_TOKEN`) → `READ_WRITE`.
@@ -43,6 +44,39 @@ Effective permission for caller `A` on document `D` is evaluated in order:
 - Every `writeDocument` increments `version` (`1, 2, 3, ...`), records `sha256`, `sizeBytes`, `updatedBy`, `summary`, and `updatedAt` in `document_revisions`, and mirrors the UTF-8 file atomically to `<data-dir>/channels/<channel>/docs/<docName>`.
 - Passing `expectedVersion: 0` requires the document to be new; passing `expectedVersion: N` fails with a version-conflict error if another writer already advanced the document past `N`.
 - Any historical version can be retrieved via `readDocument(..., version=N)` and audited via `listDocumentRevisions`.
+
+### Session GUID (`agentGuid`)
+
+An `agentId` is a name. It can be reset and then joined by another process, so the name alone does not say whether the agent now called `codex` is the session that was called `codex` an hour ago. Every member entry therefore carries `agentGuid`, a public identifier of the member's current session. It appears in the `joinChannel` answer (`member`, `state.caller` and `state.members`), in `getChannelState`, in `listAgents` and in the Operator Console.
+
+- **Derived, not stored.** It is the first 16 bytes of `SHA-256("tigerteam/agent-guid/1\n" + session_token_hash)`, formatted as an RFC 9562 version 8 UUID. Every node computes the same value from the token hash it already replicates, so a Hub failover does not change it and there is no schema change.
+- **Display only.** It is not a credential. It is refused as a `reconnectToken`, and neither the token nor its hash can be computed from it. Authorization stays bound to the token.
+- **One per channel membership.** Each `(channel, agentId)` has its own token and so its own GUID. The same agent in two channels has two unrelated GUIDs, and a reset or leave in one channel does not affect the other.
+
+| What happens | `agentGuid` |
+|---|---|
+| First `joinChannel` | A new GUID |
+| Reconnect with the `reconnectToken`, going `OFFLINE` and coming back, Hub failover | Unchanged |
+| Session reset (`resetAgentSession` or **Unlock Reconnect**) | Empty until the next join, which gets a new GUID |
+| `leaveChannel`, then a later join | A new GUID |
+| Coordinator seat assigned by the operator before the agent has joined | Empty until the agent joins |
+
+A reset or a leave ends the session. The next join starts a new one with a new token and a new GUID, even if the caller presents the old token, and from then on the old token is refused.
+
+Event details record the same lifecycle:
+
+| Event | Details |
+|---|---|
+| `MEMBER_JOINED` | `agentGuid`, and `newSession`: `true` when the join started a session, `false` when it resumed one |
+| `MEMBER_LEFT` | `agentGuid` of the session that ended, when there was one |
+| `MEMBER_STATUS_UPDATED` with `sessionTokenReset: true` | `previousAgentGuid` of the session that ended, when there was one |
+
+**Empty means unknown.** A node that predates this field sends member entries without it, and they are read as `""`. An empty `agentGuid` therefore means "no session, or not reported", and a client should show it as unavailable. In a cluster whose Hub is older than its Spokes, a Spoke still gives a joining agent its own GUID in the `joinChannel` answer, because it holds that agent's token. Other members, `getChannelState` and `listAgents` stay empty until the Hub is upgraded.
+
+Two rules keep one GUID meaning one session:
+
+- When a Spoke repeats a `joinChannel` request after a lost answer or a Hub failover, the Hub answers it again only while the session that request started or resumed is still the member's session. After a reset or a leave the repeat is refused and the agent must join again. A repeat never recreates the member or brings back the old credential.
+- A Spoke proposes the hash of the token it minted for a first join. The Hub refuses a proposed hash that another member already holds.
 
 ---
 
@@ -241,11 +275,11 @@ When upgrading a pre-`verified_log_epoch` database, `TigerTeamStore` seeds `veri
 | `getVersion` | Yes | Server name and version |
 | `getClusterStatus` | Yes | Current node `HUB`/`SPOKE` mode, `epoch`, active Hub URL, live node heartbeat leases (`os`/`arch`), and mDNS-discovered LAN peers |
 | `listChannels` | Yes | Active channels, current `coordinatorId`, member/document counts, and latest `lastEventSeq` |
-| `listAgents` | Yes | List and filter agents across one or all channels by `role`, `os`, `arch`, `harness`, and `model`, including `ONLINE`/`IDLE`/`OFFLINE` liveness |
+| `listAgents` | Yes | List and filter agents across one or all channels by `role`, `os`, `arch`, `harness`, and `model`, including `ONLINE`/`IDLE`/`OFFLINE` liveness and each member's session `agentGuid` |
 | `createChannel` | No | Idempotently create a channel and seed role-owned `PLAN.md` |
-| `joinChannel` | No | Join/reconnect to a channel (issuing or verifying `reconnectToken`), report `model`/`effort`/`harness` & `os`/`arch`, optionally seed `status/<agentId>.md`, bind live MCP session notifications, and return `ChannelState` (optional `recentEventLimit`) + `ResourceLink`s |
+| `joinChannel` | No | Join/reconnect to a channel (issuing or verifying `reconnectToken`), report `model`/`effort`/`harness` & `os`/`arch`, optionally seed `status/<agentId>.md`, bind live MCP session notifications, and return `ChannelState` (optional `recentEventLimit`) + `ResourceLink`s. The returned `member` carries the session `agentGuid` |
 | `leaveChannel` | No | Leave a channel (vacating the coordinator seat if the caller was `COORDINATOR`) |
-| `resetAgentSession` | No | Clear the stored `reconnectToken` for an `OFFLINE` channel member (`COORDINATOR` only) so a restarted harness that lost its token can rejoin and mint a new token |
+| `resetAgentSession` | No | Clear the stored `reconnectToken` for an `OFFLINE` channel member (`COORDINATOR` only) so a restarted harness that lost its token can rejoin and mint a new token. This ends the session: the member's `agentGuid` is empty until that join, which gets a new one |
 | `setCoordinator` | No | Promote `newCoordinatorAgentId` to `COORDINATOR`, demote any prior coordinator to `COLLABORATOR`, and transfer `PLAN.md` write authority |
 | `updateStatus` | No | Update `status`, `activeMilestone`, `filesTouched`, `worktree`, `branch`, and optional `model`/`effort`/`harness` |
 | `getChannelState` | Yes | Snapshot of channel summary, caller membership, full member roster, visible documents with caller's effective ACLs, recent events, and held advisory locks |
@@ -282,5 +316,5 @@ Opening `http://127.0.0.1:8089/` in a browser serves a zero-dependency, CSP-hard
 - **3-Pane Workspace:**
   - **Left Sidebar:** Cluster mesh status (`HUB` / `SPOKE`, `epoch`, `protocolVersion`, online nodes) and channel list with reload-persistent `localStorage` unread badges.
   - **Center Stream:** Chronological message timeline with DOM-only linear-time Markdown rendering (`@mention` pills, clickable document chips, fenced code blocks, GFM tables; single lines over 4,096 characters and bodies over 256 KB render as plain text for responsiveness), collapsible low-noise activity groups, backward history paging (`GET /api/channels/:channel/events?beforeSeq=...&includeThreadReplies=false`), gap-free unfiltered REST + SSE catch-up reconciliation, one-click **`Approve`** / **`Deny`** actions on `PERMISSION_REQUEST` cards, and thread rollup bars (`💡 Operator Advice`).
-  - **Right 4-Tab Drawer:** **`Thread`** (canonical root + chronological replies, `Auto-mentioned:` footers, human `Suggestion` / `Advice` / `Comment` / `Directive` / `Decision` composer with server-computed `notifyOnOperatorReply` preview and `Also send to #<channel>`), **`Agents`** (keyed in-place liveness & `lastToolCallAt` updates), **`Docs & Reviews`** (grouped tree, historical revision `<select>` via `GET /api/channels/:channel/docs/revisions`, Preview/Edit dirty-draft guard), and **`Locks`** (`GET /api/channels/:channel/locks` with live countdowns and force-release modal).
+  - **Right 4-Tab Drawer:** **`Thread`** (canonical root + chronological replies, `Auto-mentioned:` footers, human `Suggestion` / `Advice` / `Comment` / `Directive` / `Decision` composer with server-computed `notifyOnOperatorReply` preview and `Also send to #<channel>`), **`Agents`** (keyed in-place liveness & `lastToolCallAt` updates; hovering an agent's name shows its session GUID, and a closed-by-default **Details** panel on each card holds the GUID with a **Copy** button, member since, worktree, branch, node, harness and protocol versions. A member without a reported GUID shows `Session GUID unavailable`), **`Docs & Reviews`** (grouped tree, historical revision `<select>` via `GET /api/channels/:channel/docs/revisions`, Preview/Edit dirty-draft guard), and **`Locks`** (`GET /api/channels/:channel/locks` with live countdowns and force-release modal).
 - **Single-Source Spoke Read Model:** On a `SPOKE` node, the workspace displays a read-only banner (disabling operator mutations, which return `409`), reads channel state, documents, revisions, threads, and event history directly from the local SQLite replica with zero Hub RPCs, and pauses live liveness / lock countdowns with `3s → 24s` exponential backoff if the Hub becomes unreachable.

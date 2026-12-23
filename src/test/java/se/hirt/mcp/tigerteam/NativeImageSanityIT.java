@@ -45,6 +45,8 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -69,6 +71,13 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * </pre>
  */
 class NativeImageSanityIT {
+
+	/**
+	 * An {@code agentGuid} field holding a version 8 UUID, in tool output as it sits inside a
+	 * JSON-RPC response line (quotes escaped) or on its own.
+	 */
+	private static final Pattern SESSION_GUID_FIELD = Pattern.compile(
+			"agentGuid\\\\?\"\\s*:\\s*\\\\?\"([0-9a-f]{8}-[0-9a-f]{4}-8[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})\\\\?\"");
 
 	private final ObjectMapper mapper = new ObjectMapper();
 
@@ -142,6 +151,10 @@ class NativeImageSanityIT {
 			assertTrue(joinResp.contains("workerLoopHint"));
 			assertTrue(joinResp.contains("COORDINATOR") && joinResp.contains("PLAN.md"),
 					"Expected COORDINATOR + PLAN.md in joinChannel response: " + joinResp);
+			// The session GUID needs SHA-256 and the new record component at run time.
+			Matcher guidInJoin = SESSION_GUID_FIELD.matcher(joinResp);
+			assertTrue(guidInJoin.find(), "Expected a version 8 agentGuid in joinChannel response: " + joinResp);
+			String sessionGuid = guidInJoin.group(1);
 
 			// 4. listAgents verifies Jackson 3 reflection + platform/runtime/version serialization
 			sendLine(stdin, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{"
@@ -153,6 +166,9 @@ class NativeImageSanityIT {
 							&& listResp.contains("protocolVersion") && listResp.contains("waitingForEvents")
 							&& listResp.contains("lastToolCallAt"),
 					"Expected runtime and protocol metadata in listAgents response: " + listResp);
+			Matcher guidInList = SESSION_GUID_FIELD.matcher(listResp);
+			assertTrue(guidInList.find() && sessionGuid.equals(guidInList.group(1)),
+					"Expected agentGuid " + sessionGuid + " in listAgents response: " + listResp);
 
 			// 5. writeDocument + readDocument + mirrored Markdown on disk
 			sendLine(stdin,

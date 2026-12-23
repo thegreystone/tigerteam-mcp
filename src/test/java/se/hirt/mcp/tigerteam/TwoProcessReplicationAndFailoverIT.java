@@ -205,13 +205,33 @@ class TwoProcessReplicationAndFailoverIT {
 			assertEquals(409, spokeRpcReject.statusCode(),
 					"Spoke must reject direct /api/cluster/rpc mutations/calls with 409");
 
+			// A first join through a Spoke, in a channel of its own: the Spoke mints the token and the Hub
+			// stores its hash. Both must name the session alike. It comes before the writes below, so
+			// the final acknowledged message is still the last event when the Hub is stopped.
+			String guidSessionOnSpoke = initializeMcpHttpSession(spokeBLoopbackUrl);
+			JsonNode joinViaSpoke = callMcpTool(spokeBLoopbackUrl, guidSessionOnSpoke, 2, "joinChannel",
+					Map.of("channel", "guid-via-spoke", "agentId", "walker", "harness", "codex"));
+			String walkerGuid = joinViaSpoke.path("member").path("agentGuid").asString();
+			assertEquals(TigerTeamTlsAndAuth.agentGuidForToken(joinViaSpoke.get("reconnectToken").asString()),
+					walkerGuid);
+			assertFalse(walkerGuid.isEmpty());
+			assertEquals(walkerGuid, joinViaSpoke.path("state").path("caller").path("agentGuid").asString());
+
 			// 4. Write directly to the Hub via /mcp + idempotent requestId RPC
 			String hubMcpSession = initializeMcpHttpSession(hubLoopbackUrl);
+			JsonNode walkerOnHub = callMcpTool(hubLoopbackUrl, hubMcpSession, 5, "listAgents",
+					Map.of("channel", "guid-via-spoke"));
+			assertEquals(walkerGuid, walkerOnHub.get("agents").get(0).path("agentGuid").asString());
 			JsonNode joinOut = callMcpTool(hubLoopbackUrl, hubMcpSession, 2, "joinChannel",
 					Map.of("channel", "live-failover", "agentId", "gemini", "harness", "agy", "model", "Gemini Carbon",
 							"effort", "high", "requestedRole", "COORDINATOR"));
 			String geminiReconnectToken = joinOut.get("reconnectToken").asString();
 			assertNotNull(geminiReconnectToken);
+			// The session GUID is derived from the token's hash, so every node must report the same one.
+			String geminiGuid = joinOut.path("member").path("agentGuid").asString();
+			assertEquals(TigerTeamTlsAndAuth.agentGuidForToken(geminiReconnectToken), geminiGuid);
+			assertFalse(geminiGuid.isEmpty());
+			assertNotEquals(walkerGuid, geminiGuid);
 
 			callMcpTool(hubLoopbackUrl, hubMcpSession, 3, "postMessage",
 					Map.of("channel", "live-failover", "body", "Intermediate message before final check"));
@@ -246,6 +266,14 @@ class TwoProcessReplicationAndFailoverIT {
 				return (hA.path("globalLastSeq").asLong() >= finalAckedSeq
 						&& hB.path("globalLastSeq").asLong() >= finalAckedSeq) ? Boolean.TRUE : null;
 			});
+
+			// A Spoke reports the GUIDs the Hub holds: for the join made at the Hub and for its own.
+			JsonNode agentsOnSpokeBeforeFailover = callMcpTool(spokeBLoopbackUrl, guidSessionOnSpoke, 3, "listAgents",
+					Map.of("channel", "live-failover"));
+			assertEquals(geminiGuid, agentsOnSpokeBeforeFailover.get("agents").get(0).path("agentGuid").asString());
+			JsonNode walkerOnSpoke = callMcpTool(spokeBLoopbackUrl, guidSessionOnSpoke, 4, "listAgents",
+					Map.of("channel", "guid-via-spoke"));
+			assertEquals(walkerGuid, walkerOnSpoke.get("agents").get(0).path("agentGuid").asString());
 
 			// Start the packaged watcher against a real Spoke, including one catch-up event.
 			Path watchOut = tempRoot.resolve("watch.ndjson");
@@ -322,10 +350,16 @@ class TwoProcessReplicationAndFailoverIT {
 			assertTrue(hijackAttempt.path("result").path("isError").asBoolean(false),
 					"Rejoining 'gemini' without reconnectToken must fail even after Hub failover");
 
-			callMcpTool(spokeALoopbackUrl, sessionA, 12, "joinChannel", Map.of("channel", "live-failover", "agentId",
-					"gemini", "harness", "agy", "reconnectToken", geminiReconnectToken));
-			callMcpTool(spokeBLoopbackUrl, sessionB, 12, "joinChannel", Map.of("channel", "live-failover", "agentId",
-					"gemini", "harness", "agy", "reconnectToken", geminiReconnectToken));
+			JsonNode rejoinA = callMcpTool(spokeALoopbackUrl, sessionA, 12, "joinChannel", Map.of("channel",
+					"live-failover", "agentId", "gemini", "harness", "agy", "reconnectToken", geminiReconnectToken));
+			JsonNode rejoinB = callMcpTool(spokeBLoopbackUrl, sessionB, 12, "joinChannel", Map.of("channel",
+					"live-failover", "agentId", "gemini", "harness", "agy", "reconnectToken", geminiReconnectToken));
+			// The session survived the failover: the promoted Hub and the Spoke that forwards to it both
+			// answer the reconnect with the GUID of the join on the dead Hub.
+			assertEquals(geminiGuid, rejoinA.path("member").path("agentGuid").asString());
+			assertEquals(geminiGuid, rejoinB.path("member").path("agentGuid").asString());
+			assertEquals(geminiGuid, rejoinA.path("state").path("caller").path("agentGuid").asString());
+			assertEquals(geminiGuid, rejoinB.path("state").path("caller").path("agentGuid").asString());
 
 			JsonNode conflictWriteA = callMcpToolRaw(spokeALoopbackUrl, sessionA, 13, "writeDocument",
 					Map.of("channel", "live-failover", "docName", "PLAN.md", "content", "# Plan A (from node A)\n",
@@ -400,6 +434,14 @@ class TwoProcessReplicationAndFailoverIT {
 			assertEquals("2025-06-18", liveAgent.get("mcpProtocolVersion").asString());
 			assertFalse(liveAgent.get("serverVersion").asString().isBlank());
 			assertEquals(TigerTeamModel.CLUSTER_PROTOCOL_VERSION, liveAgent.get("protocolVersion").asInt());
+			assertEquals(geminiGuid, liveAgent.path("agentGuid").asString());
+			// The session that joined through a Spoke before the failover is named alike by both survivors.
+			for (String[] survivor : new String[][] {{spokeALoopbackUrl, sessionA}, {spokeBLoopbackUrl, sessionB}}) {
+				JsonNode walkerAfterFailover = callMcpTool(survivor[0], survivor[1], 41, "listAgents",
+						Map.of("channel", "guid-via-spoke"));
+				assertEquals(walkerGuid, walkerAfterFailover.get("agents").get(0).path("agentGuid").asString(),
+						"walker's GUID after failover on " + survivor[0]);
+			}
 
 			// 9. The lock taken on the dead Hub is replicated, still gemini's, and usable through the surviving Spoke
 			String survivingSpokeUrl = "HUB".equals(failoverRoles[0]) ? spokeBLoopbackUrl : spokeALoopbackUrl;
