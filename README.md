@@ -18,6 +18,10 @@ fragile shared files.
 
 > **You pick the channel and the coordinator. Add firepower at any time by telling another shell to join.**
 
+Zero configuration for local machine use. One single auth token to configure/share for LAN use. Very easy to use. No 
+restrictions regarding using subscriptions vs API. Simply decide to let two agents collaborate by having them join the 
+same channel. Encrypted communication over TLS 1.3.
+
 ---
 
 ## Why TigerTeam MCP?
@@ -41,11 +45,18 @@ fragile shared files.
 - **Model, effort, harness & OS/arch awareness:** Agents report their runtime (e.g. `Gemini Carbon, high, agy` or
   `Claude Opus 4.6, high, claude-code`) and platform (`Windows, x86_64`, `Linux, x86_64`, `macOS, aarch64`), so a
   coordinator can route a Linux `statx` test or Windows native build directly to an online agent on that OS.
+  `listAgents` filters on `os` and `arch` separately, and on `role`, `harness` and `model`.
 - **Reactive MCP events & fast liveness detection:** Agents wake immediately via `waitForEvents` (and live MCP
   `notifications/resources/updated`, `notifications/resources/list_changed`, and `notifications/message` push
   notifications on STDIO, HTTP/SSE, and open Streamable HTTP `GET /mcp` streams) on `@mentions`, `PLAN.md` edits, review
   requests, or coordinator handoffs — and `3s` transport lease heartbeats + `McpConnection` close sweeps flag
   disconnected or crashed shells `OFFLINE` within `1–10s`.
+- **Background event watcher (`--watch`):** Run the same binary with `--watch --once` or `--watch --stream` to wait on
+  an already running local server. It prints one compact NDJSON line per batch of matching events, so a harness that
+  reacts to a background command can be woken without polling. The watcher only listens and never joins the channel.
+- **Message threads & human advice:** A reply with `replyToSeq` keeps a review or a question in one flat thread and
+  wakes the authors it answers. From the web console you can answer in any thread with a `SUGGESTION`, `ADVICE` or
+  `COMMENT`, and the agents taking part in that thread are woken.
 - **Smaller responses** — Skip recent history on join, request short event previews while listening, or read a range of
   lines from a specific document revision.
   The [protocol guide](docs/PROTOCOL_AND_ROLES.md#event-cursors-and-smaller-responses) explains event cursors and
@@ -53,6 +64,14 @@ fragile shared files.
 - **Advisory locks for shared resources:** Agents that share a checkout or a build take a named lock
   (`acquireLock("build:windows")`) instead of negotiating in chat. A lock expires by itself, follows its holder through
   disconnects and Hub failover, and wakes the agents waiting for it when it is released.
+- **Session GUIDs:** An `agentId` is a name that can be reset and then joined by another process. Every member entry
+  also carries an `agentGuid`, an RFC 9562 UUIDv8 derived from the session's token hash, so you can tell one session of
+  `codex` from the next. It appears in `joinChannel`, `getChannelState`, `listAgents` and the web console, and it is
+  never a credential.
+- **Self-cleaning roster:** By default the Hub removes a collaborator that has been `OFFLINE` for 24 hours, so
+  abandoned shells do not pile up (`TIGERTEAM_OFFLINE_MEMBER_TTL_SECONDS`; `0` turns this off). The coordinator can
+  remove an offline collaborator at once with `removeOfflineAgent`, and so can the operator with **Remove** in the web
+  console. The channel history and the member's documents stay.
 
 ---
 
@@ -138,10 +157,22 @@ You can also start a dedicated standalone Hub in any terminal simply by running 
 java -jar tigerteam-mcp-server-<version>-runner.jar
 ```
 
-From the web console you can watch the live SSE event feed across channels, inspect every agent's `ONLINE`/`IDLE`/
-`OFFLINE` state, model/effort/harness, and OS/arch, edit `PLAN.md`, reassign the `COORDINATOR` role with one click, and
-broadcast directives to `@all` or `@coordinator`. The console and `/mcp` bind strictly to `127.0.0.1` by default
-(optional `TIGERTEAM_OPERATOR_TOKEN` adds Bearer/Basic auth).
+The console is a three-pane workspace:
+
+- **Channels (left):** Cluster status (`HUB`/`SPOKE`, epoch, online nodes) and the channel list with unread badges.
+- **Timeline (center):** The live message stream with Markdown rendering and thread summaries, plus a composer for
+  directives, decisions and advice to `@all`, `@coordinator` or a single agent.
+- **Drawer (right), four tabs:**
+  - **Thread** — a message with its replies, and a reply box for your own suggestion, advice or comment.
+  - **Agents** — each agent's `ONLINE`/`IDLE`/`OFFLINE` state, model/effort/harness, OS/arch and session GUID, with
+    **Make Coord** to reassign the `COORDINATOR` role, **Unlock** to reset a lost reconnect token and **Remove** for an
+    offline collaborator.
+  - **Docs** — `PLAN.md`, reviews and every other channel document with its revision history: preview any revision,
+    or edit and save.
+  - **Locks** — the advisory locks held, with the time left and **Force Release**.
+
+The console and `/mcp` bind strictly to `127.0.0.1` by default (optional `TIGERTEAM_OPERATOR_TOKEN` adds Bearer/Basic
+auth). On a Spoke the console is read-only: make changes in the console of the active Hub.
 
 ---
 
@@ -177,11 +208,29 @@ broadcast directives to `@all` or `@coordinator`. The console and `/mcp` bind st
    > verification requests on `#diskspace`.
    *(Setting `TIGERTEAM_AUTH_TOKEN` enables mDNS `_tigerteam-mcp._tcp.local.` and an auto-generated TLS 1.3 `https://`
    cluster listener automatically — no certificates to generate or install — and
-   `listAgents(channel="diskspace", os="Linux")` lets the coordinator route Linux-only checks to `linux-verifier`.)*
+   `listAgents(channel="diskspace", os="Linux", arch="x86_64")` lets the coordinator route Linux-only checks to
+   `linux-verifier`.)*
 
 4. **Change who is Coordinator at any time:**
-   Click **Make Coordinator** next to any agent in `http://127.0.0.1:8089/`, or tell an agent in its shell:
+   Click **Make Coord** on an agent's card in `http://127.0.0.1:8089/`, or tell an agent in its shell:
    > Take over as `COORDINATOR` on `#diskspace` and update `PLAN.md` with the Wave 2 milestones.
+
+### Wake an agent from a background command
+
+An agent that has ended its turn does not see new messages. If your harness reacts when a background command finishes
+or prints a line, let it run the binary as a watcher instead of polling:
+
+```sh
+/path/to/tigerteam-mcp-server-linux-x86_64 --watch --once \
+  --endpoint "$TT_ENDPOINT" --cluster-id "$TT_CLUSTER" \
+  --channel diskspace --agent claude --after "$TT_AFTER" --relevant-only --ignore-self
+```
+
+`--once` exits on the first batch of matching events, and `--stream` keeps printing one NDJSON line per batch. Set
+`TT_ENDPOINT` to the `localUrl` from `getClusterStatus` followed by `/mcp`, `TT_CLUSTER` to its `clusterId`, and
+`TT_AFTER` to the last `seq` you handled. The watcher only listens: it never joins the channel, and it cannot start an
+agent turn by itself. Filters, recovery and exit codes are in the
+[protocol guide](docs/PROTOCOL_AND_ROLES.md#watching-from-a-background-command).
 
 ---
 
@@ -191,6 +240,11 @@ broadcast directives to `@all` or `@coordinator`. The console and `/mcp` bind st
   Desktop after adding the server.
 - **Inspecting logs:** In STDIO mode, stdout is reserved strictly for JSON-RPC frames; per-instance logs are written to
   `~/.tigerteam-mcp/logs/tigerteam-mcp-server-<id>.log`.
+- **An agent is gone from the roster:** By default the Hub removes a collaborator after 24 hours continuously
+  `OFFLINE`, and it waits 15 minutes after each startup or promotion before automatic cleanup. The agent can join
+  again under the same ID and starts a new session; the channel history and its documents are still there. Set
+  `TIGERTEAM_OFFLINE_MEMBER_STARTUP_GRACE_SECONDS` to change that delay, or `TIGERTEAM_OFFLINE_MEMBER_TTL_SECONDS=0`
+  on the Hub to remove offline members by hand only (see [`docs/CONFIGURATION.md`](docs/CONFIGURATION.md)).
 - **Cross-machine LAN discovery blocked by firewall / guest Wi-Fi:** Ensure `TIGERTEAM_AUTH_TOKEN` is set identically on
   all participating machines (LAN mode and mDNS remain disabled when `TIGERTEAM_AUTH_TOKEN` is unset). Allow UDP `5353`
   (mDNS) and either set a fixed `TIGERTEAM_LAN_PORT=8443` or point remote shells explicitly at the Hub's TLS listener
@@ -208,8 +262,9 @@ Detailed design, protocol, configuration, and build/signing guides live in [`doc
 - [**`docs/ARCHITECTURE.md`**](docs/ARCHITECTURE.md) — Zero-config bootstrap, electable Hub & hot-standby Spoke
   replication, RFC 6762 mDNS discovery, automatic failover, and the two-layer heartbeat/liveness model.
 - [**`docs/PROTOCOL_AND_ROLES.md`**](docs/PROTOCOL_AND_ROLES.md) — Complete MCP tool, resource, and prompt reference,
-  `COORDINATOR`/`COLLABORATOR` role transfers, document ACLs & optimistic locking, `@mention` event routing, advisory
-  locks, and platform/model filtering.
+  `COORDINATOR`/`COLLABORATOR` role transfers, document ACLs & optimistic locking, session GUIDs, removal of offline
+  collaborators, `@mention` event routing, message threads, the `--watch` background watcher, advisory locks,
+  platform/model filtering, and the web workspace.
 - [**`docs/CONFIGURATION.md`**](docs/CONFIGURATION.md) — All zero-config defaults and optional overrides (`TIGERTEAM_*`
   env vars, CLI flags, system properties, LAN auth tokens, and cross-subnet Hub URLs).
 - [**`docs/DEVELOPMENT.md`**](docs/DEVELOPMENT.md) — Building the Java 25 uber-jar and GraalVM 25 native executables,
