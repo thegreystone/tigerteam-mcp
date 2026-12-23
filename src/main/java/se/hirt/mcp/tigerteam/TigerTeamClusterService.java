@@ -151,7 +151,7 @@ public class TigerTeamClusterService {
 	private static final Map<Path, String> JVM_HUB_LOCK_OWNERS = new ConcurrentHashMap<>();
 
 	private static final Set<String> MUTATING_RPC_OPS = Set.of("createChannel", "joinChannel", "leaveChannel",
-			"resetMemberSessionToken", "setCoordinator", "updateMemberStatus", "writeDocument",
+			"resetMemberSessionToken", "removeOfflineAgent", "setCoordinator", "updateMemberStatus", "writeDocument",
 			"setDocumentPermissions", "deleteDocument", "postMessage", "postThreadedMessage", "acquireLock",
 			"renewLock", "releaseLock", "forceReleaseLock");
 
@@ -200,15 +200,15 @@ public class TigerTeamClusterService {
 		/**
 		 * True only for refusals from an older Hub that predates the requested feature: an unknown
 		 * operation or lock event-type filter on a protocol 1 Hub, or the two dedicated thread
-		 * operations ({@code postThreadedMessage} / {@code pollEventsThreaded}) on any Hub build
-		 * lacking message-thread support. Every other error stays an error.
+		 * operations or offline removal on any Hub build lacking that operation.
 		 */
 		boolean isLegacyHubUnsupportedOp() {
 			if (!"IllegalArgumentException".equals(errorType) || message == null) {
 				return false;
 			}
 			if ((UNKNOWN_RPC_OP_PREFIX + "postThreadedMessage").equals(message)
-					|| (UNKNOWN_RPC_OP_PREFIX + "pollEventsThreaded").equals(message)) {
+					|| (UNKNOWN_RPC_OP_PREFIX + "pollEventsThreaded").equals(message)
+					|| (UNKNOWN_RPC_OP_PREFIX + "removeOfflineAgent").equals(message)) {
 				return true;
 			}
 			if (hubProtocolVersion >= 2) {
@@ -1104,6 +1104,31 @@ public class TigerTeamClusterService {
 		}, () -> store.leaveChannel(channel, agentId, reason)));
 		syncSnapshotFromActiveHubAsync();
 		return res;
+	}
+
+	public ChannelEvent removeOfflineAgent(
+		String channel, String targetAgentId, String actorId, String agentToken, String reason) {
+		awaitBootstrappedForOperation();
+		String actor = TigerTeamStore.validateAgentId(actorId, false);
+		if (mode == ClusterMode.HUB) {
+			return store.removeOfflineAgent(channel, targetAgentId, actor, agentToken, reason, null);
+		}
+		Map<String, Object> args = new LinkedHashMap<>();
+		args.put("channel", channel);
+		args.put("targetAgentId", targetAgentId);
+		args.put("actorId", actor);
+		args.put("agentToken", agentToken);
+		args.put("reason", reason);
+		ChannelEvent result;
+		try {
+			result = callHubRpc("removeOfflineAgent", args, new TypeReference<>() {
+			}, reqId -> runIdempotentLocal(reqId, "removeOfflineAgent", new TypeReference<>() {
+			}, () -> store.removeOfflineAgent(channel, targetAgentId, actor, agentToken, reason, null)));
+		} catch (LegacyHubUnsupportedException e) {
+			throw new IllegalStateException("The active Hub does not support removeOfflineAgent. Upgrade it first.", e);
+		}
+		syncSnapshotFromActiveHubAsync();
+		return result;
 	}
 
 	public ChannelMember resetMemberSessionToken(String channel, String targetAgentId, String actorId, String reason) {
@@ -2017,6 +2042,7 @@ public class TigerTeamClusterService {
 		this.verifiedReplicaReady = true;
 		this.verifiedLeaderNodeId = this.nodeId;
 		this.verifiedLocalSeq = store.globalLastEventSeq();
+		store.startHubGracePeriod(System.currentTimeMillis());
 		this.mode = ClusterMode.HUB;
 		detectLocalAddresses();
 		store.recordLocalHubLeadership(this.epoch);
@@ -2078,6 +2104,7 @@ public class TigerTeamClusterService {
 		this.activeHubNodeId = leaderNodeId;
 		this.activeHubUrl = normUrl;
 		this.mode = ClusterMode.SPOKE;
+		store.stopHubPruning();
 		store.recordPendingSpokeTransition(this.activeHubEpoch, leaderNodeId, changedLeader && !sameSharedDataDir);
 
 		TigerTeamMdnsService mdns = this.mdnsService;
@@ -2733,6 +2760,7 @@ public class TigerTeamClusterService {
 				if (mode == ClusterMode.HUB) {
 					stopSpokeReplicationStream();
 					this.mode = ClusterMode.SPOKE;
+					store.stopHubPruning();
 					releaseHubLeaseFileIfOwned();
 					releaseLocalHubFileLock();
 				}
@@ -3213,6 +3241,12 @@ public class TigerTeamClusterService {
 			String agent = rpcRequiredNonOperatorAgent(a.get("agentId"));
 			store.verifyRpcAgentAuthority(ch, agent, agentToken, false);
 			yield store.leaveChannel(ch, agent, str(a.get("reason")));
+		}
+		case "removeOfflineAgent" -> {
+			// Unlike reset, removal requires a live credential even for a seat with no token.
+			// The store checks that proof and the role inside the same transaction as the delete.
+			yield store.removeOfflineAgent(str(a.get("channel")), rpcRequiredNonOperatorAgent(a.get("targetAgentId")),
+					rpcRequiredNonOperatorAgent(a.get("actorId")), agentToken, str(a.get("reason")), null);
 		}
 		case "resetMemberSessionToken" -> {
 			String ch = str(a.get("channel"));

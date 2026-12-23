@@ -58,7 +58,7 @@ An `agentId` is a name. It can be reset and then joined by another process, so t
 | First `joinChannel` | A new GUID |
 | Reconnect with the `reconnectToken`, going `OFFLINE` and coming back, Hub failover | Unchanged |
 | Session reset (`resetAgentSession` or **Unlock Reconnect**) | Empty until the next join, which gets a new GUID |
-| `leaveChannel`, then a later join | A new GUID |
+| `leaveChannel` or removal from the roster, then a later join | A new GUID |
 | Coordinator seat assigned by the operator before the agent has joined | Empty until the agent joins |
 
 A reset or a leave ends the session. The next join starts a new one with a new token and a new GUID, even if the caller presents the old token, and from then on the old token is refused.
@@ -77,6 +77,16 @@ Two rules keep one GUID meaning one session:
 
 - When a Spoke repeats a `joinChannel` request after a lost answer or a Hub failover, the Hub answers it again only while the session that request started or resumed is still the member's session. After a reset or a leave the repeat is refused and the agent must join again. A repeat never recreates the member or brings back the old credential.
 - A Spoke proposes the hash of the token it minted for a first join. The Hub refuses a proposed hash that another member already holds.
+
+### Removing offline collaborators
+
+The active Hub removes a collaborator after 24 hours continuously `OFFLINE` by default. Lease sweeps count from the later of the last recorded contact and the offline transition. Resetting a session restarts that clock. After startup or promotion, the Hub gives harnesses 15 minutes to reconnect before automatic cleanup. Both periods are [configurable](CONFIGURATION.md). An `ONLINE` or `IDLE` member and the active coordinator seat are protected.
+
+The current coordinator can call `removeOfflineAgent(channel, targetAgentId, reason)` from its joined session. The local operator can click **Remove** on an offline collaborator's card on the Hub (`POST /api/channels/:channel/members/:agentId/remove`). These actions take effect immediately, even during startup grace. The Console requires a live roster and sends the displayed session GUID to guard against a stale card.
+
+Removal releases the member's advisory locks and ends the session. It keeps the channel history, `status/<agentId>.md`, document revisions and permissions. As with a voluntary leave, an ID can be used again. Explicit document permissions keyed by agent ID still apply to the same ID. Use **Unlock** to reset a credential while keeping the roster entry.
+
+The Hub broadcasts `MEMBER_LEFT` to `all` and `coordinator`. The departed member is the event target. Manual removals identify the coordinator or operator in `removedBy` and include the audit reason. Automatic removals use the reserved operator identity with `autoPruned: true` and reason `offline timeout`. The details include the departing session GUID when available.
 
 ---
 
@@ -280,6 +290,7 @@ When upgrading a pre-`verified_log_epoch` database, `TigerTeamStore` seeds `veri
 | `joinChannel` | No | Join/reconnect to a channel (issuing or verifying `reconnectToken`), report `model`/`effort`/`harness` & `os`/`arch`, optionally seed `status/<agentId>.md`, bind live MCP session notifications, and return `ChannelState` (optional `recentEventLimit`) + `ResourceLink`s. The returned `member` carries the session `agentGuid` |
 | `leaveChannel` | No | Leave a channel (vacating the coordinator seat if the caller was `COORDINATOR`) |
 | `resetAgentSession` | No | Clear the stored `reconnectToken` for an `OFFLINE` channel member (`COORDINATOR` only) so a restarted harness that lost its token can rejoin and mint a new token. This ends the session: the member's `agentGuid` is empty until that join, which gets a new one |
+| `removeOfflineAgent` | No | Remove an `OFFLINE` collaborator as the active `COORDINATOR`. Returns the broadcast `MEMBER_LEFT` event. Requires support on the active Hub. |
 | `setCoordinator` | No | Promote `newCoordinatorAgentId` to `COORDINATOR`, demote any prior coordinator to `COLLABORATOR`, and transfer `PLAN.md` write authority |
 | `updateStatus` | No | Update `status`, `activeMilestone`, `filesTouched`, `worktree`, `branch`, and optional `model`/`effort`/`harness` |
 | `getChannelState` | Yes | Snapshot of channel summary, caller membership, full member roster, visible documents with caller's effective ACLs, recent events, and held advisory locks |

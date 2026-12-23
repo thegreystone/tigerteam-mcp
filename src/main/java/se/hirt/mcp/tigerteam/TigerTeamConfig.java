@@ -132,6 +132,17 @@ public interface TigerTeamConfig {
 	int leaseTimeoutSeconds();
 
 	/**
+	 * Seconds a collaborator may stay OFFLINE before removal. Non-positive disables automatic
+	 * removal.
+	 */
+	@WithDefault("86400")
+	int offlineMemberTtlSeconds();
+
+	/** Time to allow reconnects after each Hub startup or promotion, in seconds. */
+	@WithDefault("900")
+	int offlineMemberStartupGraceSeconds();
+
+	/**
 	 * Lifetime in seconds of an advisory lock when {@code acquireLock} or {@code renewLock} names
 	 * none. Long on purpose: an agent in a long build makes no tool calls and cannot renew.
 	 */

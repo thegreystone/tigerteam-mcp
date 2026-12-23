@@ -68,6 +68,7 @@ import java.util.regex.Pattern;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -98,6 +99,9 @@ class TigerTeamAgentGuidTest {
 
 	@Inject
 	TigerTeamTools tools;
+
+	@Inject
+	TigerTeamEventHub eventHub;
 
 	@Inject
 	ObjectMapper mapper;
@@ -615,6 +619,227 @@ class TigerTeamAgentGuidTest {
 		assertTrue(VERSION_8_UUID.matcher(guid).matches(), "not a version 8 UUID: '" + guid + "'");
 	}
 
+	@Test
+	void offlineRemovalUsesTheTransitionAndKeepsHistory(
+		@TempDir
+		Path root) {
+		TigerTeamStore s = newIsolatedStore(root.resolve("prune"), 5, 0);
+		String ch = "offline-cleanup";
+		join(s, ch, "leader", null);
+		JoinResult old = s.joinChannel(ch, "old", "Old", "codex", null, null, null, null, null, null, null, true, null,
+				"node-hub", true, null);
+		String status = "status/old.md";
+		var doc = s.readDocument(ch, status, "leader", null);
+		join(s, "offline-other", "old", null);
+		JoinResult back = join(s, ch, "back", null);
+		s.joinChannel(ch, "transient", "Transient", "agy", null, null, null, null, null, null, null, false, null,
+				"http", false, null);
+		assertTrue(s.acquireLock(ch, "old", "build", 600, "test").acquired());
+		long t = System.currentTimeMillis() + 15_000L;
+		s.startHubGracePeriod(t);
+		s.expireStaleLeases(t, "hub");
+		assertEquals(AgentPresence.IDLE, member(s, ch, "transient").presence());
+		assertEquals(AgentPresence.OFFLINE, member(s, ch, "old").presence());
+		assertEquals(AgentPresence.OFFLINE, member(s, ch, "leader").presence());
+		join(s, ch, "back", back.reconnectToken());
+		s.expireStaleLeases(t + 4999, "hub");
+		assertEquals(old.member().agentGuid(), member(s, ch, "old").agentGuid());
+		assertEquals(1, s.listLocks(ch, "old", null).size());
+		s.expireStaleLeases(t + 5000, "hub");
+		assertNull(member(s, ch, "old"));
+		assertTrue(s.listLocks(ch, "old", null).isEmpty());
+		assertEquals(doc.content(), s.readDocument(ch, status, "leader", null).content());
+		assertEquals(doc.summary().version(), s.readDocument(ch, status, "leader", null).summary().version());
+		assertEquals("leader", s.getChannelState(ch, null, 0).channel().coordinatorId());
+		assertEquals(AgentPresence.OFFLINE, member(s, ch, "leader").presence());
+		assertEquals(AgentPresence.IDLE, member(s, ch, "transient").presence());
+		assertEquals(back.member().agentGuid(), member(s, ch, "back").agentGuid());
+		assertEquals("old", s.getChannelState("offline-other", null, 0).channel().coordinatorId());
+		ChannelEvent left = last(s, ch, EventType.MEMBER_LEFT);
+		assertEquals(OPERATOR, left.actorId());
+		assertEquals("old", left.targetId());
+		assertEquals(true, left.details().get("autoPruned"));
+		assertEquals("offline timeout", left.details().get("reason"));
+		assertEquals(old.member().agentGuid(), left.details().get("agentGuid"));
+		assertEquals(List.of("all", "coordinator"), left.mentions());
+		s.expireStaleLeases(t + 5001, "hub");
+		assertEquals(1, s.pollEvents(ch, 0, 50, Set.of(EventType.MEMBER_LEFT), null).size());
+		assertNotEquals(old.member().agentGuid(), join(s, ch, "old", null).member().agentGuid());
+	}
+
+	@Test
+	void promotionRestartsGraceEvenWithAReplicatedOfflineMember(
+		@TempDir
+		Path root) throws Exception {
+		TigerTeamStore source = newIsolatedStore(root.resolve("source"));
+		String ch = "weekend";
+		join(source, ch, "lead", null);
+		join(source, ch, "worker", null);
+		long now = System.currentTimeMillis();
+		source.markAgentOffline(ch, "worker", null, "stopped", now);
+		ClusterSnapshot snapshot = overTheWire(source.exportClusterSnapshot("hub", 2L));
+		long monday = now + 3L * 86400000L;
+		TigerTeamStore s = newIsolatedStore(root.resolve("standby"));
+		assertEquals(SnapshotImportOutcome.APPLIED, s.importClusterSnapshotWithOutcome(snapshot));
+		s.startHubGracePeriod(monday);
+		s.expireStaleLeases(monday + 899999, "hub");
+		assertEquals(AgentPresence.OFFLINE, member(s, ch, "worker").presence());
+		s.stopHubPruning();
+		s.expireStaleLeases(monday + 900001, "hub");
+		assertNotNull(member(s, ch, "worker"));
+		s.startHubGracePeriod(monday + 1000000);
+		s.expireStaleLeases(monday + 1899999, "hub");
+		assertNotNull(member(s, ch, "worker"));
+		s.expireStaleLeases(monday + 1900000, "hub");
+		assertNull(member(s, ch, "worker"));
+		for (int disabled : List.of(0, -1)) {
+			TigerTeamStore held = newIsolatedStore(root.resolve("disabled" + disabled), disabled, 0);
+			held.importClusterSnapshotWithOutcome(snapshot);
+			held.startHubGracePeriod(now);
+			held.expireStaleLeases(monday, "hub");
+			assertNotNull(member(held, ch, "worker"));
+			assertEquals("worker", held.removeOfflineAgent(ch, "worker", OPERATOR, null, null, null).targetId());
+		}
+	}
+
+	@Test
+	void removalRequiresOfflineAndCurrentAuthorityAndReplaysOnlyOnce(
+		@TempDir
+		Path root) throws Exception {
+		TigerTeamStore s = newIsolatedStore(root.resolve("remove"));
+		String ch = "manual-removal";
+		String token = join(s, ch, "lead", null).reconnectToken();
+		JoinResult worker = join(s, ch, "worker", null);
+		String other = join(s, ch, "peer", null).reconnectToken();
+		assertThrows(IllegalArgumentException.class,
+				() -> s.removeOfflineAgent(ch, "worker", "lead", token, null, null));
+		s.markAgentOffline(ch, "worker", null, "stopped", System.currentTimeMillis());
+		s.markAgentOffline(ch, "lead", null, "stopped", System.currentTimeMillis());
+		assertThrows(IllegalArgumentException.class,
+				() -> s.removeOfflineAgent(ch, "lead", OPERATOR, null, null, null));
+		assertThrows(SecurityException.class, () -> s.removeOfflineAgent(ch, "worker", "peer", other, null, null));
+		assertThrows(SecurityException.class, () -> s.removeOfflineAgent(ch, "worker", "lead", other, null, null));
+		assertThrows(SecurityException.class, () -> s.removeOfflineAgent(ch, "worker", "lead", null, null, null));
+		assertThrows(IllegalArgumentException.class,
+				() -> s.removeOfflineAgent(ch, "worker", OPERATOR, null, null, "stale"));
+		Callable<Object> remove = () -> s.removeOfflineAgent(ch, "worker", "lead", token, "finished", null);
+		ChannelEvent ev = (ChannelEvent) s.executeIdempotentRpc("one", "removeOfflineAgent", remove);
+		assertEquals("worker", ev.targetId());
+		assertEquals("lead", ev.actorId());
+		assertEquals("lead", ev.details().get("removedBy"));
+		assertEquals(false, ev.details().get("autoPruned"));
+		assertEquals("finished", ev.details().get("reason"));
+		assertEquals(worker.member().agentGuid(), ev.details().get("agentGuid"));
+		JoinResult fresh = join(s, ch, "worker", null);
+		s.markAgentOffline(ch, "worker", null, "stopped", System.currentTimeMillis());
+		long before = s.latestEventSeq(ch);
+		assertEquals(ev.seq(), ((ChannelEvent) s.executeIdempotentRpc("one", "removeOfflineAgent", remove)).seq());
+		assertThrows(IllegalArgumentException.class, () -> s.executeIdempotentRpc("one", "removeOfflineAgent",
+				() -> s.removeOfflineAgent(ch, "peer", "lead", token, "finished", null)));
+		assertEquals(before, s.latestEventSeq(ch));
+		assertEquals(fresh.member().agentGuid(), member(s, ch, "worker").agentGuid());
+		s.resetMemberSessionToken(ch, "lead", OPERATOR, null);
+		assertThrows(SecurityException.class, () -> s.removeOfflineAgent(ch, "worker", "lead", token, null, null));
+	}
+
+	@Test
+	void pruningUnbindsLocalAndReplicatedSessionsWithoutTouchingARejoin(
+		@TempDir
+		Path root) throws Exception {
+		String ch = "eviction";
+		String agent = "worker";
+		TigerTeamStore hub = newIsolatedStore(root.resolve("hub"), 1, 0);
+		TigerTeamStore replica = newIsolatedStore(root.resolve("replica"));
+		join(hub, ch, "lead", null);
+		String first = join(hub, ch, agent, null).reconnectToken();
+		String other = join(hub, "independent", agent, null).reconnectToken();
+		assertTrue(replica.importClusterSnapshot(overTheWire(hub.exportClusterSnapshot("hub", 1L))));
+		TigerTeamEventHub local = new TigerTeamEventHub();
+		local.store = hub;
+		local.mapper = mapper;
+		local.init();
+		try {
+			TigerTeamEventHub spoke = new TigerTeamEventHub();
+			spoke.store = replica;
+			spoke.mapper = mapper;
+			spoke.onReplicatedSnapshotApplied();
+			McpConnection old = stubConnection("old-session");
+			for (TigerTeamEventHub events : List.of(local, spoke)) {
+				events.bindSession(old, null, ch, agent, first);
+				events.bindSession(old, null, "independent", agent, other);
+			}
+			long t = System.currentTimeMillis();
+			hub.startHubGracePeriod(t);
+			hub.markAgentOffline(ch, agent, null, "stopped", t);
+			hub.expireStaleLeases(t + 1000, "hub");
+			ChannelEvent departure = last(hub, ch, EventType.MEMBER_LEFT);
+			assertEquals(true, departure.details().get("autoPruned"));
+			assertNull(local.knownReconnectToken(ch, agent));
+			assertNotNull(spoke.localActivity(ch, agent));
+			assertTrue(replica.importClusterSnapshot(overTheWire(hub.exportClusterSnapshot("hub", 1L))));
+			spoke.onReplicatedSnapshotApplied();
+			String next = join(hub, ch, agent, null).reconnectToken();
+			McpConnection fresh = stubConnection("new-session");
+			for (TigerTeamEventHub events : List.of(local, spoke)) {
+				assertNull(events.knownReconnectToken(ch, agent));
+				assertNull(events.boundReconnectToken(old, ch, agent));
+				assertNull(events.localActivity(ch, agent));
+				assertTrue(events.activeLocalSessions().stream().noneMatch(ref -> ch.equals(ref.channel())));
+				assertThrows(SecurityException.class, () -> events.requireSessionActor(agent, old, ch));
+				assertEquals(other, events.boundReconnectToken(old, "independent", agent));
+				events.bindSession(fresh, null, ch, agent, next);
+				events.unbindDepartedSession(departure);
+				assertEquals(agent, events.requireSessionActor(agent, fresh, ch));
+				assertEquals(next, events.knownReconnectToken(ch, agent));
+				assertEquals(next, events.boundReconnectToken(fresh, ch, agent));
+			}
+			hub.resetMemberSessionToken(ch, agent, OPERATOR, "reset");
+			assertNull(local.localActivity(ch, agent));
+			assertNull(local.knownReconnectToken(ch, agent));
+			ChannelEvent empty = hub.removeOfflineAgent(ch, agent, OPERATOR, null, null, "");
+			String replacement = join(hub, ch, agent, null).reconnectToken();
+			local.bindSession(fresh, null, ch, agent, replacement);
+			local.unbindDepartedSession(empty);
+			assertEquals(replacement, local.boundReconnectToken(fresh, ch, agent));
+		} finally {
+			local.shutdown();
+		}
+	}
+
+	@Test
+	void offlineRemovalFromBoundToolAndOperatorConsole() throws Exception {
+		String ch = "operator-removal";
+		McpConnection leader = stubConnection("remove-lead");
+		toolJson(tools.joinChannel(ch, "lead", "Lead", "agy", null, null, null, null, "COORDINATOR", false, null, null,
+				null, null, leader, null));
+		McpConnection stale = stubConnection("stale-member");
+		eventHub.bindSession(stale, null, ch, "stale", join(store, ch, "stale", null).reconnectToken());
+		store.markAgentOffline(ch, "stale", null, "stopped", System.currentTimeMillis());
+		JsonNode result = mapper.readTree(tools.removeOfflineAgent(ch, "stale", "done", null, leader));
+		assertEquals("stale", result.path("targetId").asString());
+		assertNull(member(store, ch, "stale"));
+		assertNull(eventHub.localActivity(ch, "stale"));
+		assertNull(eventHub.knownReconnectToken(ch, "stale"));
+		JoinResult worker = join(store, ch, "worker", null);
+		McpConnection workerConnection = stubConnection("removed-worker");
+		eventHub.bindSession(workerConnection, null, ch, "worker", worker.reconnectToken());
+		String path = "/api/channels/" + ch + "/members/";
+		RestAssured.given().contentType(ContentType.JSON).body(Map.of()).post(path + "worker/remove").then()
+				.statusCode(400);
+		store.markAgentOffline(ch, "worker", null, "stopped", System.currentTimeMillis());
+		RestAssured.given().contentType(ContentType.JSON).body(Map.of("expectedAgentGuid", "stale"))
+				.post(path + "worker/remove").then().statusCode(400);
+		assertEquals(worker.reconnectToken(), eventHub.boundReconnectToken(workerConnection, ch, "worker"));
+		JsonNode ev = mapper.readTree(RestAssured.given().contentType(ContentType.JSON)
+				.body(Map.of("reason", "operator cleanup", "expectedAgentGuid", worker.member().agentGuid()))
+				.post(path + "worker/remove").then().statusCode(200).extract().asString());
+		assertEquals("worker", ev.path("targetId").asString());
+		assertEquals(OPERATOR, ev.path("details").path("removedBy").asString());
+		assertNull(member(store, ch, "worker"));
+		assertNull(eventHub.localActivity(ch, "worker"));
+		assertNull(eventHub.knownReconnectToken(ch, "worker"));
+	}
+
 	private static String hash(String token) {
 		return TigerTeamTlsAndAuth.sha256Hex(token.getBytes(StandardCharsets.UTF_8));
 	}
@@ -699,6 +924,10 @@ class TigerTeamAgentGuidTest {
 
 	/** A store of its own in {@code dir}. */
 	private TigerTeamStore newIsolatedStore(Path dir) {
+		return newIsolatedStore(dir, 86400, 900);
+	}
+
+	private TigerTeamStore newIsolatedStore(Path dir, int ttl, int grace) {
 		TigerTeamStore s = new TigerTeamStore();
 		s.mapper = this.mapper;
 		s.setSchemaVersionBoundsForTest(TigerTeamModel.SQLITE_SCHEMA_VERSION,
@@ -710,6 +939,8 @@ class TigerTeamAgentGuidTest {
 				case "maxWaitSeconds" -> 30;
 				case "heartbeatIntervalSeconds" -> 3;
 				case "leaseTimeoutSeconds" -> 10;
+				case "offlineMemberTtlSeconds" -> ttl;
+				case "offlineMemberStartupGraceSeconds" -> grace;
 				case "lockDefaultTtlSeconds" -> 1800;
 				case "lockMaxTtlSeconds" -> 86_400;
 				case "lockOfflineGraceSeconds" -> 30;

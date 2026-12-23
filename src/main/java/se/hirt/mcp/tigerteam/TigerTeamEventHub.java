@@ -215,6 +215,35 @@ public class TigerTeamEventHub {
 		return null;
 	}
 
+	/**
+	 * A removal can arrive twice, or after a new session has claimed the same name. Drop only
+	 * bindings of the departed session. No comparison here authorizes a tool call.
+	 */
+	void unbindDepartedSession(ChannelEvent event) {
+		if (event.targetId() == null || event.details() == null) {
+			return;
+		}
+		String guid;
+		if (event.type() == EventType.MEMBER_LEFT) {
+			guid = Objects.toString(event.details().get("agentGuid"), "");
+		} else if (event.type() == EventType.MEMBER_STATUS_UPDATED
+				&& Boolean.TRUE.equals(event.details().get("sessionTokenReset"))) {
+			// Removal of a reset member has no GUID. Its previous session ended at the reset.
+			guid = Objects.toString(event.details().get("previousAgentGuid"), "");
+		} else {
+			return;
+		}
+		String key = event.channel() + "::" + event.targetId();
+		knownAgentTokens.computeIfPresent(key,
+				(k, token) -> guid.equals(TigerTeamTlsAndAuth.agentGuidForToken(token)) ? null : token);
+		sessionsByKey.forEach((sessionKey, session) -> {
+			if (event.channel().equals(session.channel()) && event.targetId().equals(session.agentId())
+					&& guid.equals(TigerTeamTlsAndAuth.agentGuidForToken(session.reconnectToken()))) {
+				sessionsByKey.remove(sessionKey, session);
+			}
+		});
+	}
+
 	public void unbindAgentSession(String channel, String agentId) {
 		if (channel == null || channel.isBlank() || agentId == null || agentId.isBlank()) {
 			return;
@@ -500,6 +529,7 @@ public class TigerTeamEventHub {
 
 	private void onStoreMutation(StoreMutation mutation) {
 		ChannelEvent ev = mutation.event();
+		unbindDepartedSession(ev);
 		String channel = ev.channel();
 		lastObservedSeqByChannel.merge(channel, ev.seq(), Math::max);
 
@@ -744,6 +774,8 @@ public class TigerTeamEventHub {
 					break;
 				}
 				for (ChannelEvent ev : batch) {
+					// Replication and the cross-process WAL tailer bypass onStoreMutation.
+					unbindDepartedSession(ev);
 					if (ev.type() == EventType.CHANNEL_CREATED) {
 						syncChannelResources(ch.name(), null, false);
 						listChanged = true;

@@ -382,6 +382,7 @@
             <button id="assignCoordBtn" type="button" style="white-space:nowrap">Set Coordinator</button>
           </div>
           <div id="agentsLivenessBanner" class="banner"></div>
+          <div id="memberRemovalBanner" class="banner" role="alert"></div>
           <div id="memberList" style="display:flex;flex-direction:column;gap:8px"></div>
         </div>
       </div>
@@ -743,6 +744,7 @@
   function isSystemDividerEvent(ev) {
     if (!ev) return false;
     return ev.type === 'COORDINATOR_CHANGED' || ev.type === 'NODE_OFFLINE'
+      || (ev.type === 'MEMBER_LEFT' && Boolean(ev.details && ev.details.removedBy))
       || ev.type === 'MEMBER_OFFLINE' || ev.type === 'CHANNEL_CREATED';
   }
 
@@ -1854,6 +1856,7 @@
     liveAgentsById = new Map();
     agentsPollSeq++;
     memberEventSeq = 0;
+    setBannerText('memberRemovalBanner', null);
     currentDocuments = [];
     knownMembersLower = new Map();
     knownDocNames = new Set();
@@ -3262,6 +3265,11 @@
       refs.makeCoordBtn.style.display = role === 'COORDINATOR' ? 'none' : 'inline-block';
       refs.makeCoordBtn.disabled = !canMutateCh;
       refs.resetBtn.disabled = !canMutateCh;
+      const removable = role === 'COLLABORATOR' && base.presence === 'OFFLINE';
+      refs.removeBtn.style.display = removable ? 'inline-block' : 'none';
+      refs.removeBtn.disabled = !removable || !canMutateCh || !live || refs.removing;
+      refs.removeBtn.title = spoke ? SPOKE_READONLY_TOOLTIP : !live ? 'Waiting for the live roster'
+        : 'Remove this offline collaborator and release their locks. Documents are kept.';
       refs.makeCoordBtn.title = spoke ? SPOKE_READONLY_TOOLTIP : 'Promote to channel COORDINATOR';
       refs.resetBtn.title = spoke ? SPOKE_READONLY_TOOLTIP : 'Reset stored reconnectToken for offline agent';
     }
@@ -3279,7 +3287,7 @@
     listeningBadge.style.display = 'none';
     left.append(nameEl, roleBadge, presenceBadge, listeningBadge);
 
-    const actions = makeEl('div', 'row');
+    const actions = makeEl('div', 'row-wrap');
     const mentionBtn = makeEl('button', 'ghost', '@');
     mentionBtn.type = 'button';
     mentionBtn.title = 'Insert @' + agentId + ' into composer';
@@ -3293,7 +3301,10 @@
     makeCoordBtn.type = 'button';
     makeCoordBtn.addEventListener('click', () => makeCoord(agentId));
 
-    actions.append(mentionBtn, resetBtn, makeCoordBtn);
+    const removeBtn = makeEl('button', 'danger-btn', 'Remove');
+    removeBtn.type = 'button';
+    removeBtn.addEventListener('click', () => removeOfflineAgent(agentId, removeBtn));
+    actions.append(mentionBtn, resetBtn, makeCoordBtn, removeBtn);
     top.append(left, actions);
 
     const metaLine = makeEl('div', 'muted');
@@ -3325,7 +3336,7 @@
 
     root.append(top, metaLine, statusLine, activityLine, filesLine, detailsEl);
     return { root, nameEl, roleBadge, presenceBadge, listeningBadge, metaLine, statusLine, activityLine, filesLine,
-      resetBtn, makeCoordBtn, detailsEl, guidText, guidCopyBtn, detailCells, guid: '', copyAttempt: 0, copyTimer: null };
+      resetBtn, makeCoordBtn, removeBtn, removing: false, detailsEl, guidText, guidCopyBtn, detailCells, guid: '', copyAttempt: 0, copyTimer: null };
   }
 
   // Ends the copy feedback on a card. A clipboard answer or a label timer still on its way no longer applies.
@@ -4127,6 +4138,41 @@
     } catch (err) {
       if (selGen === currentSelectionGen && currentChannel === chName) {
         setBannerText('agentsLivenessBanner', err && err.message ? err.message : 'Failed to set coordinator');
+      }
+    }
+  }
+
+  async function removeOfflineAgent(agentId, button) {
+    const refs = memberCards.get(agentId);
+    const live = liveAgentsById.get(agentId);
+    if (!canMutateActiveChannel() || !refs || refs.removeBtn !== button || refs.removing
+        || agentsHubPaused || !live || live.presence !== 'OFFLINE' || live.role !== 'COLLABORATOR') return;
+    const selGen = currentSelectionGen;
+    const channel = currentChannel;
+    const guid = refs.guid;
+    refs.removing = true;
+    button.disabled = true;
+    setBannerText('memberRemovalBanner', null);
+    try {
+      const ev = await api('/api/channels/' + encodeURIComponent(channel) + '/members/' + encodeURIComponent(agentId) + '/remove', {
+        method: 'POST',
+        body: JSON.stringify({ reason: 'Removed by operator via web console', expectedAgentGuid: guid })
+      });
+      if (selGen === currentSelectionGen && currentChannel === channel) {
+        // A POST response can overtake earlier events for other agents. Only SSE advances its cursor.
+        if (memberCards.get(agentId) === refs && refs.guid === guid && ev.type === 'MEMBER_LEFT'
+            && ev.targetId === agentId && ev.seq > memberEventSeq) retireMemberSession(agentId, true);
+        triggerImmediateRosterRefresh();
+      }
+    } catch (err) {
+      if (selGen === currentSelectionGen && currentChannel === channel) {
+        setBannerText('memberRemovalBanner', 'Could not remove ' + agentId + ' — '
+          + (err && err.message ? err.message : 'request failed'));
+      }
+    } finally {
+      refs.removing = false;
+      if (selGen === currentSelectionGen && currentChannel === channel) {
+        reconcileMemberCardsDom();
       }
     }
   }

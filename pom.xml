@@ -187,6 +187,8 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
                         <excludedEnvironmentVariable>TIGERTEAM_DISCOVERY_TIMEOUT_MS</excludedEnvironmentVariable>
                         <excludedEnvironmentVariable>TIGERTEAM_HEARTBEAT_INTERVAL_SECONDS</excludedEnvironmentVariable>
                         <excludedEnvironmentVariable>TIGERTEAM_LEASE_TIMEOUT_SECONDS</excludedEnvironmentVariable>
+                        <excludedEnvironmentVariable>TIGERTEAM_OFFLINE_MEMBER_TTL_SECONDS</excludedEnvironmentVariable>
+                        <excludedEnvironmentVariable>TIGERTEAM_OFFLINE_MEMBER_STARTUP_GRACE_SECONDS</excludedEnvironmentVariable>
                         <excludedEnvironmentVariable>TIGERTEAM_LOCK_DEFAULT_TTL_SECONDS</excludedEnvironmentVariable>
                         <excludedEnvironmentVariable>TIGERTEAM_LOCK_MAX_TTL_SECONDS</excludedEnvironmentVariable>
                         <excludedEnvironmentVariable>TIGERTEAM_LOCK_OFFLINE_GRACE_SECONDS</excludedEnvironmentVariable>
@@ -253,6 +255,8 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
                         <excludedEnvironmentVariable>TIGERTEAM_DISCOVERY_TIMEOUT_MS</excludedEnvironmentVariable>
                         <excludedEnvironmentVariable>TIGERTEAM_HEARTBEAT_INTERVAL_SECONDS</excludedEnvironmentVariable>
                         <excludedEnvironmentVariable>TIGERTEAM_LEASE_TIMEOUT_SECONDS</excludedEnvironmentVariable>
+                        <excludedEnvironmentVariable>TIGERTEAM_OFFLINE_MEMBER_TTL_SECONDS</excludedEnvironmentVariable>
+                        <excludedEnvironmentVariable>TIGERTEAM_OFFLINE_MEMBER_STARTUP_GRACE_SECONDS</excludedEnvironmentVariable>
                         <excludedEnvironmentVariable>TIGERTEAM_LOCK_DEFAULT_TTL_SECONDS</excludedEnvironmentVariable>
                         <excludedEnvironmentVariable>TIGERTEAM_LOCK_MAX_TTL_SECONDS</excludedEnvironmentVariable>
                         <excludedEnvironmentVariable>TIGERTEAM_LOCK_OFFLINE_GRACE_SECONDS</excludedEnvironmentVariable>

@@ -577,6 +577,26 @@ class TigerTeamSecurityAndRegressionTest {
 	}
 
 	@Test
+	void forwardedOfflineRemovalRequiresTheCoordinatorSession() {
+		String ch = "rpc-offline-removal";
+		String key = cluster.effectiveLoopbackClusterSecret();
+		var coord = store.joinChannel(ch, "lead", "Leader", "agy", null, null, "COORDINATOR", false, null);
+		store.joinChannel(ch, "worker", "Worker", "codex", null, null, "COLLABORATOR", false, null);
+		store.markAgentOffline(ch, "worker", null, "stopped", System.currentTimeMillis());
+		for (String actor : List.of("operator", "lead")) {
+			assertEquals(403, signedLoopbackRpc(key, Map.of("op", "removeOfflineAgent", "args",
+					Map.of("channel", ch, "actorId", actor, "targetAgentId", "worker"))).statusCode());
+		}
+		var request = Map.<String, Object> of("op", "removeOfflineAgent", "requestId", "rpc-offline-1", "args", Map
+				.of("channel", ch, "actorId", "lead", "targetAgentId", "worker", "agentToken", coord.reconnectToken()));
+		assertEquals(200, signedLoopbackRpc(key, request).statusCode());
+		long seq = store.latestEventSeq(ch);
+		assertEquals(200, signedLoopbackRpc(key, request).statusCode());
+		assertEquals(seq, store.latestEventSeq(ch));
+		assertTrue(store.getChannelState(ch, null, 0).members().stream().noneMatch(m -> m.agentId().equals("worker")));
+	}
+
+	@Test
 	void loopbackClusterRpcRequiresLocalKeyBlocksBrowserCsrfAndForbidsOperatorActor() {
 		// 1. Per-install local-cluster.key is generated automatically in zero-config mode
 		Path keyFile = store.dataDirPath().resolve("local-cluster.key");
@@ -1586,6 +1606,16 @@ class TigerTeamSecurityAndRegressionTest {
 			@Override
 			public int leaseTimeoutSeconds() {
 				return 10;
+			}
+
+			@Override
+			public int offlineMemberTtlSeconds() {
+				return 86400;
+			}
+
+			@Override
+			public int offlineMemberStartupGraceSeconds() {
+				return 900;
 			}
 
 			@Override

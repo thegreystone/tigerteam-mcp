@@ -138,6 +138,7 @@ public class TigerTeamStore {
 	String applicationVersion;
 
 	private final Object writeLock = new Object();
+	private volatile long hubSinceMs = Long.MAX_VALUE;
 
 	// Fixed precision UTC strings sort chronologically, including on exact second boundaries.
 	private static final DateTimeFormatter ACTIVITY_TIME = new DateTimeFormatterBuilder().appendInstant(3)
@@ -1171,6 +1172,10 @@ public class TigerTeamStore {
 						CREATE INDEX IF NOT EXISTS idx_channel_events_channel_seq
 						ON channel_events(channel, seq)
 						""");
+				st.execute("""
+						CREATE INDEX IF NOT EXISTS idx_member_offline_event
+						ON channel_events(channel, target_id, seq DESC) WHERE event_type = 'MEMBER_OFFLINE'
+						""");
 				// No foreign key to channel_members: a protocol 1 Hub deletes members without knowing this table.
 				// replica_copy marks rows that arrived in a snapshot, so a promotion re-bases only those leases.
 				st.execute("""
@@ -2003,6 +2008,111 @@ public class TigerTeamStore {
 
 		fireMutations(emitted);
 		return updated;
+	}
+
+	/**
+	 * The console supplies the displayed GUID. A coordinator must prove its own session instead.
+	 */
+	public ChannelEvent removeOfflineAgent(
+		String rawChannel, String rawTarget, String rawActor, String agentToken, String reason, String expectedGuid) {
+		String channel = normalizeChannelName(rawChannel);
+		String target = validateAgentId(rawTarget, false);
+		String actor = validateAgentId(rawActor, true);
+		String why = reason == null || reason.isBlank() ? "manual removal" : reason.trim();
+		List<StoreMutation> emitted = new ArrayList<>();
+		ChannelEvent result;
+		synchronized (writeLock) {
+			try (Connection conn = openConnection()) {
+				conn.setAutoCommit(false);
+				try {
+					ChannelSummary summary = requireChannelSummary(conn, channel);
+					String requestTarget = actor + ":" + target;
+					if (!TigerTeamModel.OPERATOR_ACTOR.equals(actor)) {
+						ChannelMember caller = findMember(conn, channel, actor);
+						if (!actor.equals(summary.coordinatorId()) || caller == null
+								|| caller.role() != ChannelRole.COORDINATOR) {
+							throw new SecurityException("Only the active COORDINATOR or operator can remove a member");
+						}
+						// Require a current credential even for preassigned or reset coordinator seats.
+						String hash = findMemberSessionTokenHash(conn, channel, actor);
+						if (agentToken == null || agentToken.isBlank() || hash == null || hash.isBlank()
+								|| !TigerTeamTlsAndAuth.constantTimeEquals(hash,
+										sha256Hex(agentToken.trim().getBytes(StandardCharsets.UTF_8)))) {
+							throw new SecurityException("Removal requires current coordinator session proof");
+						}
+						requestTarget += ":" + caller.agentGuid();
+					}
+					ProcessedRequestRecord dup = findProcessedRequestInTx(conn, activeRequestId(),
+							"removeOfflineAgent");
+					if (dup != null) {
+						ChannelEvent previous = findEventBySeqInTx(conn, dup.resultVersion());
+						if (!channel.equals(dup.channel()) || !requestTarget.equals(dup.targetId()) || previous == null
+								|| previous.type() != EventType.MEMBER_LEFT || !channel.equals(previous.channel())
+								|| !target.equals(previous.targetId()) || !actor.equals(previous.actorId())
+								|| !why.equals(previous.details().get("reason"))) {
+							throw new IllegalArgumentException("Request ID already used for another removal");
+						}
+						conn.rollback();
+						return previous;
+					}
+					long now = System.currentTimeMillis();
+					result = removeOfflineInTx(conn, channel, target, actor, why, false, expectedGuid,
+							Instant.ofEpochMilli(now).toString(), emitted);
+					recordProcessedRequestInTx(conn, "removeOfflineAgent", channel, requestTarget, result.seq(), now);
+					conn.commit();
+				} catch (Exception e) {
+					conn.rollback();
+					throw e;
+				}
+			} catch (SQLException e) {
+				throw new IllegalStateException("Failed to remove offline member", e);
+			}
+		}
+		fireMutations(emitted);
+		return result;
+	}
+
+	private ChannelEvent removeOfflineInTx(
+		Connection conn, String channel, String target, String actor, String reason, boolean automatic,
+		String expectedGuid, String now, List<StoreMutation> emitted) throws SQLException {
+		ChannelMember member = findMember(conn, channel, target);
+		if (member == null) {
+			throw new IllegalArgumentException("Agent '" + target + "' is not a member of #" + channel);
+		}
+		if (member.role() != ChannelRole.COLLABORATOR
+				|| target.equals(requireChannelSummary(conn, channel).coordinatorId())) {
+			throw new IllegalArgumentException("Cannot remove the active COORDINATOR");
+		}
+		if (expectedGuid != null && !expectedGuid.equals(member.agentGuid())) {
+			throw new IllegalArgumentException("Member session changed. Refresh the roster and try again.");
+		}
+		try (PreparedStatement ps = conn.prepareStatement("""
+				DELETE FROM channel_members
+				WHERE channel = ? AND agent_id = ? AND presence = 'OFFLINE' AND role = 'COLLABORATOR'
+				""")) {
+			ps.setString(1, channel);
+			ps.setString(2, target);
+			if (ps.executeUpdate() != 1) {
+				throw new IllegalArgumentException("Only OFFLINE collaborators can be removed");
+			}
+		}
+		touchChannel(conn, channel, now);
+		Map<String, Object> details = new LinkedHashMap<>();
+		details.put("previousRole", member.role().name());
+		details.put("leftCoordinatorVacant", false);
+		details.put("autoPruned", automatic);
+		details.put("removedBy", actor);
+		details.put("reason", reason);
+		if (!member.agentGuid().isEmpty()) {
+			details.put("agentGuid", member.agentGuid());
+		}
+		String summary = automatic ? target + " removed from #" + channel + " (offline timeout)"
+				: actor + " removed offline member " + target + " from #" + channel + " (" + reason + ")";
+		ChannelEvent event = insertEvent(conn, channel, EventType.MEMBER_LEFT, actor, target, summary, details,
+				List.of("all", "coordinator"), now);
+		emitted.add(new StoreMutation(event, false, null));
+		releaseLocksOfOwnerInTx(conn, channel, target, "owner-left", now, emitted);
+		return event;
 	}
 
 	/**
@@ -5611,6 +5721,64 @@ public class TigerTeamStore {
 		fireMutations(emitted);
 	}
 
+	/** Reset the grace clock on every promotion, including a promotion of a long-running Spoke. */
+	void startHubGracePeriod(long nowMs) {
+		hubSinceMs = nowMs;
+	}
+
+	void stopHubPruning() {
+		hubSinceMs = Long.MAX_VALUE;
+	}
+
+	private int pruneOfflineMembersInTx(Connection conn, long nowMs, String nowIso, List<StoreMutation> emitted)
+			throws SQLException {
+		long since = hubSinceMs;
+		long ttl = config.offlineMemberTtlSeconds() * 1000L;
+		if (ttl <= 0 || nowMs < since
+				|| nowMs - since < Math.max(0, config.offlineMemberStartupGraceSeconds()) * 1000L) {
+			return 0;
+		}
+		// last_seen_at is the last contact, possibly long before lease expiry. The transition event
+		// travels with existing snapshots. A later reset or a preassigned seat has its own last_seen_at.
+		record Candidate(String channel, String agent) {
+		}
+		List<Candidate> expired = new ArrayList<>();
+		try (PreparedStatement ps = conn.prepareStatement("""
+				SELECT m.channel, m.agent_id, m.last_seen_at,
+				       (SELECT e.created_at FROM channel_events e
+				        WHERE e.channel = m.channel AND e.target_id = m.agent_id AND e.event_type = 'MEMBER_OFFLINE'
+				        ORDER BY e.seq DESC LIMIT 1) AS offline_at
+				FROM channel_members m JOIN channels c ON c.name = m.channel
+				WHERE m.presence = 'OFFLINE' AND m.role = 'COLLABORATOR'
+				  AND (c.coordinator_id IS NULL OR c.coordinator_id <> m.agent_id)
+				ORDER BY m.channel, m.agent_id
+				"""); ResultSet rs = ps.executeQuery()) {
+			while (rs.next()) {
+				String seen = rs.getString("last_seen_at");
+				String offline = rs.getString("offline_at");
+				if (seen == null || seen.isBlank()) {
+					continue;
+				}
+				try {
+					long start = Instant.parse(seen).toEpochMilli();
+					if (offline != null) {
+						start = Math.max(start, Instant.parse(offline).toEpochMilli());
+					}
+					if (start <= nowMs - ttl) {
+						expired.add(new Candidate(rs.getString("channel"), rs.getString("agent_id")));
+					}
+				} catch (DateTimeParseException | ArithmeticException invalidTimestamp) {
+					// Never infer that a member expired from malformed legacy data.
+				}
+			}
+		}
+		for (Candidate candidate : expired) {
+			removeOfflineInTx(conn, candidate.channel(), candidate.agent(), TigerTeamModel.OPERATOR_ACTOR,
+					"offline timeout", true, null, nowIso, emitted);
+		}
+		return expired.size();
+	}
+
 	public int expireStaleLeases(long nowMs, String localHubNodeId) {
 		String nowIso = Instant.ofEpochMilli(nowMs).toString();
 		String hubNode = localHubNodeId != null ? localHubNodeId.trim() : "";
@@ -5681,7 +5849,8 @@ public class TigerTeamStore {
 						}
 					}
 
-					// 3. Advisory locks: lapsed leases and locks whose owner is no longer a member.
+					transitions += pruneOfflineMembersInTx(conn, nowMs, nowIso, emitted);
+					// Advisory locks: lapsed leases and locks whose owner is no longer a member.
 					transitions += sweepLocksInTx(conn, nowMs, nowIso, emitted);
 
 					conn.commit();

@@ -1233,6 +1233,8 @@ class TigerTeamLockTest {
 				case "maxWaitSeconds" -> 30;
 				case "heartbeatIntervalSeconds" -> 3;
 				case "leaseTimeoutSeconds" -> 10;
+				case "offlineMemberTtlSeconds" -> 86400;
+				case "offlineMemberStartupGraceSeconds" -> 900;
 				case "lockDefaultTtlSeconds" -> 1800;
 				case "lockMaxTtlSeconds" -> 86_400;
 				case "lockOfflineGraceSeconds" -> lockOfflineGraceSeconds;

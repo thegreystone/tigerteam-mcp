@@ -2352,4 +2352,73 @@ console.log('[PASS] TT-9: reset, leave and new-session events and the operator r
 }
 
 console.log('[PASS] TT-9: copy feedback stays with the copied GUID (late answer, old timer, empty GUID between, clipboard refused or missing)');
+// TT-9b. One click acts on a live OFFLINE collaborator only, and only on the Hub.
+{
+  const member = (agentId, presence, role = 'COLLABORATOR') =>
+    ({ channel: 'g', agentId, presence, role, agentGuid: agentId + '-guid', protocolVersion: 2 });
+  let roster = [member('lead', 'OFFLINE', 'COORDINATOR'), member('old', 'OFFLINE'),
+    member('here', 'ONLINE'), member('idle', 'IDLE')];
+  const calls = [];
+  let pending = deferred();
+  const leave = (seq, targetId, autoPruned) => ({
+    seq, channelSeq: seq, channel: 'g', type: 'MEMBER_LEFT', actorId: 'operator', targetId,
+    summary: 'Removed ' + targetId, details: { autoPruned, removedBy: 'operator' }, mentions: ['all', 'coordinator']
+  });
+  const h = createHarness(async (url, init) => {
+    if (url.endsWith('/threads')) return jsonResp(200, { threads: [] });
+    if (url.includes('/api/channels/g?')) return jsonResp(200, {
+      channel: { name: 'g', coordinatorId: 'lead', lastEventSeq: 0 }, members: roster, documents: [], recentEvents: []
+    });
+    if (url.includes('/api/agents')) return jsonResp(200, { agents: roster });
+    if (url.endsWith('/remove')) {
+      calls.push({ url, init });
+      return pending.promise;
+    }
+    return jsonResp(200, {});
+  });
+  const card = id => h.elementsById.get('memberList').querySelectorAll('.card').find(c => c.dataset.agentId === id);
+  const btn = id => card(id).querySelectorAll('button').find(b => b.textContent === 'Remove');
+  await h.api.selectChannel('g', true);
+  assert.equal(btn('old').disabled, true, 'snapshot alone cannot authorize removal');
+  await h.api.runAgentsPollTick();
+  for (const id of ['lead', 'here', 'idle']) {
+    assert.equal(btn(id).style.display, 'none');
+    btn(id).click();
+  }
+  h.api.setClusterModeForTest('SPOKE');
+  assert.equal(btn('old').disabled, true);
+  btn('old').click();
+  assert.equal(calls.length, 0);
+  h.api.setClusterModeForTest('HUB');
+  assert.equal(btn('old').style.display, 'inline-block');
+  assert.equal(btn('old').disabled, false);
+  btn('old').click();
+  btn('old').click();
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, '/api/channels/g/members/old/remove');
+  assert.equal(calls[0].init.method, 'POST');
+  assert.equal(JSON.parse(calls[0].init.body).expectedAgentGuid, 'old-guid');
+  pending.resolve(jsonResp(400, { error: 'Member session changed' }));
+  await flushMicrotasks(12);
+  assert.ok(card('old'), 'refusal keeps the member');
+  assert.equal(btn('old').disabled, false);
+  await h.api.runAgentsPollTick();
+  const error = h.elementsById.get('memberRemovalBanner');
+  assert.ok(error.textContent.includes('Member session changed'), 'a routine roster poll preserves the refusal');
+  pending = deferred();
+  btn('old').click();
+  assert.equal(error.textContent, '', 'a retry clears the alert');
+  pending.resolve(jsonResp(200, leave(2, 'old', false)));
+  await flushMicrotasks(12);
+  assert.equal(card('old'), undefined);
+  // The POST for 2 finished before SSE delivered 1. The earlier event must still retire its target.
+  h.api.handleLiveEvent(leave(1, 'idle', true));
+  assert.equal(card('idle'), undefined, 'an earlier event is not skipped by a later HTTP response');
+  h.api.handleLiveEvent(leave(2, 'old', false));
+  assert.ok(card('lead') && card('here'));
+  const dividers = h.elementsById.get('timelineItems').querySelectorAll('.sys-divider');
+  assert.equal(dividers.length, 2, 'both removals visible outside collapsed activity');
+}
+console.log('[PASS] TT-9b: offline removal, Hub and role guards, retry and system notifications');
+
 console.log('ALL CONSOLE VERIFICATION SUITES PASSED!');

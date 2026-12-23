@@ -537,6 +537,8 @@ class TigerTeamMdnsAndFailoverTest {
 		assertTrue(config.clusterEnabled());
 		assertEquals(3, config.heartbeatIntervalSeconds());
 		assertEquals(10, config.leaseTimeoutSeconds());
+		assertEquals(86400, config.offlineMemberTtlSeconds());
+		assertEquals(900, config.offlineMemberStartupGraceSeconds());
 		assertEquals(5353, config.mdns().port());
 		assertEquals("224.0.0.251", config.mdns().group());
 		assertEquals(15, config.mdns().announceIntervalSeconds());
@@ -1802,6 +1804,16 @@ class TigerTeamMdnsAndFailoverTest {
 			@Override
 			public int leaseTimeoutSeconds() {
 				return 4;
+			}
+
+			@Override
+			public int offlineMemberTtlSeconds() {
+				return 86400;
+			}
+
+			@Override
+			public int offlineMemberStartupGraceSeconds() {
+				return 900;
 			}
 
 			@Override

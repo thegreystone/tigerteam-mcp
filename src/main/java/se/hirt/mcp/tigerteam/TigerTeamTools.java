@@ -351,6 +351,27 @@ public class TigerTeamTools {
 		}
 	}
 
+	@Tool(description = "Remove an OFFLINE collaborator immediately as the current channel COORDINATOR. Releases their advisory locks, preserves documents and broadcasts MEMBER_LEFT. Call joinChannel first.", annotations = @Tool.Annotations(readOnlyHint = false, destructiveHint = true, idempotentHint = false))
+	public String removeOfflineAgent(
+		@ToolArg(description = "Channel name")
+		String channel,
+		@ToolArg(description = "OFFLINE collaborator to remove")
+		String targetAgentId,
+		@ToolArg(description = "Audit reason visible to all channel members", required = false)
+		String reason,
+		@ToolArg(description = "Coordinator agentId (optional if bound via joinChannel)", required = false)
+		String agentId, McpConnection connection) {
+		String actor = requireActor(agentId, connection, channel, "removeOfflineAgent");
+		try {
+			String token = eventHub.boundReconnectToken(connection, channel, actor);
+			var event = cluster.removeOfflineAgent(channel, targetAgentId, actor, token, reason);
+			eventHub.unbindDepartedSession(event);
+			return toJson(event);
+		} catch (Exception e) {
+			throw failure("removeOfflineAgent failed", e);
+		}
+	}
+
 	@Tool(description = "Resets the stored reconnectToken for an OFFLINE channel member so a restarted harness that lost its reconnectToken can rejoin under that agentId. Permitted only for the active channel COORDINATOR (target member must be OFFLINE).", annotations = @Tool.Annotations(readOnlyHint = false, destructiveHint = false, idempotentHint = true))
 	public String resetAgentSession(
 		@ToolArg(description = "Channel name")

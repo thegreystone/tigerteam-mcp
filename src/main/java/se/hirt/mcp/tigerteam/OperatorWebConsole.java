@@ -206,6 +206,21 @@ public class OperatorWebConsole {
 			});
 		});
 
+		router.post("/api/channels/:channel/members/:agentId/remove").handler(bodyHandler).handler(ctx -> {
+			if (!authorizeOperator(ctx, true)) {
+				return;
+			}
+			runBlocking(ctx, () -> {
+				requireLocalHubForOperatorWrite();
+				Map<String, Object> body = parseBody(ctx);
+				var event = store.removeOfflineAgent(ctx.pathParam("channel"), ctx.pathParam("agentId"),
+						TigerTeamModel.OPERATOR_ACTOR, null, str(body.get("reason")),
+						str(body.get("expectedAgentGuid")));
+				eventHub.unbindDepartedSession(event);
+				writeJson(ctx, 200, event);
+			});
+		});
+
 		router.post("/api/channels/:channel/members/:agentId/reset-session").handler(bodyHandler).handler(ctx -> {
 			if (!authorizeOperator(ctx, true)) {
 				return;
