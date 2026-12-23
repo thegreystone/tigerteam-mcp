@@ -45,6 +45,9 @@ import se.hirt.mcp.tigerteam.TigerTeamModel.ChannelEvent;
 import se.hirt.mcp.tigerteam.TigerTeamModel.ChannelMember;
 import se.hirt.mcp.tigerteam.TigerTeamModel.ChannelState;
 import se.hirt.mcp.tigerteam.TigerTeamModel.ClusterSnapshot;
+import se.hirt.mcp.tigerteam.TigerTeamModel.ClusterMode;
+import se.hirt.mcp.tigerteam.TigerTeamModel.NodeHeartbeatRequest;
+import java.nio.file.Files;
 import se.hirt.mcp.tigerteam.TigerTeamModel.EventType;
 import se.hirt.mcp.tigerteam.TigerTeamModel.JoinResult;
 import se.hirt.mcp.tigerteam.TigerTeamStore.SnapshotImportOutcome;
@@ -688,6 +691,9 @@ class TigerTeamAgentGuidTest {
 		s.expireStaleLeases(monday + 900001, "hub");
 		assertNotNull(member(s, ch, "worker"));
 		s.startHubGracePeriod(monday + 1000000);
+		// A continuously running Hub sweeps at least once a minute.
+		for (long delta = 60000; delta < 900000; delta += 60000)
+			s.expireStaleLeases(monday + 1000000 + delta, "hub");
 		s.expireStaleLeases(monday + 1899999, "hub");
 		assertNotNull(member(s, ch, "worker"));
 		s.expireStaleLeases(monday + 1900000, "hub");
@@ -699,6 +705,170 @@ class TigerTeamAgentGuidTest {
 			held.expireStaleLeases(monday, "hub");
 			assertNotNull(member(held, ch, "worker"));
 			assertEquals("worker", held.removeOfflineAgent(ch, "worker", OPERATOR, null, null, null).targetId());
+		}
+	}
+
+	private static NodeHeartbeatRequest heartbeat(String node, String storage, String url, String clusterId) {
+		return new NodeHeartbeatRequest(node, ClusterMode.SPOKE, 1L, url, "Linux", "x86_64", List.of(), List.of(),
+				storage, url, "test", 2, clusterId);
+	}
+
+	@Test
+	void onlyLiveVoterStoresAllowPruningAndHeartbeatsPreserveUsableUrls(
+		@TempDir
+		Path root) {
+		TigerTeamStore s = newIsolatedStore(root.resolve("isolated"), 5, 0);
+		String ch = "isolated";
+		join(s, ch, "lead", null);
+		join(s, ch, "worker", null);
+		long t = System.currentTimeMillis();
+		s.markAgentOffline(ch, "worker", null, "left", t);
+		s.startHubGracePeriod(t);
+		String own = s.storageInstanceId();
+		String cluster = s.clusterId();
+		s.upsertClusterVoter(own, "hub", "https://hub.test:8000");
+		s.upsertClusterVoter("v2", "remote", "https://remote.test:8000");
+		s.recordNodeHeartbeat(heartbeat("sibling", own, "http://127.0.0.1:1234", cluster), t, 10000);
+		assertFalse(s.hasLiveVoterMajority(t));
+		s.expireStaleLeases(t + 6000, "hub");
+		assertNotNull(member(s, ch, "worker"));
+		assertThrows(IllegalArgumentException.class,
+				() -> s.recordNodeHeartbeat(heartbeat("foreign", "v3", "https://other.test", "other"), t, 10000));
+		s.refreshKnownVoter("v3", "unknown", "https://unknown.test");
+		assertEquals(2, s.listClusterVoters().size());
+		s.recordNodeHeartbeat(heartbeat("remote", "v2", "https://remote.test:8000", cluster), t + 6001, 10000);
+		s.recordNodeHeartbeat(heartbeat("other", "v2", "https://other.test:9000", cluster), t + 6002, 10000);
+		assertTrue(s.hasLiveVoterMajority(t + 6003));
+		s.expireStaleLeases(t + 6003, "hub");
+		assertNull(member(s, ch, "worker"));
+		assertFalse(s.hasLiveVoterMajority(t + 17000));
+		s.recordNodeHeartbeat(heartbeat("other", "v2", "http://127.0.0.1:9000", cluster), t + 18000, 10000);
+		assertEquals(Set.of("https://hub.test:8000", "https://remote.test:8000"),
+				s.listClusterVoters().stream().map(v -> v.clusterUrl()).collect(java.util.stream.Collectors.toSet()));
+
+		s.recordNodeHeartbeat(heartbeat("remote", "v2", "https://mobile.test:8111", cluster), t + 19000, 10000);
+		s.recordNodeHeartbeat(heartbeat("remote", "v2", "https://mobile.test:8112", cluster), t + 19001, 10000);
+		assertTrue(s.listClusterVoters().stream().anyMatch(v -> v.clusterUrl().equals("https://mobile.test:8112")));
+		s.startHubGracePeriod(t + 19002);
+		s.recordNodeHeartbeat(heartbeat("new-proc", "v2", "https://mobile.test:8113", cluster), t + 19003, 10000);
+		assertTrue(s.listClusterVoters().stream().anyMatch(v -> v.clusterUrl().equals("https://mobile.test:8113")));
+	}
+
+	@Test
+	void electionCreditIsTemporaryAndIdleMaintenanceDoesNotRequireABackup(
+		@TempDir
+		Path root) throws Exception {
+		TigerTeamStore s = newIsolatedStore(root.resolve("hub"));
+		s.allocateNextHubEpoch(1);
+		String id = s.storageInstanceId();
+		s.upsertClusterVoter(id, "hub", "https://hub.test");
+		join(s, "credits", "lead", null);
+		TigerTeamStore next = newIsolatedStore(root.resolve("other"));
+		next.importClusterSnapshot(s.exportClusterSnapshot("hub", 1));
+		s.upsertClusterVoter("v2", "voter", "https://voter.test");
+		s.upsertClusterVoter("v3", "third", "https://third.test");
+		long t = System.currentTimeMillis();
+		s.startHubGracePeriod(t, Set.of(id, "v2"));
+		assertTrue(s.hasLiveVoterMajority(t));
+		assertTrue(s.listNodes(t).isEmpty(), "No synthetic nodes");
+		long late = t + s.defaultLeaseDurationMs() + 1;
+		assertFalse(s.hasLiveVoterMajority(late));
+		s.startHubGracePeriod(t);
+		assertFalse(s.hasLiveVoterMajority(t));
+		s.rebaseReplicatedLockLeases(t);
+		s.recordNodeHeartbeat(heartbeat("sibling", id, "http://127.0.0.1:1", s.clusterId()), t, 1000);
+		s.markNodeOffline("sibling", "gone", late);
+		s.expireStaleLeases(late, "hub");
+		assertEquals(SnapshotImportOutcome.APPLIED,
+				s.importClusterSnapshotWithOutcome(next.exportClusterSnapshot("other", 2)));
+		assertFalse(Files.exists(s.dataDirPath().resolve("isolated-backups")));
+	}
+
+	@Test
+	void sleepAndOfflineDemotionRestartCleanupClocks(
+		@TempDir
+		Path root) throws Exception {
+		TigerTeamStore s = newIsolatedStore(root.resolve("sleep"), 5, 3);
+		join(s, "gap", "old", null);
+		join(s, "gap", "worker", null);
+		join(s, "gap", "new", null);
+		long t = System.currentTimeMillis();
+		s.markAgentOffline("gap", "worker", null, "left", t);
+		s.markAgentOffline("gap", "old", null, "left", t);
+		String before = member(s, "gap", "old").lastSeenAt();
+		Thread.sleep(10);
+		s.setCoordinator("gap", "new", OPERATOR, "handoff");
+		assertNotEquals(before, member(s, "gap", "old").lastSeenAt());
+		s.startHubGracePeriod(t);
+		s.expireStaleLeases(t + 180000, "hub");
+		assertNotNull(member(s, "gap", "worker"));
+		s.expireStaleLeases(t + 183000, "hub");
+		assertNull(member(s, "gap", "worker"));
+	}
+
+	@Test
+	void isolatedWritesAndEventlessRenewalRequireBackupBeforeImport(
+		@TempDir
+		Path root) throws Exception {
+		for (boolean fail : List.of(true, false)) {
+			Path dir = root.resolve("hub-" + fail);
+			TigerTeamStore s = newIsolatedStore(dir);
+			s.allocateNextHubEpoch(1);
+			s.upsertClusterVoter(s.storageInstanceId(), "hub", "https://hub.test");
+			join(s, "backup", "lead", null);
+			assertTrue(s.acquireLock("backup", "lead", "lease", 60, "backup").acquired());
+			TigerTeamStore remote = newIsolatedStore(root.resolve("other-" + fail));
+			remote.importClusterSnapshot(s.exportClusterSnapshot("hub", 1));
+			ClusterSnapshot replacement = remote.exportClusterSnapshot("other", 2);
+			s.upsertClusterVoter("remote", "away", "https://away.test");
+			long seq = s.globalLastEventSeq();
+			s.renewLock("backup", "lead", "lease", 120);
+			assertEquals(seq, s.globalLastEventSeq());
+			if (!fail)
+				s.postMessage("backup", "lead", "CHAT", null, "isolated post", List.of());
+			Path copies = dir.resolve("isolated-backups");
+			s.recordPendingSpokeTransition(2, "other", true);
+			assertEquals(SnapshotImportOutcome.REJECTED_STALE,
+					s.importClusterSnapshotWithOutcome(remote.exportClusterSnapshot("other", 1)));
+			TigerTeamStore foreign = newIsolatedStore(root.resolve("foreign-" + fail));
+			assertThrows(IllegalStateException.class,
+					() -> s.importClusterSnapshotWithOutcome(foreign.exportClusterSnapshot("foreign", 3)));
+			assertFalse(Files.exists(copies), "Rejected imports must not create backup files");
+			if (fail) {
+				Files.writeString(copies, "block backup directory");
+				assertThrows(IllegalStateException.class, () -> s.importClusterSnapshotWithOutcome(replacement));
+				assertTrue(s.backupError().contains("blocked"));
+				assertEquals(120, s.listLocks("backup", null, null).getFirst().ttlSeconds());
+				continue;
+			}
+			try (var db = org.sqlite.JDBC.createConnection("jdbc:sqlite:" + dir.resolve("tigerteam.db"),
+					new java.util.Properties()); var statement = db.createStatement()) {
+				statement.execute(
+						"CREATE TRIGGER fail_import BEFORE DELETE ON channels BEGIN SELECT RAISE(ABORT,'test rollback'); END");
+				assertThrows(IllegalStateException.class, () -> s.importClusterSnapshotWithOutcome(replacement));
+				try (var files = Files.list(copies)) {
+					assertEquals(0, files.count(), "A rollback must discard the tentative backup");
+				}
+				statement.execute("DROP TRIGGER fail_import");
+			}
+			assertEquals(SnapshotImportOutcome.APPLIED, s.importClusterSnapshotWithOutcome(replacement));
+			assertNull(s.backupError());
+			assertEquals(60, s.listLocks("backup", null, null).getFirst().ttlSeconds());
+			s.importClusterSnapshotWithOutcome(replacement);
+			try (var paths = Files.list(copies)) {
+				var files = paths.toList();
+				assertEquals(1, files.size());
+				if (Files.getFileStore(files.getFirst()).supportsFileAttributeView("posix")) {
+					assertEquals("rw-------", java.nio.file.attribute.PosixFilePermissions
+							.toString(Files.getPosixFilePermissions(files.getFirst())));
+				}
+				Path saved = root.resolve("saved");
+				Files.createDirectories(saved);
+				Files.copy(files.getFirst(), saved.resolve("tigerteam.db"));
+				TigerTeamStore copy = newIsolatedStore(saved);
+				assertEquals(120, copy.listLocks("backup", null, null).getFirst().ttlSeconds());
+				assertTrue(copy.globalLastEventSeq() > seq);
+			}
 		}
 	}
 

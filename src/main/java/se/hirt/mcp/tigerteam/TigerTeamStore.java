@@ -139,6 +139,13 @@ public class TigerTeamStore {
 
 	private final Object writeLock = new Object();
 	private volatile long hubSinceMs = Long.MAX_VALUE;
+	private volatile long lastSweepMs = Long.MAX_VALUE;
+	private volatile String backupError;
+
+	private record LeaseWindow(String receiver, Map<String, Long> credits) {
+	}
+
+	private volatile LeaseWindow leases;
 
 	// Fixed precision UTC strings sort chronologically, including on exact second boundaries.
 	private static final DateTimeFormatter ACTIVITY_TIME = new DateTimeFormatterBuilder().appendInstant(3)
@@ -188,6 +195,7 @@ public class TigerTeamStore {
 	@PostConstruct
 	void init() {
 		try {
+			leases = new LeaseWindow(UUID.randomUUID().toString(), Map.of());
 			dataDirPath = resolveDataDirPath(config.dataDir());
 			boolean createdDataDir = !Files.exists(dataDirPath);
 			Files.createDirectories(dataDirPath);
@@ -293,6 +301,23 @@ public class TigerTeamStore {
 
 	public String storageInstanceId() {
 		return storageInstanceId;
+	}
+
+	// First enrollment is allowed even after several solo starts or an interrupted first snapshot.
+	boolean acceptsCluster(String remoteId) {
+		if (remoteId == null || remoteId.isBlank())
+			return false;
+		try (Connection conn = openConnection(); PreparedStatement ps = conn.prepareStatement("""
+				SELECT cluster_id=? OR (last_imported_seq=0 AND NOT EXISTS(SELECT 1 FROM channels)
+				    AND NOT EXISTS(SELECT 1 FROM channel_events)) FROM cluster_meta WHERE id=1
+				""")) {
+			ps.setString(1, remoteId);
+			try (ResultSet rs = ps.executeQuery()) {
+				return rs.next() && rs.getBoolean(1);
+			}
+		} catch (SQLException e) {
+			throw new IllegalStateException("Cannot validate cluster membership", e);
+		}
 	}
 
 	public String clusterId() {
@@ -647,6 +672,260 @@ public class TigerTeamStore {
 				upsertClusterVoterInTx(conn, voterStorageId.trim(), voterNodeId.trim(), clusterUrl.trim(), nowIso);
 			} catch (SQLException e) {
 				LOG.debug("Failed to upsert cluster voter", e);
+			}
+		}
+	}
+
+	// A lease is evidence only on the Hub that received it. Imported node rows and
+	// heartbeats from a previous leadership interval cannot supply a majority.
+	boolean hasLiveVoterMajority(long nowMs) {
+		try (Connection conn = openConnection()) {
+			return hasLiveVoterMajority(conn, nowMs);
+		} catch (SQLException e) {
+			throw new IllegalStateException("Cannot read live voter leases", e);
+		}
+	}
+
+	private boolean hasLiveVoterMajority(Connection conn, long nowMs) throws SQLException {
+		LeaseWindow window = leases;
+		int voters = 0;
+		int live = 0;
+		try (PreparedStatement ps = conn.prepareStatement("""
+				SELECT v.storage_instance_id, EXISTS (
+				    SELECT 1 FROM cluster_nodes n WHERE n.lease_storage_id=v.storage_instance_id
+				      AND n.lease_receiver=? AND n.online=1 AND n.lease_expires_ms>?
+				) FROM cluster_voters v
+				""")) {
+			ps.setString(1, window.receiver());
+			ps.setLong(2, nowMs);
+			try (ResultSet rs = ps.executeQuery()) {
+				while (rs.next()) {
+					voters++;
+					String id = rs.getString(1);
+					if (storageInstanceId.equals(id) || rs.getBoolean(2)
+							|| window.credits().getOrDefault(id, 0L) > nowMs)
+						live++;
+				}
+			}
+		}
+		return voters == 0 || live > voters / 2;
+	}
+
+	// Mark channel, document and lock writes, including eventless RPCs. Routine
+	// lease maintenance and promotion bookkeeping do not need a backup.
+	// The marker commits or rolls back with the mutation and survives step-down.
+	private void commitHubChange(Connection conn) throws SQLException {
+		try (Statement st = conn.createStatement()) {
+			boolean changed;
+			try (ResultSet rs = st.executeQuery("SELECT total_changes()")) {
+				changed = rs.next() && rs.getLong(1) > 0;
+			}
+			if (changed && !hasLiveVoterMajority(conn, System.currentTimeMillis())) {
+				st.executeUpdate("UPDATE cluster_meta SET isolated_writes=1 WHERE id=1 AND isolated_writes=0");
+			}
+		}
+		conn.commit();
+	}
+
+	String backupError() {
+		return backupError;
+	}
+
+	private static long dataVersion(Connection conn) throws SQLException {
+		try (Statement st = conn.createStatement(); ResultSet rs = st.executeQuery("PRAGMA data_version")) {
+			if (!rs.next())
+				throw new SQLException("Missing SQLite data version");
+			return rs.getLong(1);
+		}
+	}
+
+	private record ImportHead(boolean adopting, String incomingClusterId, long lastImportedEpoch, long lastImportedSeq,
+			long verifiedLogEpoch, long pendingSyncEpoch, long localMaxEventSeq, long localChannelCount) {
+	}
+
+	// Return null for a stale snapshot. Run this same check before copying and
+	// under the SQLite writer lock whenever a backup was necessary.
+	private static ImportHead readImportHead(Connection conn, ClusterSnapshot snapshot) throws SQLException {
+		String localClusterId = "";
+		long lastImportedEpoch = 0L;
+		long lastImportedSeq = 0L;
+		long localHubEpoch = 0L;
+		long verifiedLogEpoch = 0L;
+		long pendingSyncEpoch = 0L;
+		try (PreparedStatement ps = conn.prepareStatement(
+				"""
+						SELECT cluster_id, last_imported_epoch, last_imported_seq, local_hub_epoch, verified_log_epoch, pending_sync_epoch
+						FROM cluster_meta WHERE id = 1
+						""");
+				ResultSet rs = ps.executeQuery()) {
+			if (rs.next()) {
+				localClusterId = rs.getString(1);
+				lastImportedEpoch = rs.getLong(2);
+				lastImportedSeq = rs.getLong(3);
+				localHubEpoch = rs.getLong(4);
+				verifiedLogEpoch = rs.getLong(5);
+				pendingSyncEpoch = rs.getLong(6);
+			}
+		}
+
+		long localChannelCount = 0L;
+		long localEventCount = 0L;
+		long localMaxEventSeq = 0L;
+		try (PreparedStatement ps = conn.prepareStatement(
+				"SELECT (SELECT COUNT(*) FROM channels), (SELECT COUNT(*) FROM channel_events), (SELECT COALESCE(MAX(seq), 0) FROM channel_events)");
+				ResultSet rs = ps.executeQuery()) {
+			if (rs.next()) {
+				localChannelCount = rs.getLong(1);
+				localEventCount = rs.getLong(2);
+				localMaxEventSeq = rs.getLong(3);
+			}
+		}
+
+		String incomingClusterId = snapshot.clusterId() != null ? snapshot.clusterId().trim() : "";
+		if (!incomingClusterId.isEmpty() && (localChannelCount > 0 || localEventCount > 0 || lastImportedSeq > 0)
+				&& !incomingClusterId.equals(localClusterId)) {
+
+			throw new IllegalStateException("Refusing to overwrite non-empty local database (clusterId="
+					+ localClusterId + ") with snapshot from unrelated cluster (clusterId=" + incomingClusterId + ")");
+		}
+
+		boolean adoptingExistingClusterIntoEmptyStore = !incomingClusterId.isEmpty()
+				&& !incomingClusterId.equals(localClusterId) && localChannelCount == 0 && localEventCount == 0
+				&& lastImportedSeq == 0L;
+
+		long minAcceptableEpoch = adoptingExistingClusterIntoEmptyStore ? 1L
+				: Math.max(Math.max(lastImportedEpoch, localHubEpoch), Math.max(verifiedLogEpoch, pendingSyncEpoch));
+		if (snapshot.hubEpoch() < minAcceptableEpoch || (!adoptingExistingClusterIntoEmptyStore
+				&& snapshot.hubEpoch() == lastImportedEpoch && snapshot.globalLastSeq() < lastImportedSeq)) {
+
+			return null;
+		}
+		return new ImportHead(adoptingExistingClusterIntoEmptyStore, incomingClusterId, lastImportedEpoch,
+				lastImportedSeq, verifiedLogEpoch, pendingSyncEpoch, localMaxEventSeq, localChannelCount);
+	}
+
+	private class ImportBackup implements AutoCloseable {
+		private Path copy;
+		private boolean committed;
+
+		boolean prepareIfDirty(Connection conn) throws SQLException {
+			try (Statement st = conn.createStatement();
+					ResultSet rs = st.executeQuery("SELECT isolated_writes FROM cluster_meta WHERE id=1")) {
+				if (!rs.next())
+					throw new SQLException("Missing cluster metadata");
+				if (rs.getInt(1) == 0) {
+					backupError = null;
+					return false;
+				}
+			}
+			conn.rollback();
+			conn.setAutoCommit(true);
+			try {
+				long version = dataVersion(conn);
+				Path copies = dataDirPath.resolve("isolated-backups");
+				Files.createDirectories(copies);
+				restrictDirectoryToOwnerOnly(copies);
+				copy = copies.resolve("tigerteam-" + System.currentTimeMillis() + "-" + UUID.randomUUID() + ".db");
+				try (PreparedStatement vacuum = conn.prepareStatement("VACUUM INTO ?")) {
+					vacuum.setString(1, copy.toString());
+					vacuum.execute();
+					restrictFileToOwnerOnly(copy);
+				}
+				conn.setAutoCommit(false);
+				try (Statement st = conn.createStatement()) {
+					// Acquire SQLite's writer lock before checking for a concurrent commit.
+					st.executeUpdate("UPDATE cluster_meta SET isolated_writes=0 WHERE id=1");
+				}
+				if (version != dataVersion(conn)) {
+					throw new SQLException("Database changed while backing up isolated writes");
+				}
+				backupError = null;
+				return true;
+			} catch (Exception e) {
+				backupError = "Snapshot import blocked. Could not back up isolated writes in isolated-backups. "
+						+ e.getMessage();
+				throw new SQLException(backupError, e);
+			}
+		}
+
+		void committed() {
+			committed = true;
+			if (copy != null)
+				LOG.warnf("Saved isolated Hub writes for manual reconciliation in %s", copy);
+		}
+
+		@Override
+		public void close() {
+			if (!committed && copy != null) {
+				try {
+					Files.deleteIfExists(copy);
+				} catch (IOException e) {
+					LOG.warnf(e, "Could not discard uncommitted snapshot backup %s", copy);
+				}
+			}
+		}
+	}
+
+	long voterGeneration() {
+		try (Connection conn = openConnection();
+				Statement st = conn.createStatement();
+				ResultSet rs = st.executeQuery("SELECT voter_generation FROM cluster_meta WHERE id=1")) {
+			if (!rs.next())
+				throw new SQLException("Missing membership generation");
+			return rs.getLong(1);
+		} catch (SQLException e) {
+			throw new IllegalStateException("Cannot read membership generation", e);
+		}
+	}
+
+	private static boolean loopbackUrl(String url) {
+		try {
+			return TigerTeamTlsAndAuth.isLoopbackHost(java.net.URI.create(url).getHost());
+		} catch (IllegalArgumentException e) {
+			return true;
+		}
+	}
+
+	// This path can refresh a known endpoint after reverse verification. Only
+	// heartbeats and snapshots may add a voter on behalf of another store.
+	void refreshKnownVoter(String storage, String node, String url) {
+		if (storageInstanceId.equals(storage))
+			return;
+		synchronized (writeLock) {
+			try (Connection conn = openConnection(); PreparedStatement ps = conn.prepareStatement("""
+					  UPDATE cluster_voters SET node_id=?,cluster_url=?,updated_at=?
+					  WHERE storage_instance_id=? AND cluster_url=?
+					""")) {
+				String current = readVoterUrl(conn, storage, null, 0L);
+				if (current == null || (loopbackUrl(url) && !loopbackUrl(current)))
+					return;
+				ps.setString(1, node);
+				ps.setString(2, url);
+				ps.setString(3, Instant.now().toString());
+				ps.setString(4, storage);
+				ps.setString(5, current);
+				ps.executeUpdate();
+			} catch (SQLException e) {
+				LOG.warn("Could not refresh known voter URL", e);
+			}
+		}
+	}
+
+	// An empty result string means another node still holds this lease.
+	private String readVoterUrl(Connection conn, String storage, String sender, long nowMs) throws SQLException {
+		try (PreparedStatement ps = conn.prepareStatement("""
+				SELECT v.cluster_url,v.node_id,n.online,n.lease_expires_ms
+				FROM cluster_voters v LEFT JOIN cluster_nodes n ON n.node_id=v.node_id AND n.lease_receiver=?
+				WHERE v.storage_instance_id=?
+				""")) {
+			ps.setString(1, leases.receiver());
+			ps.setString(2, storage);
+			try (ResultSet rs = ps.executeQuery()) {
+				if (!rs.next())
+					return null;
+				if (sender != null && !sender.equals(rs.getString(2)) && rs.getBoolean(3) && rs.getLong(4) > nowMs)
+					return "";
+				return rs.getString(1);
 			}
 		}
 	}
@@ -1087,6 +1366,10 @@ public class TigerTeamStore {
 							updated_at TEXT NOT NULL
 						)
 						""");
+				for (String op : List.of("INSERT", "DELETE")) {
+					st.execute("CREATE TRIGGER IF NOT EXISTS voter_generation_" + op + " AFTER " + op
+							+ " ON cluster_voters BEGIN UPDATE cluster_meta SET voter_generation=voter_generation+1 WHERE id=1; END");
+				}
 
 				st.execute("""
 						CREATE TABLE IF NOT EXISTS cluster_nodes (
@@ -1107,6 +1390,8 @@ public class TigerTeamStore {
 				ensureColumn(conn, "cluster_nodes", "arch", "TEXT NOT NULL DEFAULT ''");
 				ensureColumn(conn, "cluster_nodes", "server_version", "TEXT NOT NULL DEFAULT ''");
 				ensureColumn(conn, "cluster_nodes", "protocol_version", "INTEGER NOT NULL DEFAULT 1");
+				ensureColumn(conn, "cluster_nodes", "lease_receiver", "TEXT NOT NULL DEFAULT ''");
+				ensureColumn(conn, "cluster_nodes", "lease_storage_id", "TEXT NOT NULL DEFAULT ''");
 				st.execute("""
 						CREATE TABLE IF NOT EXISTS channel_documents (
 							channel TEXT NOT NULL,
@@ -1305,6 +1590,8 @@ public class TigerTeamStore {
 			ensureColumn(conn, "cluster_meta", "voted_for_epoch", "INTEGER NOT NULL DEFAULT 0");
 			ensureColumn(conn, "cluster_meta", "voted_for_node_id", "TEXT NOT NULL DEFAULT ''");
 			ensureColumn(conn, "cluster_meta", "pending_sync_epoch", "INTEGER NOT NULL DEFAULT 0");
+			ensureColumn(conn, "cluster_meta", "isolated_writes", "INTEGER NOT NULL DEFAULT 0");
+			ensureColumn(conn, "cluster_meta", "voter_generation", "INTEGER NOT NULL DEFAULT 0");
 			ensureColumn(conn, "cluster_meta", "schema_version", "INTEGER NOT NULL DEFAULT 1");
 			ensureColumn(conn, "cluster_meta", "min_reader_schema_version", "INTEGER NOT NULL DEFAULT 1");
 			if (!hadVerifiedLogEpoch) {
@@ -1475,13 +1762,13 @@ public class TigerTeamStore {
 					if (existing != null) {
 						recordProcessedRequestInTx(conn, "createChannel", channel, channel, 0L,
 								System.currentTimeMillis());
-						conn.commit();
+						commitHubChange(conn);
 						return existing;
 					}
 					createChannelInternal(conn, channel, description, creator, initialPlanContent, emitted);
 					result = findChannelSummary(conn, channel);
 					recordProcessedRequestInTx(conn, "createChannel", channel, channel, 1L, System.currentTimeMillis());
-					conn.commit();
+					commitHubChange(conn);
 				} catch (Exception e) {
 					conn.rollback();
 					throw e;
@@ -1898,7 +2185,7 @@ public class TigerTeamStore {
 					member = findMember(conn, channel, agentId);
 					state = buildChannelState(conn, channel, agentId, recentEventLimit);
 					recordProcessedRequestInTx(conn, "joinChannel", channel, agentId, createdChannel ? 1L : 0L, nowMs);
-					conn.commit();
+					commitHubChange(conn);
 				} catch (Exception e) {
 					conn.rollback();
 					throw e;
@@ -1996,7 +2283,7 @@ public class TigerTeamStore {
 					updated = requireChannelSummary(conn, channel);
 					recordProcessedRequestInTx(conn, "leaveChannel", channel, agentId, ev.seq(),
 							System.currentTimeMillis());
-					conn.commit();
+					commitHubChange(conn);
 				} catch (Exception e) {
 					conn.rollback();
 					throw e;
@@ -2059,7 +2346,7 @@ public class TigerTeamStore {
 					result = removeOfflineInTx(conn, channel, target, actor, why, false, expectedGuid,
 							Instant.ofEpochMilli(now).toString(), emitted);
 					recordProcessedRequestInTx(conn, "removeOfflineAgent", channel, requestTarget, result.seq(), now);
-					conn.commit();
+					commitHubChange(conn);
 				} catch (Exception e) {
 					conn.rollback();
 					throw e;
@@ -2190,7 +2477,7 @@ public class TigerTeamStore {
 					updated = findMember(conn, channel, targetAgentId);
 					recordProcessedRequestInTx(conn, "resetMemberSessionToken", channel, targetAgentId, ev.seq(),
 							System.currentTimeMillis());
-					conn.commit();
+					commitHubChange(conn);
 				} catch (Exception e) {
 					conn.rollback();
 					throw e;
@@ -2275,11 +2562,14 @@ public class TigerTeamStore {
 						}
 					}
 
-					try (PreparedStatement demote = conn
-							.prepareStatement("UPDATE channel_members SET role = ? WHERE channel = ? AND role = ?")) {
+					try (PreparedStatement demote = conn.prepareStatement("""
+							UPDATE channel_members SET role = ?, last_seen_at=CASE WHEN presence='OFFLINE'
+							  THEN ? ELSE last_seen_at END WHERE channel = ? AND role = ?
+							""")) {
 						demote.setString(1, ChannelRole.COLLABORATOR.name());
-						demote.setString(2, channel);
-						demote.setString(3, ChannelRole.COORDINATOR.name());
+						demote.setString(2, now);
+						demote.setString(3, channel);
+						demote.setString(4, ChannelRole.COORDINATOR.name());
 						demote.executeUpdate();
 					}
 					try (PreparedStatement promote = conn.prepareStatement(
@@ -2317,7 +2607,7 @@ public class TigerTeamStore {
 					state = buildChannelState(conn, channel, viewAs, 20);
 					recordProcessedRequestInTx(conn, "setCoordinator", channel, newCoordinatorId, ev.seq(),
 							System.currentTimeMillis());
-					conn.commit();
+					commitHubChange(conn);
 				} catch (Exception e) {
 					conn.rollback();
 					throw e;
@@ -2447,7 +2737,7 @@ public class TigerTeamStore {
 
 					updated = findMember(conn, channel, agentId);
 					recordProcessedRequestInTx(conn, "updateMemberStatus", channel, agentId, ev.seq(), nowMs);
-					conn.commit();
+					commitHubChange(conn);
 				} catch (Exception e) {
 					conn.rollback();
 					throw e;
@@ -2671,7 +2961,7 @@ public class TigerTeamStore {
 					}
 					recordProcessedRequestInTx(conn, "writeDocument", channel, docName, summary.version(),
 							System.currentTimeMillis());
-					conn.commit();
+					commitHubChange(conn);
 				} catch (Exception e) {
 					conn.rollback();
 					throw e;
@@ -2818,7 +3108,7 @@ public class TigerTeamStore {
 					updated = toDocumentSummary(refreshed, finalOverrides, callerAccess);
 					recordProcessedRequestInTx(conn, "setDocumentPermissions", channel, docName, updated.version(),
 							System.currentTimeMillis());
-					conn.commit();
+					commitHubChange(conn);
 				} catch (Exception e) {
 					conn.rollback();
 					throw e;
@@ -2923,7 +3213,7 @@ public class TigerTeamStore {
 					emitted.add(new StoreMutation(ev, true, docName));
 					recordProcessedRequestInTx(conn, "deleteDocument", channel, docName, ev.seq(),
 							System.currentTimeMillis());
-					conn.commit();
+					commitHubChange(conn);
 				} catch (Exception e) {
 					conn.rollback();
 					throw e;
@@ -3074,7 +3364,7 @@ public class TigerTeamStore {
 					emitted.add(new StoreMutation(event, false, null));
 					recordProcessedRequestInTx(conn, "postMessage", channel, Long.toString(event.seq()), event.seq(),
 							System.currentTimeMillis());
-					conn.commit();
+					commitHubChange(conn);
 				} catch (Exception e) {
 					conn.rollback();
 					throw e;
@@ -3734,7 +4024,7 @@ public class TigerTeamStore {
 								contentionHint(taken, agentId));
 					}
 					touchMemberSeen(conn, channel, agentId, nowIso);
-					conn.commit();
+					commitHubChange(conn);
 				} catch (Exception e) {
 					conn.rollback();
 					throw e;
@@ -3788,7 +4078,7 @@ public class TigerTeamStore {
 								"");
 					}
 					touchMemberSeen(conn, channel, agentId, nowIso);
-					conn.commit();
+					commitHubChange(conn);
 				} catch (Exception e) {
 					conn.rollback();
 					throw e;
@@ -3838,7 +4128,7 @@ public class TigerTeamStore {
 						result = new LockResult(false, false, false, true, false, false, row.view(nowMs), nowIso, "");
 					}
 					touchMemberSeen(conn, channel, agentId, nowIso);
-					conn.commit();
+					commitHubChange(conn);
 				} catch (Exception e) {
 					conn.rollback();
 					throw e;
@@ -3903,7 +4193,7 @@ public class TigerTeamStore {
 						recordLockRequestInTx(conn, "forceReleaseLock", channel, actorId, lockKey, ev.seq(), nowMs);
 						result = new LockResult(false, false, false, true, false, false, row.view(nowMs), nowIso, "");
 					}
-					conn.commit();
+					commitHubChange(conn);
 				} catch (Exception e) {
 					conn.rollback();
 					throw e;
@@ -5556,7 +5846,7 @@ public class TigerTeamStore {
 					markMemberOfflineInternal(conn, channel, agentId, expectedOwnerNodeId,
 							nonBlankOr(reason, "MCP session closed"), nowIso, emitted,
 							boundedActivity(lastCall, nowMs));
-					conn.commit();
+					commitHubChange(conn);
 				} catch (Exception e) {
 					conn.rollback();
 					throw e;
@@ -5590,12 +5880,33 @@ public class TigerTeamStore {
 			try (Connection conn = openConnection()) {
 				conn.setAutoCommit(false);
 				try {
+					if (req.clusterId() != null && !req.clusterId().isBlank()) {
+						try (Statement st = conn.createStatement();
+								ResultSet rs = st.executeQuery("SELECT cluster_id FROM cluster_meta WHERE id=1")) {
+							if (!rs.next() || !req.clusterId().equals(rs.getString(1)))
+								throw new IllegalArgumentException("Foreign heartbeat clusterId");
+						}
+					}
+					String voterStorageId = req.storageInstanceId() != null ? req.storageInstanceId().trim() : "";
+					String voterUrl = (req.clusterUrl() != null && !req.clusterUrl().isBlank())
+							? req.clusterUrl().trim() : baseUrl;
+					if (!voterStorageId.isEmpty() && !voterUrl.isEmpty()) {
+						boolean own = storageInstanceId.equals(voterStorageId);
+						if (!own || (mode == ClusterMode.HUB && nodeId.equals(localActivityNode))) {
+							String current = readVoterUrl(conn, voterStorageId, own ? null : nodeId, nowMs);
+							if (current == null
+									|| (!current.isEmpty() && (!loopbackUrl(voterUrl) || loopbackUrl(current)))) {
+								upsertClusterVoterInTx(conn, voterStorageId, nodeId, voterUrl, nowIso);
+							}
+						}
+					}
+
 					try (PreparedStatement ps = conn.prepareStatement(
 							"""
 									INSERT INTO cluster_nodes (
 										node_id, mode, base_url, os, arch, active_agent_count, last_heartbeat_at, lease_expires_ms, online,
-										server_version, protocol_version
-									) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+									   server_version, protocol_version, lease_receiver, lease_storage_id
+									) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)
 									ON CONFLICT(node_id) DO UPDATE SET
 										mode = excluded.mode,
 										base_url = excluded.base_url,
@@ -5606,7 +5917,9 @@ public class TigerTeamStore {
 										lease_expires_ms = excluded.lease_expires_ms,
 										online = 1,
 										server_version = CASE WHEN excluded.server_version <> '' THEN excluded.server_version ELSE cluster_nodes.server_version END,
-										protocol_version = excluded.protocol_version
+										protocol_version = excluded.protocol_version,
+									                              lease_receiver=excluded.lease_receiver,
+									                              lease_storage_id=excluded.lease_storage_id
 									""")) {
 						ps.setString(1, nodeId);
 						ps.setString(2, mode.name());
@@ -5618,14 +5931,9 @@ public class TigerTeamStore {
 						ps.setLong(8, expiresAt);
 						ps.setString(9, nodeServerVersion);
 						ps.setInt(10, nodeProtoVersion);
+						ps.setString(11, leases.receiver());
+						ps.setString(12, voterStorageId);
 						ps.executeUpdate();
-					}
-
-					String voterStorageId = req.storageInstanceId() != null ? req.storageInstanceId().trim() : "";
-					String voterUrl = (req.clusterUrl() != null && !req.clusterUrl().isBlank())
-							? req.clusterUrl().trim() : baseUrl;
-					if (!voterStorageId.isEmpty() && !voterUrl.isEmpty()) {
-						upsertClusterVoterInTx(conn, voterStorageId, nodeId, voterUrl, nowIso);
 					}
 
 					for (ChannelAgentRef disc : disconnected) {
@@ -5723,19 +6031,40 @@ public class TigerTeamStore {
 
 	/** Reset the grace clock on every promotion, including a promotion of a long-running Spoke. */
 	void startHubGracePeriod(long nowMs) {
-		hubSinceMs = nowMs;
+		startHubGracePeriod(nowMs, Set.of());
+	}
+
+	void startHubGracePeriod(long nowMs, Set<String> grantedStores) {
+		synchronized (writeLock) {
+			// A successful ballot is direct contact with these stores. Do not
+			// invent node rows while waiting for the first post-election heartbeat.
+			Map<String, Long> credits = new HashMap<>();
+			for (String id : grantedStores)
+				credits.put(id, nowMs + defaultLeaseDurationMs());
+			leases = new LeaseWindow(UUID.randomUUID().toString(), Map.copyOf(credits));
+			hubSinceMs = nowMs;
+			lastSweepMs = nowMs;
+		}
 	}
 
 	void stopHubPruning() {
-		hubSinceMs = Long.MAX_VALUE;
+		synchronized (writeLock) {
+			hubSinceMs = Long.MAX_VALUE;
+			lastSweepMs = Long.MAX_VALUE;
+		}
 	}
 
 	private int pruneOfflineMembersInTx(Connection conn, long nowMs, String nowIso, List<StoreMutation> emitted)
 			throws SQLException {
+		if (nowMs >= lastSweepMs && nowMs - lastSweepMs > Math.max(60000L, 3 * defaultLeaseDurationMs())) {
+			hubSinceMs = nowMs;
+		}
+		if (nowMs >= lastSweepMs)
+			lastSweepMs = nowMs;
 		long since = hubSinceMs;
 		long ttl = config.offlineMemberTtlSeconds() * 1000L;
-		if (ttl <= 0 || nowMs < since
-				|| nowMs - since < Math.max(0, config.offlineMemberStartupGraceSeconds()) * 1000L) {
+		if (ttl <= 0 || nowMs < since || nowMs - since < Math.max(0, config.offlineMemberStartupGraceSeconds()) * 1000L
+				|| !hasLiveVoterMajority(conn, nowMs)) {
 			return 0;
 		}
 		// last_seen_at is the last contact, possibly long before lease expiry. The transition event
@@ -6263,6 +6592,8 @@ public class TigerTeamStore {
 			}
 		}
 		if (maxIncomingEventSeq > snapshot.globalLastSeq()) {
+			LOG.warnf("Rejecting over-long snapshot from %s, event tail %d exceeds declared %d", snapshot.hubNodeId(),
+					maxIncomingEventSeq, snapshot.globalLastSeq());
 			throw new IllegalArgumentException(
 					"Malformed cluster snapshot from " + snapshot.hubNodeId() + ": event tail seq="
 							+ maxIncomingEventSeq + " exceeds declared globalLastSeq=" + snapshot.globalLastSeq());
@@ -6276,65 +6607,30 @@ public class TigerTeamStore {
 		}
 
 		synchronized (writeLock) {
-			try (Connection conn = openConnection()) {
+			try (Connection conn = openConnection(); ImportBackup backup = new ImportBackup()) {
 				conn.setAutoCommit(false);
 				try {
-					String localClusterId = "";
-					long lastImportedEpoch = 0L;
-					long lastImportedSeq = 0L;
-					long localHubEpoch = 0L;
-					long verifiedLogEpoch = 0L;
-					long pendingSyncEpoch = 0L;
-					try (PreparedStatement ps = conn.prepareStatement(
-							"""
-									SELECT cluster_id, last_imported_epoch, last_imported_seq, local_hub_epoch, verified_log_epoch, pending_sync_epoch
-									FROM cluster_meta WHERE id = 1
-									""");
-							ResultSet rs = ps.executeQuery()) {
-						if (rs.next()) {
-							localClusterId = rs.getString(1);
-							lastImportedEpoch = rs.getLong(2);
-							lastImportedSeq = rs.getLong(3);
-							localHubEpoch = rs.getLong(4);
-							verifiedLogEpoch = rs.getLong(5);
-							pendingSyncEpoch = rs.getLong(6);
-						}
-					}
-
-					long localChannelCount = 0L;
-					long localEventCount = 0L;
-					long localMaxEventSeq = 0L;
-					try (PreparedStatement ps = conn.prepareStatement(
-							"SELECT (SELECT COUNT(*) FROM channels), (SELECT COUNT(*) FROM channel_events), (SELECT COALESCE(MAX(seq), 0) FROM channel_events)");
-							ResultSet rs = ps.executeQuery()) {
-						if (rs.next()) {
-							localChannelCount = rs.getLong(1);
-							localEventCount = rs.getLong(2);
-							localMaxEventSeq = rs.getLong(3);
-						}
-					}
-
-					String incomingClusterId = snapshot.clusterId() != null ? snapshot.clusterId().trim() : "";
-					if (!incomingClusterId.isEmpty() && localChannelCount > 0
-							&& !incomingClusterId.equals(localClusterId)) {
-						conn.rollback();
-						throw new IllegalStateException("Refusing to overwrite non-empty local database (clusterId="
-								+ localClusterId + ") with snapshot from unrelated cluster (clusterId="
-								+ incomingClusterId + ")");
-					}
-
-					boolean adoptingExistingClusterIntoEmptyStore = !incomingClusterId.isEmpty()
-							&& !incomingClusterId.equals(localClusterId) && localChannelCount == 0
-							&& localEventCount == 0 && lastImportedSeq == 0L;
-
-					long minAcceptableEpoch = adoptingExistingClusterIntoEmptyStore ? 1L : Math.max(
-							Math.max(lastImportedEpoch, localHubEpoch), Math.max(verifiedLogEpoch, pendingSyncEpoch));
-					if (snapshot.hubEpoch() < minAcceptableEpoch
-							|| (!adoptingExistingClusterIntoEmptyStore && snapshot.hubEpoch() == lastImportedEpoch
-									&& snapshot.globalLastSeq() < lastImportedSeq)) {
+					ImportHead head = readImportHead(conn, snapshot);
+					if (head == null) {
 						conn.rollback();
 						return SnapshotImportOutcome.REJECTED_STALE;
 					}
+					boolean backedUp = backup.prepareIfDirty(conn);
+					if (backedUp) {
+						head = readImportHead(conn, snapshot);
+						if (head == null) {
+							conn.rollback();
+							return SnapshotImportOutcome.REJECTED_STALE;
+						}
+					}
+					boolean adoptingExistingClusterIntoEmptyStore = head.adopting();
+					String incomingClusterId = head.incomingClusterId();
+					long pendingSyncEpoch = head.pendingSyncEpoch();
+					long verifiedLogEpoch = head.verifiedLogEpoch();
+					long lastImportedEpoch = head.lastImportedEpoch();
+					long lastImportedSeq = head.lastImportedSeq();
+					long localChannelCount = head.localChannelCount();
+					long localMaxEventSeq = head.localMaxEventSeq();
 					int incomingVoterCount = snapshot.voters() != null ? snapshot.voters().size() : 0;
 					int incomingReqCount = snapshot.processedRequests() != null ? snapshot.processedRequests().size()
 							: 0;
@@ -6348,7 +6644,7 @@ public class TigerTeamStore {
 							localReqCount = rs.getLong(2);
 						}
 					}
-					if (!adoptingExistingClusterIntoEmptyStore && pendingSyncEpoch == 0L
+					if (!backedUp && !adoptingExistingClusterIntoEmptyStore && pendingSyncEpoch == 0L
 							&& verifiedLogEpoch >= snapshot.hubEpoch() && lastImportedEpoch > 0
 							&& snapshot.hubEpoch() == lastImportedEpoch && snapshot.globalLastSeq() == lastImportedSeq
 							&& localMaxEventSeq == snapshot.globalLastSeq()
@@ -6670,9 +6966,11 @@ public class TigerTeamStore {
 					}
 
 					conn.commit();
+					backup.committed();
 					return SnapshotImportOutcome.APPLIED;
 				} catch (Exception e) {
-					conn.rollback();
+					if (!conn.getAutoCommit())
+						conn.rollback();
 					throw e;
 				}
 			} catch (SQLException e) {

@@ -303,17 +303,26 @@ class TwoProcessReplicationAndFailoverIT {
 			// 6. Stop Hub abruptly -> 2/3 persisted Raft quorum must elect AT MOST ONE new HUB (the other attaches as SPOKE!)
 			hub.close();
 
-			String[] failoverRoles = awaitCondition("3-process 2/3 quorum election (1 HUB + 1 SPOKE)",
-					Duration.ofSeconds(12), () -> {
-						JsonNode hA = signedLoopbackGetJson(spokeALoopbackUrl, "/api/cluster/health");
-						JsonNode hB = signedLoopbackGetJson(spokeBLoopbackUrl, "/api/cluster/health");
-						String mA = hA.path("mode").asString();
-						String mB = hB.path("mode").asString();
-						if (("HUB".equals(mA) && "SPOKE".equals(mB)) || ("SPOKE".equals(mA) && "HUB".equals(mB))) {
-							return new String[] {mA, mB};
-						}
-						return null;
-					});
+			String[] failoverRoles;
+			try {
+				failoverRoles = awaitCondition("3-process 2/3 quorum election (1 HUB + 1 SPOKE)",
+						Duration.ofSeconds(12), () -> {
+							JsonNode hA = signedLoopbackGetJson(spokeALoopbackUrl, "/api/cluster/health");
+							JsonNode hB = signedLoopbackGetJson(spokeBLoopbackUrl, "/api/cluster/health");
+							String mA = hA.path("mode").asString();
+							String mB = hB.path("mode").asString();
+							if (("HUB".equals(mA) && "SPOKE".equals(mB)) || ("SPOKE".equals(mA) && "HUB".equals(mB))) {
+								return new String[] {mA, mB};
+							}
+							return null;
+						});
+			} catch (AssertionError timeout) {
+				for (SpawnedServer server : List.of(spokeARef, spokeBRef)) {
+					server.logs.stream().filter(line -> line.contains("TigerTeamClusterService"))
+							.forEach(System.err::println);
+				}
+				throw timeout;
+			}
 
 			String promotedLoopbackUrl = "HUB".equals(failoverRoles[0]) ? spokeALoopbackUrl : spokeBLoopbackUrl;
 			Path promotedDataDir = "HUB".equals(failoverRoles[0]) ? spokeADataDir : spokeBDataDir;

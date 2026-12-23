@@ -2405,19 +2405,39 @@ console.log('[PASS] TT-9: copy feedback stays with the copied GUID (late answer,
   await h.api.runAgentsPollTick();
   const error = h.elementsById.get('memberRemovalBanner');
   assert.ok(error.textContent.includes('Member session changed'), 'a routine roster poll preserves the refusal');
+  roster = roster.map(m => m.agentId === 'old' ? member('old', 'ONLINE') : m);
+  await h.api.runAgentsPollTick();
+  assert.equal(error.textContent, '', 'same-session reconnect clears the obsolete error without SSE');
+  roster = roster.map(m => m.agentId === 'old' ? member('old', 'OFFLINE') : m);
+  await h.api.runAgentsPollTick();
+  pending = deferred();
+  btn('old').click();
+  pending.resolve(jsonResp(400, { error: 'Member session changed' }));
+  await flushMicrotasks(12);
+  assert.match(error.textContent, /Member session changed/);
+  h.api.handleLiveEvent({ ...leave(1, 'old', false), type: 'MEMBER_JOINED', details: {} });
+  assert.equal(error.textContent, '', 'a rejoin clears the obsolete failure');
+  await h.api.runAgentsPollTick();
   pending = deferred();
   btn('old').click();
   assert.equal(error.textContent, '', 'a retry clears the alert');
-  pending.resolve(jsonResp(200, leave(2, 'old', false)));
+  pending.resolve(jsonResp(200, leave(3, 'old', false)));
   await flushMicrotasks(12);
   assert.equal(card('old'), undefined);
-  // The POST for 2 finished before SSE delivered 1. The earlier event must still retire its target.
-  h.api.handleLiveEvent(leave(1, 'idle', true));
+  // The POST for 3 finished before SSE delivered 2. The earlier event must still retire its target.
+  h.api.handleLiveEvent(leave(2, 'idle', true));
   assert.equal(card('idle'), undefined, 'an earlier event is not skipped by a later HTTP response');
-  h.api.handleLiveEvent(leave(2, 'old', false));
+  h.api.handleLiveEvent(leave(3, 'old', false));
   assert.ok(card('lead') && card('here'));
   const dividers = h.elementsById.get('timelineItems').querySelectorAll('.sys-divider');
   assert.equal(dividers.length, 2, 'both removals visible outside collapsed activity');
+  h.api.setClusterStatusForTest({ mode: 'HUB', hasMajority: false });
+  const warning = h.elementsById.get('quorumBanner');
+  assert.match(warning.textContent, /no majority/);
+  h.api.setClusterStatusForTest({ mode: 'HUB', hasMajority: true });
+  assert.equal(warning.textContent, '');
+  h.api.setClusterStatusForTest({ mode: 'SPOKE', backupError: 'Backup failed' });
+  assert.equal(warning.textContent, 'Backup failed');
 }
 console.log('[PASS] TT-9b: offline removal, Hub and role guards, retry and system notifications');
 

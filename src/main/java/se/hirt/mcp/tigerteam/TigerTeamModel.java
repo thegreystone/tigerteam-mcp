@@ -381,9 +381,16 @@ public final class TigerTeamModel {
 	@RegisterForReflection
 	public record NodeHeartbeatRequest(String nodeId, ClusterMode mode, long epoch, String baseUrl, String os,
 			String arch, List<ChannelAgentRef> activeAgents, List<ChannelAgentRef> disconnectedAgents,
-			String storageInstanceId, String clusterUrl, String serverVersion, int protocolVersion) {
+			String storageInstanceId, String clusterUrl, String serverVersion, int protocolVersion, String clusterId) {
+		public NodeHeartbeatRequest(String nodeId, ClusterMode mode, long epoch, String baseUrl, String os, String arch,
+				List<ChannelAgentRef> activeAgents, List<ChannelAgentRef> disconnectedAgents, String storageInstanceId,
+				String clusterUrl, String serverVersion, int protocolVersion) {
+			this(nodeId, mode, epoch, baseUrl, os, arch, activeAgents, disconnectedAgents, storageInstanceId,
+					clusterUrl, serverVersion, protocolVersion, null);
+		}
 
 		public NodeHeartbeatRequest {
+			clusterId = clusterId == null ? "" : clusterId.trim();
 			serverVersion = serverVersion != null ? serverVersion : "";
 			protocolVersion = normalizeProtocolVersion(protocolVersion);
 		}
@@ -418,7 +425,15 @@ public final class TigerTeamModel {
 
 	@RegisterForReflection
 	public record VoteResponse(boolean granted, long term, String voterStorageId, String activeHubNodeId,
-			String activeHubUrl) {
+			String activeHubUrl, Boolean reverseVerified, String denyReason) {
+		public VoteResponse {
+			denyReason = denyReason == null ? "" : denyReason;
+		}
+
+		public VoteResponse(boolean granted, long term, String voterStorageId, String activeHubNodeId,
+				String activeHubUrl) {
+			this(granted, term, voterStorageId, activeHubNodeId, activeHubUrl, null, null);
+		}
 	}
 
 	@RegisterForReflection
@@ -665,9 +680,20 @@ public final class TigerTeamModel {
 	public record ClusterStatus(String nodeId, ClusterMode mode, long epoch, long globalLastSeq, String localUrl,
 			String lanTlsUrl, boolean lanEnabled, String activeHubNodeId, String activeHubUrl,
 			int heartbeatIntervalSeconds, int leaseTimeoutSeconds, List<NodeLeaseInfo> nodes, boolean mdnsEnabled,
-			List<TigerTeamMdnsService.DiscoveredPeer> mdnsPeers, int protocolVersion, int minProtocolVersion) {
+			List<TigerTeamMdnsService.DiscoveredPeer> mdnsPeers, int protocolVersion, int minProtocolVersion,
+			Boolean hasMajority, String backupError) {
+
+		public ClusterStatus(String nodeId, ClusterMode mode, long epoch, long globalLastSeq, String localUrl,
+				String lanTlsUrl, boolean lanEnabled, String activeHubNodeId, String activeHubUrl,
+				int heartbeatIntervalSeconds, int leaseTimeoutSeconds, List<NodeLeaseInfo> nodes, boolean mdnsEnabled,
+				List<TigerTeamMdnsService.DiscoveredPeer> mdnsPeers, int protocolVersion, int minProtocolVersion) {
+			this(nodeId, mode, epoch, globalLastSeq, localUrl, lanTlsUrl, lanEnabled, activeHubNodeId, activeHubUrl,
+					heartbeatIntervalSeconds, leaseTimeoutSeconds, nodes, mdnsEnabled, mdnsPeers, protocolVersion,
+					minProtocolVersion, null, null);
+		}
 
 		public ClusterStatus {
+			backupError = backupError == null ? "" : backupError;
 			protocolVersion = normalizeProtocolVersion(protocolVersion);
 			minProtocolVersion = normalizeProtocolVersion(minProtocolVersion);
 		}

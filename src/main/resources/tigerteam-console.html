@@ -263,6 +263,7 @@
   </header>
 
   <div id="spokeBanner" class="spoke-banner"></div>
+  <div id="quorumBanner" class="spoke-banner" role="alert"></div>
 
   <div id="gridBody" class="grid-body">
     <aside class="sidebar">
@@ -493,6 +494,12 @@
   const SPOKE_READONLY_TOOLTIP = 'Read-only Spoke console — perform operator mutations on the active Hub localhost console.';
 
   let clusterStatus = { mode: 'HUB', nodeId: 'local', epoch: 1, protocolVersion: 2, nodes: [] };
+  let removalErrorAgent = null;
+  function clearRemovalError(id) {
+    if (id && id !== removalErrorAgent) return;
+    removalErrorAgent = null;
+    setBannerText('memberRemovalBanner', null);
+  }
   let channelsCache = [];
   let globalAgentsByChannel = new Map();
 
@@ -1856,7 +1863,7 @@
     liveAgentsById = new Map();
     agentsPollSeq++;
     memberEventSeq = 0;
-    setBannerText('memberRemovalBanner', null);
+    clearRemovalError();
     currentDocuments = [];
     knownMembersLower = new Map();
     knownDocNames = new Set();
@@ -2945,9 +2952,13 @@
     const banner = byId('spokeBanner');
 
     const spoke = isSpokeMode();
+    const isolated = !spoke && clusterStatus.hasMajority === false;
+    setBannerText('quorumBanner', clusterStatus.backupError || (isolated
+      ? 'Hub has no majority. Writes continue here and may be lost on reconnection. A local backup is required before importing another Hub’s snapshot.'
+      : null));
     if (modePill) {
       modePill.textContent = spoke ? 'SPOKE' : 'HUB';
-      modePill.className = 'pill ' + (spoke ? 'warn' : 'ok');
+      modePill.className = 'pill ' + ((spoke || isolated) ? 'warn' : 'ok');
     }
     if (protoLbl) {
       const tlsTag = clusterStatus.lanTlsEnabled ? 'LAN TLS' : 'Loopback';
@@ -3121,6 +3132,7 @@
   // The page has learned that a member's session ended, or that the member left. The member list is
   // corrected at once, and a roster request still on its way is dropped: it may have been answered before.
   function retireMemberSession(agentId, hasLeft) {
+    clearRemovalError(agentId);
     if (hasLeft) {
       staticMembersById.delete(agentId);
       liveAgentsById.delete(agentId);
@@ -3144,6 +3156,7 @@
     if (!agentId || !(left || reset || joined)) return;
     memberEventSeq = ev.seq;
     if (joined) {
+      clearRemovalError(agentId);
       // A new session under the same ID ends the one shown, unless the roster was faster than the event.
       if (details.newSession === true && memberGuid(agentId) !== details.agentGuid) clearMemberGuid(agentId);
       agentsPollSeq++;
@@ -3171,6 +3184,7 @@
     const allIds = Array.from(new Set([...staticMembersById.keys(), ...liveAgentsById.keys()]));
     for (const [existingId, refs] of Array.from(memberCards.entries())) {
       if (!staticMembersById.has(existingId) && !liveAgentsById.has(existingId)) {
+        clearRemovalError(existingId);
         resetCopyFeedback(refs);
         refs.root.remove();
         memberCards.delete(existingId);
@@ -3246,6 +3260,7 @@
       const guid = typeof base.agentGuid === 'string' ? base.agentGuid : '';
       if (refs.guid !== guid) {
         // Copy feedback belongs to the GUID that was copied, never to the one shown after it.
+        clearRemovalError(agentId);
         resetCopyFeedback(refs);
         refs.guid = guid;
       }
@@ -3266,6 +3281,7 @@
       refs.makeCoordBtn.disabled = !canMutateCh;
       refs.resetBtn.disabled = !canMutateCh;
       const removable = role === 'COLLABORATOR' && base.presence === 'OFFLINE';
+      if (live && !removable) clearRemovalError(agentId);
       refs.removeBtn.style.display = removable ? 'inline-block' : 'none';
       refs.removeBtn.disabled = !removable || !canMutateCh || !live || refs.removing;
       refs.removeBtn.title = spoke ? SPOKE_READONLY_TOOLTIP : !live ? 'Waiting for the live roster'
@@ -4152,7 +4168,7 @@
     const guid = refs.guid;
     refs.removing = true;
     button.disabled = true;
-    setBannerText('memberRemovalBanner', null);
+    clearRemovalError();
     try {
       const ev = await api('/api/channels/' + encodeURIComponent(channel) + '/members/' + encodeURIComponent(agentId) + '/remove', {
         method: 'POST',
@@ -4165,7 +4181,9 @@
         triggerImmediateRosterRefresh();
       }
     } catch (err) {
-      if (selGen === currentSelectionGen && currentChannel === channel) {
+      if (selGen === currentSelectionGen && currentChannel === channel
+          && memberCards.get(agentId) === refs && refs.guid === guid) {
+        removalErrorAgent = agentId;
         setBannerText('memberRemovalBanner', 'Could not remove ' + agentId + ' — '
           + (err && err.message ? err.message : 'request failed'));
       }
@@ -4615,6 +4633,7 @@
         docPreviewCacheSize: docPreviewCache.size,
         messageRenderCacheSize: messageRenderCache.size
       }),
+      setClusterStatusForTest: status => { clusterStatus = status; renderClusterCardAndSpokeBanner(); },
       setClusterModeForTest: (mode) => {
         clusterStatus.mode = mode;
         updateMutationControlsForMode();

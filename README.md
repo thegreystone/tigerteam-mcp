@@ -240,9 +240,18 @@ agent turn by itself. Filters, recovery and exit codes are in the
   Desktop after adding the server.
 - **Inspecting logs:** In STDIO mode, stdout is reserved strictly for JSON-RPC frames; per-instance logs are written to
   `~/.tigerteam-mcp/logs/tigerteam-mcp-server-<id>.log`.
+- **The Hub shows “no majority”.** The Hub still accepts writes, but other machines may elect a different Hub.
+  Changes made here can be lost when the machines reconnect. Before importing another Hub's snapshot, the server
+  saves a SQLite copy under `isolated-backups/` in its data directory. Keep this copy private and reconcile
+  changes manually. If the copy fails, the Console reports the error and replication waits for a successful backup.
+  A copy can exist even if all writes replicated. Delete old copies once you have checked that nothing needs recovery.
+  Reinstalling with a fresh data directory adds a voter and can raise the number of machines required for a majority.
+  A Spoke needs a majority to take over. If voters cannot reach a candidate, check its advertised address and
+  firewall rules. After two consecutive rounds where blocked callbacks cost it a majority, it pauses for 60 seconds.
 - **An agent is gone from the roster:** By default the Hub removes a collaborator after 24 hours continuously
-  `OFFLINE`, and it waits 15 minutes after each startup or promotion before automatic cleanup. The agent can join
-  again under the same ID and starts a new session; the channel history and its documents are still there. Set
+  `OFFLINE`, and it waits 15 minutes after startup, promotion or a long sleep. Automatic cleanup requires a live
+  voter majority. The agent can join again under the same ID and starts a new session.
+  The channel history and its documents are still there. Set
   `TIGERTEAM_OFFLINE_MEMBER_STARTUP_GRACE_SECONDS` to change that delay, or `TIGERTEAM_OFFLINE_MEMBER_TTL_SECONDS=0`
   on the Hub to remove offline members by hand only (see [`docs/CONFIGURATION.md`](docs/CONFIGURATION.md)).
 - **Cross-machine LAN discovery blocked by firewall / guest Wi-Fi:** Ensure `TIGERTEAM_AUTH_TOKEN` is set identically on
