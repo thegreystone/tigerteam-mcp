@@ -1574,8 +1574,8 @@ class TigerTeamSecurityAndRegressionTest {
 			}
 
 			@Override
-			public int lanPort() {
-				return 0;
+			public Optional<Integer> lanPort() {
+				return Optional.of(0);
 			}
 
 			@Override

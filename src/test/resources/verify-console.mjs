@@ -2438,6 +2438,10 @@ console.log('[PASS] TT-9: copy feedback stays with the copied GUID (late answer,
   assert.equal(warning.textContent, '');
   h.api.setClusterStatusForTest({ mode: 'SPOKE', backupError: 'Backup failed' });
   assert.equal(warning.textContent, 'Backup failed');
+  h.api.setClusterStatusForTest({ mode: 'SPOKE', nodesSource: 'LOCAL', nodes: [{ online: false }] });
+  assert.equal(h.elementsById.get('clusterNodesSummary').textContent, 'Nodes (0 online) · Local view');
+  h.api.setClusterStatusForTest({ mode: 'SPOKE', nodesSource: 'HUB', nodes: [{ online: true }] });
+  assert.equal(h.elementsById.get('clusterNodesSummary').textContent, 'Nodes (1 online) · Hub view');
 }
 console.log('[PASS] TT-9b: offline removal, Hub and role guards, retry and system notifications');
 

@@ -2961,7 +2961,7 @@
       modePill.className = 'pill ' + ((spoke || isolated) ? 'warn' : 'ok');
     }
     if (protoLbl) {
-      const tlsTag = clusterStatus.lanTlsEnabled ? 'LAN TLS' : 'Loopback';
+      const tlsTag = (clusterStatus.lanEnabled ?? clusterStatus.lanTlsEnabled) ? 'LAN TLS' : 'Loopback';
       protoLbl.textContent = 'epoch ' + (clusterStatus.epoch || 1) + ' · proto v'
         + (clusterStatus.protocolVersion || 2) + ' · ' + tlsTag;
     }
@@ -2969,8 +2969,9 @@
       nodeLbl.textContent = 'node: ' + (clusterStatus.nodeId || 'local');
     }
     const nodes = Array.isArray(clusterStatus.nodes) ? clusterStatus.nodes : [];
-    const onlineNodes = nodes.filter(n => n.online !== false).length || 1;
-    if (summaryEl) summaryEl.textContent = 'Nodes (' + onlineNodes + ' online)';
+    const onlineNodes = nodes.filter(n => n.online === true).length;
+    const source = spoke ? (clusterStatus.nodesSource === 'HUB' ? ' · Hub view' : ' · Local view') : '';
+    if (summaryEl) summaryEl.textContent = 'Nodes (' + onlineNodes + ' online)' + source;
     if (nodesList) {
       nodesList.replaceChildren();
       nodes.forEach(n => {

@@ -92,10 +92,9 @@ public interface TigerTeamConfig {
 
 	/**
 	 * TCP port for the dedicated TLS 1.3 LAN cluster listener ({@code 0.0.0.0}) when LAN mode is
-	 * enabled ({@code 0} = OS-assigned ephemeral port advertised via mDNS).
+	 * enabled (unset tries 18089 then ephemeral, explicit zero always uses an ephemeral port).
 	 */
-	@WithDefault("0")
-	int lanPort();
+	Optional<Integer> lanPort();
 
 	/**
 	 * Optional explicit host or IPv4 address advertised in the LAN TLS cluster URL and voter table

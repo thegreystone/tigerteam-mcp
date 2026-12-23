@@ -362,15 +362,23 @@ public class TigerTeamStore {
 	}
 
 	public PersistedReplicaState readPersistedReplicaState() {
-		try (Connection conn = openConnection();
-				PreparedStatement ps = conn.prepareStatement(
-						"""
-								SELECT local_hub_epoch, last_imported_epoch, last_imported_seq, verified_log_epoch,
-								       voted_for_epoch, voted_for_node_id, pending_sync_epoch,
-								       (SELECT COALESCE(MAX(seq), 0) FROM channel_events),
-								       (SELECT CASE WHEN EXISTS(SELECT 1 FROM channels) OR EXISTS(SELECT 1 FROM cluster_voters) THEN 1 ELSE 0 END)
-								FROM cluster_meta WHERE id = 1
-								""");
+		try (Connection conn = openConnection()) {
+			return readPersistedReplicaState(conn);
+		} catch (SQLException e) {
+			LOG.warn("Failed to read persisted replica state; failing closed", e);
+			return PersistedReplicaState.unavailable();
+		}
+	}
+
+	private static PersistedReplicaState readPersistedReplicaState(Connection conn) throws SQLException {
+		try (PreparedStatement ps = conn.prepareStatement(
+				"""
+						SELECT local_hub_epoch, last_imported_epoch, last_imported_seq, verified_log_epoch,
+						       voted_for_epoch, voted_for_node_id, pending_sync_epoch,
+						       (SELECT COALESCE(MAX(seq), 0) FROM channel_events),
+						       (SELECT CASE WHEN EXISTS(SELECT 1 FROM channels) OR EXISTS(SELECT 1 FROM cluster_voters) THEN 1 ELSE 0 END)
+						FROM cluster_meta WHERE id = 1
+						""");
 				ResultSet rs = ps.executeQuery()) {
 			if (rs.next()) {
 				return new PersistedReplicaState(Math.max(0L, rs.getLong(1)), Math.max(0L, rs.getLong(2)),
@@ -378,8 +386,6 @@ public class TigerTeamStore {
 						rs.getString(6), Math.max(0L, rs.getLong(7)), Math.max(0L, rs.getLong(8)), rs.getInt(9) != 0,
 						true);
 			}
-		} catch (SQLException e) {
-			LOG.warn("Failed to read persisted replica state; failing closed", e);
 		}
 		return PersistedReplicaState.unavailable();
 	}
@@ -598,6 +604,29 @@ public class TigerTeamStore {
 	 * process restarts.
 	 */
 	public boolean tryCastPersistedVote(long candidateEpoch, String candidateNodeId) {
+		return tryCastPersistedVote(candidateEpoch, candidateNodeId, null);
+	}
+
+	// Only self-votes carry a campaign snapshot. Check it in the vote transaction so another
+	// process sharing the database cannot change the log or voter set between check and write.
+	record CampaignGuard(TigerTeamModel.VoteRequest proposal, long generation, List<ClusterVoter> voters,
+			java.util.function.BooleanSupplier mayVote) {
+		boolean matches(Connection conn, long currentTerm) throws SQLException {
+			if (currentTerm >= proposal.candidateEpoch())
+				return false;
+			try (PreparedStatement ps = conn
+					.prepareStatement("SELECT cluster_id, voter_generation FROM cluster_meta WHERE id=1");
+					ResultSet rs = ps.executeQuery()) {
+				if (!rs.next() || !proposal.clusterId().equals(rs.getString(1)) || generation != rs.getLong(2))
+					return false;
+			}
+			var state = readPersistedReplicaState(conn);
+			return state.hasDurableVerifiedState() && state.verifiedLogEpoch() == proposal.lastLogEpoch()
+					&& state.globalLastSeq() == proposal.lastLogSeq() && voters.equals(readVoters(conn));
+		}
+	}
+
+	boolean tryCastPersistedVote(long candidateEpoch, String candidateNodeId, CampaignGuard guard) {
 		if (candidateEpoch <= 0 || candidateNodeId == null || candidateNodeId.isBlank()) {
 			return false;
 		}
@@ -646,6 +675,10 @@ public class TigerTeamStore {
 							""")) {
 						upd.setLong(1, candidateEpoch);
 						upd.setString(2, normCandidate);
+						if (guard != null && (!guard.matches(conn, currentTerm) || !guard.mayVote().getAsBoolean())) {
+							conn.rollback();
+							return false;
+						}
 						upd.executeUpdate();
 					}
 					conn.commit();
@@ -878,7 +911,7 @@ public class TigerTeamStore {
 		}
 	}
 
-	private static boolean loopbackUrl(String url) {
+	static boolean loopbackUrl(String url) {
 		try {
 			return TigerTeamTlsAndAuth.isLoopbackHost(java.net.URI.create(url).getHost());
 		} catch (IllegalArgumentException e) {
@@ -894,16 +927,18 @@ public class TigerTeamStore {
 		synchronized (writeLock) {
 			try (Connection conn = openConnection(); PreparedStatement ps = conn.prepareStatement("""
 					  UPDATE cluster_voters SET node_id=?,cluster_url=?,updated_at=?
-					  WHERE storage_instance_id=? AND cluster_url=?
+					  WHERE storage_instance_id=? AND cluster_url=? AND (node_id<>? OR cluster_url<>?)
 					""")) {
-				String current = readVoterUrl(conn, storage, null, 0L);
-				if (current == null || (loopbackUrl(url) && !loopbackUrl(current)))
+				String current = readVoterUrl(conn, storage, node, System.currentTimeMillis());
+				if (current == null || current.isBlank() || (loopbackUrl(url) && !loopbackUrl(current)))
 					return;
 				ps.setString(1, node);
 				ps.setString(2, url);
 				ps.setString(3, Instant.now().toString());
 				ps.setString(4, storage);
 				ps.setString(5, current);
+				ps.setString(6, node);
+				ps.setString(7, url);
 				ps.executeUpdate();
 			} catch (SQLException e) {
 				LOG.warn("Could not refresh known voter URL", e);
@@ -953,9 +988,113 @@ public class TigerTeamStore {
 		}
 	}
 
-	public List<ClusterVoter> listClusterVoters() {
-		List<ClusterVoter> out = new ArrayList<>();
+	// Refresh alongside heartbeats. Session hints expire independently of replicated presence.
+	private long lastLocalHintMs;
+
+	private record SessionKey(String channel, String agent) {
+	}
+
+	private Set<SessionKey> lastHintSessions = Set.of();
+
+	long sessionHintTtlMs() {
+		return Math.max(30000L, defaultLeaseDurationMs() * 2);
+	}
+
+	void recordLocalSessions(String node, List<ChannelAgentRef> sessions, long nowMs) {
+		Set<SessionKey> membership = new java.util.HashSet<>();
+		for (var ref : sessions)
+			membership.add(new SessionKey(ref.channel(), ref.agentId()));
+		synchronized (writeLock) {
+			long cadence = membership.isEmpty() ? 3600000L : sessionHintTtlMs() / 2;
+			// Ignore late asynchronous snapshots unless the wall clock itself moved backwards.
+			if (lastLocalHintMs != 0L && (nowMs < lastLocalHintMs ? System.currentTimeMillis() >= lastLocalHintMs
+					: nowMs - lastLocalHintMs < cadence && lastHintSessions.equals(membership)))
+				return;
+			try (Connection conn = openConnection()) {
+				conn.setAutoCommit(false);
+				try (PreparedStatement note = conn.prepareStatement("""
+						INSERT INTO local_node_history(node_id, seen_ms) VALUES(?,?)
+						ON CONFLICT(node_id) DO UPDATE SET seen_ms=excluded.seen_ms
+						""");
+						PreparedStatement prune = conn.prepareStatement(
+								"""
+										DELETE FROM local_node_history WHERE seen_ms < ? OR node_id IN (
+											SELECT node_id FROM local_node_history ORDER BY seen_ms DESC, node_id LIMIT -1 OFFSET 200)
+										""");
+						PreparedStatement remove = conn.prepareStatement(
+								"DELETE FROM local_campaign_sessions WHERE node_id=? OR expires_ms<=?");
+						PreparedStatement add = conn.prepareStatement("""
+								INSERT OR REPLACE INTO local_campaign_sessions(node_id,channel,agent_id,expires_ms)
+								VALUES(?,?,?,?)
+								""")) {
+					note.setString(1, node);
+					note.setLong(2, nowMs);
+					note.executeUpdate();
+					remove.setString(1, node);
+					remove.setLong(2, nowMs);
+					remove.executeUpdate();
+					for (var ref : sessions) {
+						add.setString(1, node);
+						add.setString(2, ref.channel());
+						add.setString(3, ref.agentId());
+						add.setLong(4, nowMs + sessionHintTtlMs());
+						add.addBatch();
+					}
+					if (!sessions.isEmpty())
+						add.executeBatch();
+					prune.setLong(1, nowMs - java.time.Duration.ofDays(30).toMillis());
+					prune.executeUpdate();
+					conn.commit();
+					lastHintSessions = membership;
+					lastLocalHintMs = nowMs;
+				}
+			} catch (SQLException e) {
+				LOG.debug("Could not update local election preference", e);
+			}
+		}
+	}
+
+	record ElectionPreference(int total, int local, boolean live) {
+	}
+
+	ElectionPreference electionPreference(boolean coldBoot, long nowMs) {
 		try (Connection conn = openConnection(); PreparedStatement ps = conn.prepareStatement("""
+				WITH live AS (SELECT * FROM local_campaign_sessions WHERE expires_ms > ?)
+				SELECT COUNT(*), COALESCE(SUM(CASE WHEN
+					CASE WHEN ? AND NOT EXISTS (SELECT 1 FROM live)
+					THEN h.seen_ms >= ? AND julianday(m.last_seen_at) >= julianday(?, 'unixepoch')
+					ELSE EXISTS (SELECT 1 FROM live l WHERE l.node_id=m.owner_node_id
+						AND l.channel=m.channel AND l.agent_id=m.agent_id)
+					END THEN 1 ELSE 0 END), 0), EXISTS (SELECT 1 FROM live)
+				FROM channels c LEFT JOIN channel_members m ON m.channel=c.name AND m.agent_id=c.coordinator_id
+				LEFT JOIN local_node_history h ON h.node_id=m.owner_node_id
+				WHERE c.coordinator_id IS NOT NULL AND c.coordinator_id <> ''
+				""")) {
+			ps.setLong(1, nowMs);
+			ps.setBoolean(2, coldBoot);
+			ps.setLong(3, nowMs - java.time.Duration.ofDays(30).toMillis());
+			ps.setDouble(4, (nowMs - java.time.Duration.ofDays(7).toMillis()) / 1000.0);
+			try (ResultSet rs = ps.executeQuery()) {
+				if (rs.next())
+					return new ElectionPreference(rs.getInt(1), rs.getInt(2), rs.getBoolean(3));
+			}
+		} catch (SQLException e) {
+			LOG.debug("Could not read local election preference", e);
+		}
+		return new ElectionPreference(0, 0, false);
+	}
+
+	public List<ClusterVoter> listClusterVoters() {
+		try (Connection conn = openConnection()) {
+			return readVoters(conn);
+		} catch (SQLException e) {
+			throw new IllegalStateException("Failed to list cluster voters", e);
+		}
+	}
+
+	private static List<ClusterVoter> readVoters(Connection conn) throws SQLException {
+		List<ClusterVoter> out = new ArrayList<>();
+		try (PreparedStatement ps = conn.prepareStatement("""
 				SELECT storage_instance_id, node_id, cluster_url, updated_at
 				FROM cluster_voters
 				ORDER BY storage_instance_id ASC
@@ -964,9 +1103,21 @@ public class TigerTeamStore {
 				out.add(new ClusterVoter(rs.getString(1), rs.getString(2), rs.getString(3), rs.getString(4)));
 			}
 			return out;
-		} catch (SQLException e) {
-			throw new IllegalStateException("Failed to list cluster voters", e);
 		}
+	}
+
+	private record VoterEndpoint(String storage, String node, String url) {
+	}
+
+	private static Set<VoterEndpoint> voterEndpoints(List<ClusterVoter> voters) {
+		Set<VoterEndpoint> endpoints = new java.util.HashSet<>();
+		if (voters != null) {
+			for (ClusterVoter v : voters) {
+				if (v != null)
+					endpoints.add(new VoterEndpoint(v.storageInstanceId(), v.nodeId(), v.clusterUrl()));
+			}
+		}
+		return endpoints;
 	}
 
 	/**
@@ -1358,6 +1509,20 @@ public class TigerTeamStore {
 				ensureColumn(conn, "processed_requests", "target_id", "TEXT NOT NULL DEFAULT ''");
 				ensureColumn(conn, "processed_requests", "result_version", "INTEGER NOT NULL DEFAULT 0");
 
+				// Local hints only. Never export, import or use them for membership or voting.
+				st.execute("""
+						CREATE TABLE IF NOT EXISTS local_node_history (
+							node_id TEXT PRIMARY KEY, seen_ms INTEGER NOT NULL
+						)
+						""");
+				st.execute(
+						"""
+								CREATE TABLE IF NOT EXISTS local_campaign_sessions (
+									node_id TEXT NOT NULL, channel TEXT NOT NULL, agent_id TEXT NOT NULL, expires_ms INTEGER NOT NULL,
+									PRIMARY KEY (node_id, channel, agent_id),
+									FOREIGN KEY (node_id) REFERENCES local_node_history(node_id) ON DELETE CASCADE
+								)
+								""");
 				st.execute("""
 						CREATE TABLE IF NOT EXISTS cluster_voters (
 							storage_instance_id TEXT PRIMARY KEY,
@@ -6209,7 +6374,7 @@ public class TigerTeamStore {
 				ResultSet rs = ps.executeQuery()) {
 			while (rs.next()) {
 				long expMs = rs.getLong("lease_expires_ms");
-				boolean online = rs.getInt("online") != 0;
+				boolean online = rs.getInt("online") != 0 && expMs > nowMs;
 				ClusterMode mode;
 				try {
 					mode = ClusterMode.valueOf(rs.getString("mode"));
@@ -6522,17 +6687,7 @@ public class TigerTeamStore {
 					}
 				}
 
-				List<ClusterVoter> voters = new ArrayList<>();
-				try (PreparedStatement ps = conn.prepareStatement("""
-						SELECT storage_instance_id, node_id, cluster_url, updated_at
-						FROM cluster_voters
-						ORDER BY storage_instance_id ASC
-						"""); ResultSet rs = ps.executeQuery()) {
-					while (rs.next()) {
-						voters.add(
-								new ClusterVoter(rs.getString(1), rs.getString(2), rs.getString(3), rs.getString(4)));
-					}
-				}
+				List<ClusterVoter> voters = readVoters(conn);
 
 				List<ProcessedRequestRecord> processedReqs = new ArrayList<>();
 				try (PreparedStatement ps = conn.prepareStatement("""
@@ -6649,7 +6804,9 @@ public class TigerTeamStore {
 							&& snapshot.hubEpoch() == lastImportedEpoch && snapshot.globalLastSeq() == lastImportedSeq
 							&& localMaxEventSeq == snapshot.globalLastSeq()
 							&& localChannelCount == snapshot.channels().size() && localVoterCount == incomingVoterCount
-							&& localReqCount == incomingReqCount) {
+							&& localReqCount == incomingReqCount
+							// A voter may move without causing a channel event. Ignore timestamp-only churn.
+							&& voterEndpoints(readVoters(conn)).equals(voterEndpoints(snapshot.voters()))) {
 						// Equal counts are not equal contents. A lock call can complete without an event (a renewal, a
 						// refused acquire, a release that found nothing), and the Hub drops old replay records as it
 						// adds new ones. So both the locks and the replay records can differ at an equal sequence.

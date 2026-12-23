@@ -681,7 +681,7 @@ public final class TigerTeamModel {
 			String lanTlsUrl, boolean lanEnabled, String activeHubNodeId, String activeHubUrl,
 			int heartbeatIntervalSeconds, int leaseTimeoutSeconds, List<NodeLeaseInfo> nodes, boolean mdnsEnabled,
 			List<TigerTeamMdnsService.DiscoveredPeer> mdnsPeers, int protocolVersion, int minProtocolVersion,
-			Boolean hasMajority, String backupError) {
+			Boolean hasMajority, String backupError, String nodesSource) {
 
 		public ClusterStatus(String nodeId, ClusterMode mode, long epoch, long globalLastSeq, String localUrl,
 				String lanTlsUrl, boolean lanEnabled, String activeHubNodeId, String activeHubUrl,
@@ -689,7 +689,7 @@ public final class TigerTeamModel {
 				List<TigerTeamMdnsService.DiscoveredPeer> mdnsPeers, int protocolVersion, int minProtocolVersion) {
 			this(nodeId, mode, epoch, globalLastSeq, localUrl, lanTlsUrl, lanEnabled, activeHubNodeId, activeHubUrl,
 					heartbeatIntervalSeconds, leaseTimeoutSeconds, nodes, mdnsEnabled, mdnsPeers, protocolVersion,
-					minProtocolVersion, null, null);
+					minProtocolVersion, null, null, null);
 		}
 
 		public ClusterStatus {

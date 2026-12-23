@@ -755,6 +755,85 @@ class TigerTeamAgentGuidTest {
 	}
 
 	@Test
+	void equalTailImportRefreshesVoterUrlsAndLocalLeasesExpire(
+		@TempDir
+		Path root) {
+		var source = newIsolatedStore(root.resolve("source"));
+		source.allocateNextHubEpoch(1);
+		join(source, "same-tail", "lead", null);
+		source.upsertClusterVoter("moving", "before", "https://old.test:18089");
+		var replica = newIsolatedStore(root.resolve("replica"));
+		var first = source.exportClusterSnapshot("source", 2);
+		replica.importClusterSnapshot(first);
+		source.upsertClusterVoter("moving", "after", "https://new.test:18089");
+		var second = source.exportClusterSnapshot("source", 2);
+		assertEquals(first.globalLastSeq(), second.globalLastSeq());
+		assertEquals(SnapshotImportOutcome.APPLIED, replica.importClusterSnapshotWithOutcome(second));
+		assertTrue(replica.listClusterVoters().stream()
+				.anyMatch(v -> v.nodeId().equals("after") && v.clusterUrl().equals("https://new.test:18089")));
+		source.upsertClusterVoter("moving", "after", "https://new.test:18089");
+		assertEquals(SnapshotImportOutcome.ALREADY_CURRENT,
+				replica.importClusterSnapshotWithOutcome(source.exportClusterSnapshot("source", 2)));
+		long now = System.currentTimeMillis();
+		replica.recordNodeHeartbeat(heartbeat("n", "moving", "https://new.test:18089", replica.clusterId()), now, 1000);
+		assertTrue(replica.listNodes(now).getFirst().online());
+		assertFalse(replica.listNodes(now + 1000).getFirst().online());
+	}
+
+	@Test
+	void electionHintsStayLocalAndExpire(
+		@TempDir
+		Path root) throws Exception {
+		var s = newIsolatedStore(root.resolve("campaign"));
+		s.allocateNextHubEpoch(1);
+		join(s, "rank", "lead", null);
+		long now = System.currentTimeMillis();
+		var live = List.of(new TigerTeamModel.ChannelAgentRef("rank", "lead", true));
+		s.recordLocalSessions("node-hub", live, now);
+		try (var db = org.sqlite.JDBC.createConnection("jdbc:sqlite:" + s.dataDirPath().resolve("tigerteam.db"),
+				new java.util.Properties()); var st = db.createStatement()) {
+			long version;
+			try (var rs = st.executeQuery("PRAGMA data_version")) {
+				assertTrue(rs.next());
+				version = rs.getLong(1);
+			}
+			s.recordLocalSessions("node-hub",
+					List.of(new TigerTeamModel.ChannelAgentRef("rank", "lead", true, true, "changed")), now + 3000);
+			try (var rs = st.executeQuery("PRAGMA data_version")) {
+				assertTrue(rs.next());
+				assertEquals(version, rs.getLong(1), "A heartbeat without session membership changes should not write");
+			}
+		}
+		var sibling = newIsolatedStore(root.resolve("campaign"));
+		assertEquals(new TigerTeamStore.ElectionPreference(1, 1, true), sibling.electionPreference(false, now));
+		s.recordLocalSessions("node-hub", List.of(), now + 3600000L);
+		assertEquals(0, sibling.electionPreference(false, now).local());
+		s.recordLocalSessions("node-hub", live, now);
+		assertEquals(1, sibling.electionPreference(false, now).local(),
+				"Clock rollback must not suppress session updates");
+		long late = now + s.sessionHintTtlMs() + 1;
+		assertEquals(new TigerTeamStore.ElectionPreference(1, 0, false), sibling.electionPreference(false, late));
+		assertEquals(1, sibling.electionPreference(true, late).local());
+		assertEquals(0, sibling.electionPreference(true, now + 8L * 86400000).local());
+		var remote = newIsolatedStore(root.resolve("other"));
+		remote.importClusterSnapshot(s.exportClusterSnapshot("local", 2));
+		assertEquals(0, remote.electionPreference(true, now).local());
+		try (var db = org.sqlite.JDBC.createConnection("jdbc:sqlite:" + s.dataDirPath().resolve("tigerteam.db"),
+				new java.util.Properties()); var st = db.createStatement()) {
+			st.execute("UPDATE local_node_history SET seen_ms=" + (now - 31L * 86400000));
+			assertEquals(0, sibling.electionPreference(true, late).local());
+			st.execute("WITH RECURSIVE ids(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM ids WHERE i<205) "
+					+ "INSERT INTO local_node_history SELECT 'old-'||i," + now + "-i FROM ids");
+			sibling.recordLocalSessions("new", List.of(), now);
+			try (var rs = st.executeQuery("SELECT count(*),MIN(seen_ms) FROM local_node_history")) {
+				assertTrue(rs.next());
+				assertEquals(200, rs.getInt(1));
+				assertEquals(now - 199, rs.getLong(2));
+			}
+		}
+	}
+
+	@Test
 	void electionCreditIsTemporaryAndIdleMaintenanceDoesNotRequireABackup(
 		@TempDir
 		Path root) throws Exception {

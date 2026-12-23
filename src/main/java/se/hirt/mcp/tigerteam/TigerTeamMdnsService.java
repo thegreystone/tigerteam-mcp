@@ -77,6 +77,16 @@ public final class TigerTeamMdnsService implements AutoCloseable {
 	private static final Logger LOG = Logger.getLogger(TigerTeamMdnsService.class);
 
 	public static final String SERVICE_TYPE = "_tigerteam-mcp._tcp.local.";
+	public static final String VOTER_TYPE = "_tigerteam-voter._tcp.local.";
+
+	// Keep untrusted voter hints out of the Hub cache and its election listeners.
+	record VoterHint(String nodeId, String storageInstanceId, String baseUrl, int protocolVersion,
+			int minProtocolVersion, Instant expiresAt) {
+	}
+
+	record AdvertisedVoter(String nodeId, String storageInstanceId, String hostLabel, int port, int protocolVersion,
+			int minProtocolVersion) {
+	}
 
 	static final int TYPE_A = 1;
 	static final int TYPE_PTR = 12;
@@ -146,6 +156,8 @@ public final class TigerTeamMdnsService implements AutoCloseable {
 
 	private volatile boolean running;
 	private volatile AdvertisedHub advertisedHub;
+	private volatile AdvertisedVoter advertisedVoter;
+	private final Map<String, VoterHint> voterHints = new ConcurrentHashMap<>();
 
 	public TigerTeamMdnsService(String groupAddress, int port, boolean includeLoopback) throws IOException {
 		this(groupAddress, port, includeLoopback, false);
@@ -238,11 +250,42 @@ public final class TigerTeamMdnsService implements AutoCloseable {
 		}
 	}
 
-	public void sendDiscoveryQuery() {
-		if (!running) {
+	void setAdvertisedVoter(AdvertisedVoter voter) {
+		AdvertisedVoter prev = advertisedVoter;
+		advertisedVoter = voter;
+		if (!running)
 			return;
+		for (BoundInterface bound : sockets) {
+			if (prev != null && !prev.equals(voter))
+				sendVoter(bound, prev, 0);
+			if (voter != null)
+				sendVoter(bound, voter, DEFAULT_TTL_SECONDS);
 		}
-		byte[] packet = encodePtrQueryPacket(SERVICE_TYPE);
+	}
+
+	private void sendVoter(BoundInterface bound, AdvertisedVoter voter, int ttl) {
+		try {
+			sendToMulticastGroup(bound, encodeVoterPacket(voter, bound.ipv4(), ttl));
+		} catch (IOException e) {
+			LOG.debugf("mDNS voter announce failed on %s: %s", bound.networkInterface().getName(), e.getMessage());
+		}
+	}
+
+	List<VoterHint> discoveredVoters() {
+		Instant now = Instant.now();
+		voterHints.values().removeIf(v -> !v.expiresAt().isAfter(now));
+		return List.copyOf(voterHints.values());
+	}
+
+	public void sendDiscoveryQuery() {
+		sendQuery(SERVICE_TYPE);
+		sendQuery(VOTER_TYPE);
+	}
+
+	private void sendQuery(String type) {
+		if (!running)
+			return;
+		byte[] packet = encodePtrQueryPacket(type);
 		for (BoundInterface bound : sockets) {
 			try {
 				sendToMulticastGroup(bound, packet);
@@ -298,6 +341,8 @@ public final class TigerTeamMdnsService implements AutoCloseable {
 			return;
 		}
 		clearAdvertisedHubAndSendGoodbye();
+		setAdvertisedVoter(null);
+		voterHints.clear();
 		running = false;
 		for (BoundInterface bound : sockets) {
 			try {
@@ -366,6 +411,24 @@ public final class TigerTeamMdnsService implements AutoCloseable {
 		if (parsed == null) {
 			return;
 		}
+		AdvertisedVoter voter = advertisedVoter;
+		if (parsed.queriesVoters() && voter != null && running
+				&& !(bound.ipv4().isLoopbackAddress() && isRemoteNonLoopbackSender(senderAddress))) {
+			sendVoter(bound, voter, DEFAULT_TTL_SECONDS);
+		}
+		for (VoterHint hint : parsed.voters()) {
+			if (voter != null && voter.nodeId().equals(hint.nodeId()))
+				continue;
+			String key = hint.storageInstanceId() + "/" + hint.nodeId() + "/" + hint.baseUrl();
+			if (!hint.expiresAt().isAfter(Instant.now())) {
+				voterHints.remove(key);
+			} else {
+				if (voterHints.size() >= 512)
+					discoveredVoters();
+				if (voterHints.size() < 512 || voterHints.containsKey(key))
+					voterHints.put(key, hint);
+			}
+		}
 		if (parsed.queriesTigerTeamService()) {
 			AdvertisedHub hub = this.advertisedHub;
 			if (hub != null && running
@@ -431,9 +494,20 @@ public final class TigerTeamMdnsService implements AutoCloseable {
 		}
 	}
 
+	static byte[] encodeVoterPacket(AdvertisedVoter voter, Inet4Address ip, int ttl) {
+		var endpoint = new AdvertisedHub(voter.nodeId(), voter.hostLabel(), "https", voter.port(), 0, 0, "", "", true,
+				voter.protocolVersion(), voter.minProtocolVersion());
+		return encodeEndpoint(endpoint, ip, ttl, VOTER_TYPE, voter.storageInstanceId());
+	}
+
 	static byte[] encodeAnnouncementPacket(AdvertisedHub hub, Inet4Address interfaceIp, int ttlSeconds) {
+		return encodeEndpoint(hub, interfaceIp, ttlSeconds, SERVICE_TYPE, null);
+	}
+
+	private static byte[] encodeEndpoint(
+		AdvertisedHub hub, Inet4Address interfaceIp, int ttlSeconds, String type, String storageId) {
 		try {
-			String instanceName = "tigerteam-" + sanitizeDnsLabel(hub.nodeId()) + "." + SERVICE_TYPE;
+			String instanceName = "tigerteam-" + sanitizeDnsLabel(hub.nodeId()) + "." + type;
 			String hostFqdn = sanitizeDnsLabel(hub.hostLabel()) + ".local.";
 			String ipStr = interfaceIp.getHostAddress();
 			String scheme = (hub.scheme() != null && !hub.scheme().isBlank())
@@ -451,7 +525,7 @@ public final class TigerTeamMdnsService implements AutoCloseable {
 
 			// 1. PTR: _tigerteam-mcp._tcp.local. -> tigerteam-<nodeId>._tigerteam-mcp._tcp.local.
 			byte[] ptrRdata = encodeDomainNameBytes(instanceName);
-			writeResourceRecord(out, SERVICE_TYPE, TYPE_PTR, CLASS_IN, ttlSeconds, ptrRdata);
+			writeResourceRecord(out, type, TYPE_PTR, CLASS_IN, ttlSeconds, ptrRdata);
 
 			// 2. SRV: instanceName -> priority=0, weight=0, port, target=hostFqdn
 			ByteArrayOutputStream srvBaos = new ByteArrayOutputStream(64);
@@ -464,11 +538,14 @@ public final class TigerTeamMdnsService implements AutoCloseable {
 			writeResourceRecord(out, instanceName, TYPE_SRV, CLASS_IN_CACHE_FLUSH, ttlSeconds, srvBaos.toByteArray());
 
 			// 3. TXT: key=value metadata
-			List<String> txtPairs = List.of("nodeId=" + hub.nodeId(), "role=HUB", "epoch=" + hub.epoch(),
-					"seq=" + hub.lastSeq(), "port=" + hub.httpPort(), "url=" + baseUrl,
-					"tls=" + "https".equalsIgnoreCase(scheme), "os=" + PlatformInfo.resolveOs(hub.os()),
-					"arch=" + PlatformInfo.resolveArch(hub.arch()), "mcp=/mcp", "auth=" + hub.authRequired(),
-					"pv=" + hub.protocolVersion(), "minpv=" + hub.minProtocolVersion());
+			List<String> txtPairs = storageId != null
+					? List.of("nodeId=" + hub.nodeId(), "storageInstanceId=" + storageId, "port=" + hub.httpPort(),
+							"pv=" + hub.protocolVersion(), "minpv=" + hub.minProtocolVersion())
+					: List.of("nodeId=" + hub.nodeId(), "role=HUB", "epoch=" + hub.epoch(), "seq=" + hub.lastSeq(),
+							"port=" + hub.httpPort(), "url=" + baseUrl, "tls=" + "https".equalsIgnoreCase(scheme),
+							"os=" + PlatformInfo.resolveOs(hub.os()), "arch=" + PlatformInfo.resolveArch(hub.arch()),
+							"mcp=/mcp", "auth=" + hub.authRequired(), "pv=" + hub.protocolVersion(),
+							"minpv=" + hub.minProtocolVersion());
 			ByteArrayOutputStream txtBaos = new ByteArrayOutputStream(256);
 			for (String kv : txtPairs) {
 				byte[] utf8 = kv.getBytes(StandardCharsets.UTF_8);
@@ -489,7 +566,8 @@ public final class TigerTeamMdnsService implements AutoCloseable {
 		}
 	}
 
-	record DecodedMdnsPacket(boolean queriesTigerTeamService, List<DiscoveredPeer> discoveredPeers) {
+	record DecodedMdnsPacket(boolean queriesTigerTeamService, List<DiscoveredPeer> discoveredPeers,
+			boolean queriesVoters, List<VoterHint> voters) {
 	}
 
 	static DecodedMdnsPacket decodePacket(byte[] buf, int offset, int length, InetAddress senderAddress) {
@@ -506,6 +584,7 @@ public final class TigerTeamMdnsService implements AutoCloseable {
 
 		int pos = offset + 12;
 		boolean queriesTigerTeam = false;
+		boolean queriesVoters = false;
 
 		for (int i = 0; i < qdCount; i++) {
 			NameRead qName = readDomainName(buf, offset, end, pos);
@@ -517,12 +596,15 @@ public final class TigerTeamMdnsService implements AutoCloseable {
 			if (!isResponse && SERVICE_TYPE.equalsIgnoreCase(qName.name())
 					&& (qType == TYPE_PTR || qType == TYPE_ANY)) {
 				queriesTigerTeam = true;
+			} else if (!isResponse && VOTER_TYPE.equalsIgnoreCase(qName.name())
+					&& (qType == TYPE_PTR || qType == TYPE_ANY)) {
+				queriesVoters = true;
 			}
 		}
 
 		int totalRecords = anCount + nsCount + arCount;
 		if (totalRecords == 0) {
-			return new DecodedMdnsPacket(queriesTigerTeam, List.of());
+			return new DecodedMdnsPacket(queriesTigerTeam, List.of(), queriesVoters, List.of());
 		}
 
 		Map<String, SrvData> srvByInstance = new LinkedHashMap<>();
@@ -547,13 +629,15 @@ public final class TigerTeamMdnsService implements AutoCloseable {
 			pos = rdataEnd;
 
 			String nameLower = rrName.name().toLowerCase(Locale.ROOT);
-			if (type == TYPE_PTR && SERVICE_TYPE.equalsIgnoreCase(nameLower)) {
+			boolean endpoint = nameLower.endsWith("." + SERVICE_TYPE) || nameLower.endsWith("." + VOTER_TYPE);
+			if (type == TYPE_PTR
+					&& (SERVICE_TYPE.equalsIgnoreCase(nameLower) || VOTER_TYPE.equalsIgnoreCase(nameLower))) {
 				NameRead target = readDomainName(buf, offset, rdataEnd, rdataStart);
 				if (target != null) {
 					String inst = target.name().toLowerCase(Locale.ROOT);
 					minTtlByInstance.merge(inst, (int) Math.min(Integer.MAX_VALUE, ttl), Math::min);
 				}
-			} else if (type == TYPE_SRV && nameLower.endsWith("." + SERVICE_TYPE)) {
+			} else if (type == TYPE_SRV && endpoint) {
 				if (rdLen >= 7) {
 					int srvPort = readU16(buf, rdataStart + 4);
 					NameRead targetHost = readDomainName(buf, offset, rdataEnd, rdataStart + 6);
@@ -562,7 +646,7 @@ public final class TigerTeamMdnsService implements AutoCloseable {
 						minTtlByInstance.merge(nameLower, (int) Math.min(Integer.MAX_VALUE, ttl), Math::min);
 					}
 				}
-			} else if (type == TYPE_TXT && nameLower.endsWith("." + SERVICE_TYPE)) {
+			} else if (type == TYPE_TXT && endpoint) {
 				Map<String, String> kvs = parseTxtRecords(buf, rdataStart, rdataEnd);
 				txtByInstance.put(nameLower, kvs);
 				minTtlByInstance.merge(nameLower, (int) Math.min(Integer.MAX_VALUE, ttl), Math::min);
@@ -574,6 +658,7 @@ public final class TigerTeamMdnsService implements AutoCloseable {
 		}
 
 		List<DiscoveredPeer> peers = new ArrayList<>();
+		List<VoterHint> voters = new ArrayList<>();
 		Instant now = Instant.now();
 		for (Map.Entry<String, Map<String, String>> entry : txtByInstance.entrySet()) {
 			String inst = entry.getKey();
@@ -606,12 +691,21 @@ public final class TigerTeamMdnsService implements AutoCloseable {
 			boolean goodbye = effectiveTtl == 0;
 			int protocolVersion = TigerTeamModel.normalizeProtocolVersion(parseIntOrDefault(txt.get("pv"), 1));
 			int minProtocolVersion = TigerTeamModel.normalizeProtocolVersion(parseIntOrDefault(txt.get("minpv"), 1));
+			if (inst.endsWith("." + VOTER_TYPE)) {
+				String storage = txt.get("storageInstanceId");
+				// Use the address and port from the DNS records, never a supplied URL.
+				if (!remoteSender && storage != null && !storage.isBlank() && srv != null && httpPort > 0) {
+					voters.add(new VoterHint(nodeId, storage, "https://" + rawHostIp + ":" + httpPort, protocolVersion,
+							minProtocolVersion, now.plusSeconds(Math.min(DEFAULT_TTL_SECONDS, effectiveTtl))));
+				}
+				continue;
+			}
 			if (httpPort > 0 || goodbye) {
 				peers.add(new DiscoveredPeer(nodeId, role, epoch, seq, hostIp, httpPort, url, os, arch, effectiveTtl,
 						goodbye, now, protocolVersion, minProtocolVersion));
 			}
 		}
-		return new DecodedMdnsPacket(queriesTigerTeam, peers);
+		return new DecodedMdnsPacket(queriesTigerTeam, peers, queriesVoters, voters);
 	}
 
 	private static Map<String, String> parseTxtRecords(byte[] buf, int start, int end) {

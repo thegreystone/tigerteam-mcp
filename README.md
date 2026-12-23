@@ -210,6 +210,11 @@ auth). On a Spoke the console is read-only: make changes in the console of the a
    cluster listener automatically — no certificates to generate or install — and
    `listAgents(channel="diskspace", os="Linux", arch="x86_64")` lets the coordinator route Linux-only checks to
    `linux-verifier`.)*
+   The LAN listener tries TCP `18089` first. If it is busy, the server chooses an available port. Set
+   `TIGERTEAM_LAN_PORT=0` to start on an ephemeral port or choose a fixed port that your firewall allows.
+   If every machine restarts at a new address, upgraded voters can find each other through
+   `_tigerteam-voter._tcp.local.` on the same multicast network. Each voter verifies the new address before
+   using it. A Spoke's Console labels the node list **Local view** if it cannot confirm the current Hub's view.
 
 4. **Change who is Coordinator at any time:**
    Click **Make Coord** on an agent's card in `http://127.0.0.1:8089/`, or tell an agent in its shell:
@@ -255,9 +260,9 @@ agent turn by itself. Filters, recovery and exit codes are in the
   `TIGERTEAM_OFFLINE_MEMBER_STARTUP_GRACE_SECONDS` to change that delay, or `TIGERTEAM_OFFLINE_MEMBER_TTL_SECONDS=0`
   on the Hub to remove offline members by hand only (see [`docs/CONFIGURATION.md`](docs/CONFIGURATION.md)).
 - **Cross-machine LAN discovery blocked by firewall / guest Wi-Fi:** Ensure `TIGERTEAM_AUTH_TOKEN` is set identically on
-  all participating machines (LAN mode and mDNS remain disabled when `TIGERTEAM_AUTH_TOKEN` is unset). Allow UDP `5353`
-  (mDNS) and either set a fixed `TIGERTEAM_LAN_PORT=8443` or point remote shells explicitly at the Hub's TLS listener
-  with `TIGERTEAM_HUB_URL=https://<hub-ip>:<lan-port>`.
+  all participating machines. Allow UDP `5353` for mDNS and TCP `18089` for the default TLS listener.
+  With a restricted port range, set a fixed `TIGERTEAM_LAN_PORT` and allow that port on every voter.
+  If multicast is blocked, point remote shells at `TIGERTEAM_HUB_URL=https://<hub-ip>:<lan-port>`.
 - **macOS offline first launch:** The macOS binary is Developer ID signed and Apple-notarized; if launched for the very
   first time without internet access, clear quarantine once with
   `xattr -d com.apple.quarantine tigerteam-mcp-server-*-macos-aarch64`.
