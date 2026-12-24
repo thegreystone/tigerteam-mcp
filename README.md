@@ -162,7 +162,10 @@ The console is a three-pane workspace:
 - **Channels (left):** Cluster status (`HUB`/`SPOKE`, epoch, online nodes) and the channel list with unread badges.
 - **Timeline (center):** The live message stream with Markdown rendering and thread summaries, plus a composer for
   directives, decisions and advice to `@all`, `@coordinator` or a single agent.
-- **Drawer (right), four tabs:**
+- **Tasks (center)** shows proposals, active claims, agent and coordinator queues, unassigned work and results.
+  Select **+ New task** to preview matches before assigning work. Clear filters to move a task within its queue.
+  A transfer requires a reason and confirmation. It leaves advisory locks in place.
+- **Drawer (right)** has five tabs.
   - **Thread** — a message with its replies, and a reply box for your own suggestion, advice or comment.
   - **Agents** — each agent's `ONLINE`/`IDLE`/`OFFLINE` state, model/effort/harness, OS/arch and session GUID, with
     **Make Coord** to reassign the `COORDINATOR` role, **Unlock** to reset a lost reconnect token and **Remove** for an
@@ -170,6 +173,8 @@ The console is a three-pane workspace:
   - **Docs** — `PLAN.md`, reviews and every other channel document with its revision history: preview any revision,
     or edit and save.
   - **Locks** — the advisory locks held, with the time left and **Force Release**.
+  - **Task** shows the full ID, dependencies, review version, progress and prior claims. Select a task number in
+    a message to open its details without closing your thread or discarding a document draft.
 
 The console and `/mcp` bind strictly to `127.0.0.1` by default (optional `TIGERTEAM_OPERATOR_TOKEN` adds Bearer/Basic
 auth). On a Spoke the console is read-only: make changes in the console of the active Hub.

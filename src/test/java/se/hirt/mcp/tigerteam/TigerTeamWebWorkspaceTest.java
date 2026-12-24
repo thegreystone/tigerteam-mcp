@@ -403,6 +403,15 @@ class TigerTeamWebWorkspaceTest {
 			seenRpcOps.clear();
 
 			// 1. Local-store-only routes (Y-1, Y-3): zero Hub RPCs, full restricted doc parity, 400 on unknown channel!
+			String tasks = "/api/channels/" + ch + "/tasks";
+			RestAssured.get(tasks).then().statusCode(200).body("readOnly", org.hamcrest.Matchers.is(true))
+					.body("legacyHub", org.hamcrest.Matchers.is(true));
+			RestAssured.given().contentType(ContentType.JSON).body("{}").post(tasks + "/preview").then()
+					.statusCode(200);
+			for (String suffix : List.of("", "/reorder", "/use-hub", "/bad-id", "/bad-id/transfer"))
+				RestAssured.given().contentType(ContentType.JSON).body("{}").post(tasks + suffix).then()
+						.statusCode(409);
+
 			RestAssured.given().get("/api/channels").then().statusCode(200);
 			JsonNode stateJson = mapper.readTree(
 					RestAssured.given().get("/api/channels/" + ch).then().statusCode(200).extract().asString());
@@ -452,6 +461,14 @@ class TigerTeamWebWorkspaceTest {
 					.put("/api/channels/" + ch + "/docs").then().statusCode(409);
 			RestAssured.given().contentType(ContentType.JSON).body(Map.of("body", "x"))
 					.post("/api/channels/" + ch + "/messages").then().statusCode(409);
+
+			// The second local process reads the same database. It still needs the Hub's task state.
+			assertEquals("ESTABLISHED", baseline.tasksState());
+			assertEquals(TigerTeamStore.SnapshotImportOutcome.SHARED_STORAGE,
+					store.importClusterSnapshotWithOutcome(baseline));
+			RestAssured.get(tasks).then().statusCode(200).body("readOnly", org.hamcrest.Matchers.is(true))
+					.body("legacyHub", org.hamcrest.Matchers.is(false))
+					.body("tasksState", org.hamcrest.Matchers.is("ESTABLISHED"));
 		} finally {
 			hubServer.stop(0);
 			cluster.disableMdnsAndEnsureHubForTest();

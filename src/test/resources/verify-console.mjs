@@ -196,7 +196,7 @@ class FakeNode {
       fn({ target: this, currentTarget: this, stopPropagation() {}, preventDefault() {} });
     }
   }
-  focus() {}
+  focus() { if(this.ownerDocument && !this.disabled)this.ownerDocument.activeElement=this; }
   scrollIntoView() {}
   setSelectionRange() {}
   showModal() { this.open = true; }
@@ -248,16 +248,20 @@ function createHarness(fetchHandler) {
       if (!elementsById.has(id)) {
         const el = new FakeNode(1, 'DIV');
         el.id = id;
+        el.ownerDocument = docObj;
         elementsById.set(id, el);
       }
       return elementsById.get(id);
     },
-    createElement(tag) { return new FakeNode(1, tag); },
+    createElement(tag) { const el=new FakeNode(1,tag);el.ownerDocument=docObj;return el; },
     createTextNode(txt) { const t = new FakeNode(3, '#text'); t._textContent = String(txt ?? ''); return t; },
     querySelectorAll() { return []; },
-    addEventListener() {}
+    addEventListener(name,fn) {
+      if(name==='keydown')this.onTestKey=fn;
+    }
   };
 
+  for(const el of elementsById.values())el.ownerDocument=docObj;
   const sandbox = {
     __TT_TEST_HOOK__: true,
     __TT_SKIP_AUTO_BOOT__: true,
@@ -2444,5 +2448,251 @@ console.log('[PASS] TT-9: copy feedback stays with the copied GUID (late answer,
   assert.equal(h.elementsById.get('clusterNodesSummary').textContent, 'Nodes (1 online) · Hub view');
 }
 console.log('[PASS] TT-9b: offline removal, Hub and role guards, retry and system notifications');
+
+// TT-10b console. Exercise the same script and controls used by the browser.
+{
+    const member={agentId:'ada',role:'COORDINATOR',presence:'ONLINE',os:'Linux',agentGuid:'session-one'};
+    const item=(n,over={})=>({
+        taskId:'00000000-0000-4000-8000-'+String(n).padStart(12,'0'),label:'T-'+n,number:n,
+        name:'Build '+n,status:'READY',kind:'WORK',assignee:'ada',flags:[],revision:1,
+        requirements:{},position:n,dependsOn:[],eligibility:{onlineMatches:['ada']},...over
+    });
+    const board=(tasks,extra={})=>({tasks,taskHistoryId:'A',taskRevision:1,tasksState:'ESTABLISHED',
+        members:[member],coordinator:'ada',...extra});
+    const channel=name=>jsonResp(200,{channel:{name},members:[member],recentEvents:[],documents:[]});
+    let data=board([item(1),item(2),item(3)]), mutation, read, preview, docs;
+    const requests=[];
+    const h=createHarness(async(url,opts={})=>{
+        if(url.includes('/tasks')){
+            const body=opts.body?JSON.parse(opts.body):null;
+            requests.push({url,body});
+            if(url.endsWith('/preview'))return preview?preview(body):jsonResp(200,{...data,eligibility:{onlineMatches:[]}});
+            if(body)return mutation(body);
+            return read?read(url):jsonResp(200,data);
+        }
+        if(url.includes('/docs?'))return docs(url);
+        if(url.endsWith('/threads'))return jsonResp(200,{threads:[]});
+        if(url.includes('/api/channels/'))return channel(url.split('/')[3].split('?')[0]);
+        return jsonResp(200,{});
+    });
+    const t=h.api.tasks, el=id=>h.elementsById.get(id);
+    const runTimer=async ms=>{
+        const found=Array.from(h.timers.entries()).find(([,timer])=>timer.ms===ms);
+        assert.ok(found,'Expected timer '+ms);
+        h.timers.delete(found[0]);
+        await found[1].fn();
+        await flushMicrotasks(10);
+    };
+    await h.api.selectChannel('alpha',true);
+    t.bindTasks();
+    t.taskMode(true);
+    await flushMicrotasks(20);
+    const rows=()=>el('taskGroups').querySelectorAll('.task-row');
+    const button=(node,label)=>node.querySelectorAll('button').find(b=>b.textContent===label);
+    assert.equal(rows().length,3);
+    const stable=rows()[0];
+    t.drawTasks();
+    assert.equal(rows()[0],stable);
+    assert.ok(el('memberList').textContent.includes('3 queued'));
+    el('taskFind').value='T-2';t.drawTasks();
+    assert.equal(rows().length,1);
+    assert.equal(rows()[0].querySelector('.task-ordinal').textContent,'2.');
+    assert.ok(button(rows()[0],'Move up').disabled);
+    el('taskFind').value='';
+    t.acceptTasks(board(Array.from({length:41},(_,i)=>item(i+1))));
+    assert.equal(rows().length,40);
+    assert.ok(button(rows()[1],'Move up').disabled);
+    const expectStableFocus=(label,selector='button')=>{
+        const target=()=>el('taskGroups').querySelectorAll(selector).find(b=>b.textContent.startsWith(label));
+        target().focus();t.drawTasks();
+        assert.equal(h.docObj.activeElement===target(),true,'Focus stays on '+label);
+    };
+    expectStableFocus('Next');
+    button(el('taskGroups'),'Next').click();
+    expectStableFocus('Previous');
+    assert.equal(rows()[0].querySelector('.task-ordinal').textContent,'41.');
+    t.acceptTasks(data);
+    mutation=body=>{
+        assert.deepEqual(body.wanted,[item(2).taskId,item(1).taskId,item(3).taskId]);
+        data=board([item(2),item(1),item(3)],{taskRevision:2});
+        return jsonResp(200,data);
+    };
+    await t.moveTask(item(2),-1);
+    assert.equal(rows()[0].title,item(2).taskId);
+    const other=board([item(1,{status:'FAILED'}),item(2,{status:'DONE',result:{verdict:'CHANGES_REQUESTED'}}),
+        item(3,{status:'CANCELLED'}),item(4,{assignee:'gone',flags:['ASSIGNEE_LEFT']})],{taskRevision:3});
+    t.acceptTasks(other);
+    expectStableFocus('Closed','summary');
+    for(const status of ['FAILED','CHANGES_REQUESTED','CANCELLED']){
+        el('taskStatus').value=status;t.drawTasks();assert.equal(rows().length,1);
+    }
+    el('taskStatus').value='';t.drawTasks();
+    assert.match(el('taskGroups').textContent,/gone · left the channel/);
+    assert.match(el('taskGroups').textContent,/⚠ Assignee left/);
+    assert.equal(t.taskWatching(),true);
+    h.docObj.hidden=true;assert.equal(t.taskWatching(),false);h.docObj.hidden=false;
+    assert.ok(h.api.renderMarkdown('See T-17 and T-8',{mode:'message'}).querySelectorAll('.task-ref').length===2);
+    assert.equal(t.prominentTask({details:{action:'HOLDER_LEFT'}}),true);
+    assert.equal(t.prominentTask({details:{action:'CLAIMED'}}),false);
+    console.log('[PASS] TT-10b real positions, paging, filtered moves, queue order, attention, linked timeline, member counts');
+
+    const held=(revision,agent='ada')=>item(7,{revision,status:'IN_PROGRESS',claim:{agent,agentGuid:'stable',attempt:1,lastProgressAt:new Date().toISOString()},
+        description:'<img src=x onerror=alert(1)> **safe**',name:'<b>hostile</b>',progress:[{summary:'<svg/onload=x>',time:new Date().toISOString()}]});
+    const snap=(rev,history='A',agent='ada')=>board([held(rev,agent)],{taskRevision:rev+10,taskHistoryId:history,selected:held(rev,agent)});
+    data=snap(1);
+    t.work.selected=held(1).taskId;t.acceptTasks(data);
+    h.api.tasks.activateDrawerTab('task');t.drawTasks();
+    assert.equal(el('taskDetails').querySelectorAll('img,svg').length,0);
+    assert.ok(el('taskDetails').textContent.includes('<svg/onload=x>'));
+    assert.equal(el('taskDetails').querySelectorAll('strong').length,1);
+    el('docEditor').value='unsaved';el('threadMsgBody').value='thread draft';
+    const source=button(rows()[0],'Transfer…');
+    let focused=false;source.focus=()=>{focused=true;};
+    t.openTaskDialog('TRANSFER',held(1),source);
+    await runTimer(0);
+    t.work.draft.fields.reason.value='reassign';
+    const confirm=()=>{el('taskAck').checked=true;t.taskSaveState();};
+    confirm();
+    el('taskSave').focus();
+    const beforePoll=el('taskGroups').childNodes[0];
+    await t.refreshTasks();
+    assert.ok(el('taskGroups').childNodes[0]===beforePoll,'No board detach during heartbeat');
+    assert.equal(el('taskSave').disabled,false,'Focused submit stays focusable while a preview runs');
+    assert.equal(el('taskSave').getAttribute('aria-disabled'),'true');
+    assert.equal(t.saveTaskDialog(),undefined,'Guard blocks pending submission');
+    await runTimer(0);
+    assert.ok(h.docObj.activeElement===el('taskSave'));
+    let calls=0;
+    mutation=body=>{
+        calls++;
+        assert.equal(body.expectedRevision,calls);
+        assert.equal(body.reason,'reassign');
+        data=snap(calls+1);
+        return jsonResp(409,{...data,task:held(calls+1),conflict:true});
+    };
+    for(let i=0;i<2;i++){
+        confirm();await t.saveTaskDialog();await runTimer(0);
+        assert.equal(el('taskAck').checked,false);
+        assert.equal(el('taskSave').disabled,true);
+        assert.equal(t.work.draft.fields.reason.value,'reassign');
+        assert.ok(el('taskConflict').textContent);
+        assert.ok(h.docObj.activeElement===el('taskConflict'),'Refusal focuses live explanation');
+    }
+    assert.equal(calls,2);
+    confirm();
+    data=snap(1,'B');t.acceptTasks(data);
+    assert.equal(el('taskAck').checked,false);
+    assert.match(el('taskConflict').textContent,/Hub changed/);
+    assert.equal(t.acceptTasks(snap(99,'A')),false);
+    t.acceptTasks(snap(2,'B','new-holder'));
+    assert.ok(el('taskAckLine').hidden&&el('taskSave').disabled);
+    t.closeTaskDialog();assert.ok(focused);
+    assert.equal(el('docEditor').value,'unsaved');
+    assert.equal(el('threadMsgBody').value,'thread draft');
+    console.log('[PASS] TT-10b two 409s, history change, holder change, confirmation scope, focus, safe Markdown, intact drafts');
+
+    const late=deferred();
+    read=()=>late.promise;
+    const old=t.refreshTasks();
+    read=null;data=snap(4,'B');
+    await t.refreshTasks();
+    late.resolve(jsonResp(200,snap(3,'B')));await old;
+    assert.equal(t.work.data.taskRevision,14);
+    const host=el('taskDetails'), doc= {document:'<x>.md',version:2,sha256:'bb'};
+    docs=url=>{assert.ok(url.includes('version=2'));return jsonResp(200,{content:'wrong revision',summary:{version:3,sha256:'aa'}});};
+    t.taskDocument(host,doc);button(host,'<x>.md · v2 · bb').click();await flushMicrotasks(12);
+    assert.ok(!host.textContent.includes('wrong revision') && host.textContent.includes('no longer available'));
+    docs=()=>jsonResp(403,{error:'private'});
+    button(host,'<x>.md · v2 · bb').click();await flushMicrotasks(10);
+    assert.equal(host.querySelectorAll('x').length,0);
+    t.acceptTasks({...data,spoke:true,readOnly:true,hubUrl:'javascript:bad()'});
+    assert.equal(el('taskNotice').querySelectorAll('a').length,0);
+    assert.ok(el('newTask').disabled);
+    t.acceptTasks({...data,legacyHub:true,readOnly:true});
+    assert.match(el('taskNotice').textContent,/predates tasks/);
+    t.acceptTasks({...data,tasksState:'PENDING',readOnly:true,reported:2,quorum:2,conflicts:{n:{node:'peer'}}});
+    assert.ok(button(el('taskNotice'),'Use this Hub’s tasks'));
+    t.acceptTasks({...data,majorityWarning:'No majority',taskError:'Backup failed'});
+    assert.match(el('taskNotice').textContent,/Backup failed/);
+    assert.match(el('taskNotice').textContent,/No majority/);
+    t.openTaskDialog('CREATE',null,el('newTask'));await runTimer(0);
+    assert.ok(el('taskPreview').textContent.includes('Matches 0'));
+    assert.equal(el('taskSave').disabled,false);
+    h.api.setClusterModeForTest('SPOKE');assert.equal(el('taskSave').disabled,true);
+    h.api.setClusterModeForTest('HUB');
+    const first=deferred();preview=()=>first.promise;t.queuePreview(0);
+    const previous=runTimer(0);
+    preview=()=>jsonResp(200,{...data,contradiction:true,eligibility:{onlineMatches:[]},warnings:['Needs Linux']});
+    t.queuePreview(0);await runTimer(0);
+    first.resolve(jsonResp(200,{...data,eligibility:{onlineMatches:['old']}}));await previous;
+    assert.ok(el('taskSave').disabled && el('taskPreview').textContent.includes('Needs Linux'));
+    preview=null;t.queuePreview(0);await runTimer(0);
+    t.work.draft.fields.name.value='Next';t.work.draft.fields.description.value='Start';
+    const pending=deferred();mutation=()=>pending.promise;
+    const saving=t.saveTaskDialog();
+    data=board([],{taskHistoryId:'C'});
+    await h.api.selectChannel('beta',true);
+    pending.resolve(jsonResp(200,snap(6,'B')));await saving;await flushMicrotasks(20);
+    assert.equal(t.work.data.taskHistoryId,'C');
+    assert.equal(rows().length,0);
+    assert.equal(el('taskDialog').open,false);
+    assert.ok(html.includes('aria-live="assertive"') && html.includes('@media(max-width:720px)'));
+    console.log('[PASS] TT-10b role and channel fences, stale preview and poll, local banners, exact versions, access loss');
+
+    const heldBoard=(revision,extra={})=>{
+        const task={...held(revision),subject:doc,...extra};
+        return board([task],{taskHistoryId:'C',taskRevision:revision,selected:task,
+            members:[{...member,lastSeenAt:'changed-'+revision,lastToolCallAt:new Date().toISOString()}]});
+    };
+    data=heldBoard(1);t.work.selected=held(1).taskId;
+    t.acceptTasks(data);t.activateDrawerTab('task');t.drawTasks();
+    docs=()=>jsonResp(200,{summary:doc,content:'versioned content'});
+    const versionButton=button(host,'<x>.md · v2 · bb');
+    versionButton.focus();versionButton.click();await flushMicrotasks(15);
+    const steadyOpen=button(rows()[0],'Open');
+    const noSelection={...data,selected:undefined,serverTime:Date.now()+12000};
+    t.acceptTasks(noSelection);
+    assert.ok(t.work.detail===data.selected && host.textContent.includes('versioned content'));
+    assert.ok(steadyOpen===button(rows()[0],'Open'),'Relative time alone must preserve task controls');
+    data=heldBoard(2,{progress:[{summary:'new progress',time:new Date().toISOString()}],flags:['NO_PROGRESS']});
+    t.acceptTasks(data);
+    assert.ok(host.textContent.includes('versioned content')&&host.textContent.includes('new progress'));
+    assert.ok(h.docObj.activeElement===button(host,'<x>.md · v2 · bb'));
+    button(host,'Edit').click();
+    assert.equal(t.work.draft.original.revision,2);
+    t.work.draft.fields.description.value='my edit';
+    data=heldBoard(3);t.acceptTasks(data);
+    assert.equal(t.work.draft.fields.description.value,'my edit');
+    assert.ok(!el('taskAckLine').hidden&&el('taskSave').disabled);
+    confirm();assert.equal(el('taskSave').disabled,false);
+    data=heldBoard(4,{name:'latest name',description:'their edit'});t.acceptTasks(data);
+    assert.equal(el('taskAck').checked,false);
+    assert.equal(t.work.draft.fields.name.value,'latest name');
+    assert.equal(t.work.draft.fields.description.value,'my edit');
+    assert.match(el('taskConflict').textContent,/their edit/);
+    let edited;
+    mutation=body=>{edited=body;data=heldBoard(5,{description:body.description});return jsonResp(200,data);};
+    confirm();await t.saveTaskDialog();
+    assert.equal(edited.expectedRevision,4);
+    assert.equal(edited.description,'my edit');
+    button(host,'Cancel task').click();
+    t.work.draft.fields.reason.value='keep reason';
+    data=heldBoard(6);t.acceptTasks(data);
+    assert.equal(t.work.draft.fields.reason.value,'keep reason');
+    confirm();assert.ok(!el('taskSave').disabled);
+    t.closeTaskDialog();
+    h.window.matchMedia=()=>({matches:true});
+    const opener=button(rows()[0],'Open');
+    opener.focus();opener.click();
+    assert.ok(h.docObj.activeElement===el('drawerHeaderTitle') && el('centerPane').inert);
+    await flushMicrotasks(10);
+    h.docObj.onTestKey({key:'Escape',preventDefault(){}});
+    assert.ok(!el('centerPane').inert && h.docObj.activeElement===opener);
+    h.window.matchMedia=()=>({matches:false});
+    read=()=>jsonResp(400,{error:'Unknown task T-99'});
+    await t.showTask('T-99');
+    assert.ok(host.textContent.includes('T-99')&&!el('newTask').disabled);
+    console.log('[PASS] TT-10b live drawer, stable focus, retained edits and reasons, local lookup errors');
+}
 
 console.log('ALL CONSOLE VERIFICATION SUITES PASSED!');

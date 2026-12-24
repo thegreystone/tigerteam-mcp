@@ -50,8 +50,10 @@ final class TigerTeamTaskHub {
 	private final Map<String, TaskStamp> reports = new HashMap<>();
 	private volatile boolean established;
 	private volatile String replicaState = "PENDING";
+	private volatile boolean legacyHub;
 
 	void imported(TigerTeamModel.ClusterSnapshot snapshot) {
+		legacyHub = "UNSUPPORTED".equals(snapshot.tasksState());
 		replicaState = "ESTABLISHED".equals(snapshot.tasksState()) && snapshot.tasks() != null && issue.isEmpty()
 				? "ESTABLISHED" : "PENDING";
 	}
@@ -107,6 +109,7 @@ final class TigerTeamTaskHub {
 		synchronized (store.writeLock) {
 			epoch = 0;
 			replicaState = "PENDING";
+			legacyHub = false;
 			established = false;
 			reports.clear();
 			conflicts = Map.of();
@@ -201,8 +204,9 @@ final class TigerTeamTaskHub {
 
 	private Map<String, Object> status(State state) {
 		Map<String, Object> status = new LinkedHashMap<>(state.fields());
-		status.putAll(obj("tasksState", epoch == 0 ? replicaState : stateName(), "readOnly", !established(), "reported",
-				reported, "quorum", quorum, "conflicts", conflicts, "taskError", issue));
+		status.putAll(obj("tasksState", epoch == 0 ? replicaState : stateName(), "legacyHub", epoch == 0 && legacyHub,
+				"readOnly", !established(), "reported", reported, "quorum", quorum, "conflicts", conflicts, "taskError",
+				issue));
 		return status;
 	}
 
@@ -254,15 +258,21 @@ final class TigerTeamTaskHub {
 	}
 
 	Map<String, Object> invoke(String op, String rawChannel, String rawActor, String token, Map<String, Object> args) {
-		return execute(op, rawChannel, TigerTeamStore.validateAgentId(rawActor, false), token, args);
+		return execute(op, rawChannel, TigerTeamStore.validateAgentId(rawActor, false), token, args, null);
 	}
 
 	// Only for the authenticated local operator adapter. Cluster RPC cannot select this path.
 	Map<String, Object> operator(String op, String channel, Map<String, Object> args) {
+		return operator(op, channel, args, null);
+	}
+
+	Map<String, Object> operator(String op, String channel, Map<String, Object> args, String authMethod) {
+		if (authMethod != null && !java.util.Set.of("token", "loopback-no-token").contains(authMethod))
+			throw new IllegalArgumentException("Invalid operator authentication method");
 		var request = new LinkedHashMap<>(args);
 		if (!isRead(op))
 			request.putIfAbsent("requestId", java.util.UUID.randomUUID().toString());
-		return execute(op, channel, TigerTeamModel.OPERATOR_ACTOR, null, request);
+		return execute(op, channel, TigerTeamModel.OPERATOR_ACTOR, null, request, authMethod);
 	}
 
 	private static boolean isRead(String op) {
@@ -280,7 +290,7 @@ final class TigerTeamTaskHub {
 	}
 
 	private Map<String, Object> execute(
-		String op, String rawChannel, String actor, String token, Map<String, Object> a) {
+		String op, String rawChannel, String actor, String token, Map<String, Object> a, String authMethod) {
 		String channel = TigerTeamStore.normalizeChannelName(rawChannel);
 		List<StoreMutation> events = new ArrayList<>();
 		Map<String, Object> result;
@@ -303,6 +313,7 @@ final class TigerTeamTaskHub {
 					}
 					boolean refreshed = !operator && recordSupport(c, channel, actor);
 					var engine = new TigerTeamTasks(store, c, channel, actor, System.currentTimeMillis(), events);
+					engine.setOperatorAuth(authMethod);
 					if (op.equals("taskReportSequence")) {
 						long counter = engine.lastReport(str(a, "taskId"), str(a, "claimId"));
 						c.commit();
@@ -329,6 +340,7 @@ final class TigerTeamTaskHub {
 									"Confirm the pending Hub's current task history and revision after a majority reports");
 						establish(c, events);
 						engine = new TigerTeamTasks(store, c, channel, actor, System.currentTimeMillis(), events);
+						engine.setOperatorAuth(authMethod);
 						engine.event("USE_HUB_TASKS", "", "Coordinator or operator chose this Hub's tasks",
 								List.of("coordinator"));
 						result = obj("accepted", true, "taskHistoryId",
@@ -346,6 +358,8 @@ final class TigerTeamTaskHub {
 					}
 					var current = TigerTeamTaskReplication.state(c, store.mapper);
 					result.putAll(status(current));
+					if (operator && authMethod != null && !op.equals("previewTask"))
+						engine.board(result, str(a, "selected"));
 
 					if (mutated) {
 						store.commitHubChange(c);

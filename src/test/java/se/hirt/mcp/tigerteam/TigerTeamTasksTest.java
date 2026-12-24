@@ -662,4 +662,15 @@ class TigerTeamTasksTest {
 		assertEquals(100000L, TigerTeamClusterService.taskBallotDelay(100000, 1, true));
 		assertEquals(100000L, TigerTeamClusterService.taskBallotDelay(100000, 0, false));
 	}
+
+	@Test
+	void reopenedPrerequisiteNotifiesAgainOnAnotherFailure() {
+		String first = id(make("first", "assignee", "alice"));
+		make("waiting", "dependsOn", List.of(first));
+		report("alice", claim("alice", first), 1, "FAILED");
+		assertEquals(1, notices("DEPENDENCIES_CHANGED"));
+		edit(first, "REOPEN");
+		report("alice", claim("alice", first), 1, "FAILED");
+		assertEquals(2, notices("DEPENDENCIES_CHANGED"));
+	}
 }

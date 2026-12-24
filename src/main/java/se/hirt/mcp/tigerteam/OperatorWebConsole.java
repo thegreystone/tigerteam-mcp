@@ -237,6 +237,17 @@ public class OperatorWebConsole {
 			});
 		});
 
+		// Exact POST paths precede the UUID route, including the pending-history decision.
+		String tasks = "/api/channels/:channel/tasks";
+		router.get(tasks).handler(ctx -> taskRoute(ctx, "listTasks", false));
+		router.get(tasks + "/:id").handler(ctx -> taskRoute(ctx, "getTask", false));
+		router.post(tasks + "/preview").handler(bodyHandler).handler(ctx -> taskRoute(ctx, "previewTask", false));
+		router.post(tasks + "/reorder").handler(bodyHandler).handler(ctx -> taskRoute(ctx, "reorderTasks", true));
+		router.post(tasks + "/use-hub").handler(bodyHandler).handler(ctx -> taskRoute(ctx, "useHub", true));
+		router.post(tasks).handler(bodyHandler).handler(ctx -> taskRoute(ctx, "createTask", true));
+		router.post(tasks + "/:id/transfer").handler(bodyHandler).handler(ctx -> taskRoute(ctx, "transferTask", true));
+		router.post(tasks + "/:id").handler(bodyHandler).handler(ctx -> taskRoute(ctx, "updateTask", true));
+
 		router.get("/api/channels/:channel/locks").handler(ctx -> {
 			if (!authorizeOperator(ctx, false)) {
 				return;
@@ -501,6 +512,7 @@ public class OperatorWebConsole {
 				ctx.request().getHeader("X-TigerTeam-Operator-Token"), ctx.request().getHeader("X-Forwarded-For"),
 				ctx.request().getHeader("Forwarded"), configuredOpToken.orElse(null), stateChanging);
 		if (decision.allowed()) {
+			ctx.put("taskOperatorMethod", configuredOpToken.isPresent() ? "token" : "loopback-no-token");
 			return true;
 		}
 		if (decision.challengeBasicAuth()) {
@@ -597,6 +609,53 @@ public class OperatorWebConsole {
 		} catch (Exception e) {
 			return false;
 		}
+	}
+
+	private void taskRoute(RoutingContext ctx, String op, boolean mutation) {
+		if (!authorizeOperator(ctx, mutation))
+			return;
+		runBlocking(ctx, () -> {
+			if (mutation)
+				requireLocalHubForOperatorWrite();
+			Map<String, Object> args = new LinkedHashMap<>();
+			if (mutation || op.equals("previewTask")) {
+				// Neither the actor, its credentials, nor the audit method comes from the browser.
+				var body = parseBody(ctx);
+				var fields = switch (op) {
+				case "createTask", "updateTask" -> List.of("name", "description", "kind", "subject", "assignee",
+						"requirements", "dependsOn", "sourceEventSeq", "action", "reason");
+				case "transferTask" -> List.of("assignee", "requirements", "position", "reason");
+				case "reorderTasks" -> List.of("assignee", "seen", "wanted");
+				case "previewTask" -> List.of("assignee", "requirements", "taskId");
+				default -> List.<String> of();
+				};
+				for (String key : List.of("requestId", "taskHistoryId", "expectedRevision", "selected"))
+					if (body.containsKey(key))
+						args.put(key, body.get(key));
+				for (String key : fields)
+					if (body.containsKey(key))
+						args.put(key, body.get(key));
+			} else if (ctx.request().getParam("selected") != null)
+				args.put("selected", ctx.request().getParam("selected"));
+			String id = ctx.pathParam("id");
+			if (id != null)
+				args.put("taskId", mutation ? TigerTeamTasks.uuid(id) : id);
+			else if (!op.equals("previewTask"))
+				args.remove("taskId");
+			if (op.equals("useHub"))
+				args.put("action", "USE_HUB_TASKS");
+			else if ("USE_HUB_TASKS".equals(args.get("action")))
+				throw new IllegalArgumentException("Use the Hub selection route");
+			var answer = store.taskHub().operator(op.equals("useHub") ? "updateTask" : op, ctx.pathParam("channel"),
+					args, ctx.get("taskOperatorMethod"));
+			answer.put("spoke", cluster.mode() != ClusterMode.HUB);
+			if (cluster.mode() != ClusterMode.HUB) {
+				answer.put("readOnly", true);
+				answer.put("hubUrl", cluster.activeHubUrl());
+			}
+			ctx.response().putHeader("Cache-Control", "no-store");
+			writeJson(ctx, Boolean.TRUE.equals(answer.get("conflict")) ? 409 : 200, answer);
+		});
 	}
 
 	private void requireLocalHubForOperatorWrite() {

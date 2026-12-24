@@ -146,6 +146,14 @@ final class TigerTeamTasks {
 	private final Map<String, Task> tasks = new LinkedHashMap<>();
 	private final Map<String, String> original = new HashMap<>();
 	private final Set<String> dirty = new LinkedHashSet<>();
+	private final Set<String> quietReasons = new LinkedHashSet<>();
+	private String operatorAuth;
+
+	void setOperatorAuth(String method) {
+		if (TigerTeamModel.OPERATOR_ACTOR.equals(actor))
+			operatorAuth = method;
+	}
+
 	private final ChannelMember me;
 	private final boolean coordinator;
 	private final String leader;
@@ -223,7 +231,7 @@ final class TigerTeamTasks {
 		return ((List<?>) value).stream().map(v -> Objects.toString(v, "").trim()).distinct().toList();
 	}
 
-	private static String uuid(String id) {
+	static String uuid(String id) {
 		require(id.matches("(?i)[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}"),
 				"Changes and references require a task UUID");
 		return UUID.fromString(id).toString();
@@ -447,6 +455,8 @@ final class TigerTeamTasks {
 		if (!t.assignee.isEmpty()) {
 			var m = assigned(t);
 			if (m == null) {
+				if (!t.assignee.equals(ROLE))
+					out.put("contradiction", true);
 				if (validate && !t.assignee.equals(ROLE))
 					throw new IllegalArgumentException("Unknown agent " + t.assignee);
 				warnings.add("The assignee is absent.");
@@ -455,6 +465,7 @@ final class TigerTeamTasks {
 					warnings.add(m.agentId() + " is offline.");
 				for (Rule rule : checks)
 					if (!rule.test.test(m)) {
+						out.put("contradiction", true);
 						List<String> alternatives = new ArrayList<>(live);
 						alternatives.addAll(offline);
 						String msg = rule.name.equals("requiredAgentGuid") ? "The target is not the pinned session."
@@ -607,10 +618,14 @@ final class TigerTeamTasks {
 	void event(String kind, String target, String body, Collection<String> wake) throws SQLException {
 		List<String> mentions = wake.stream().filter(Objects::nonNull).filter(id -> !id.isBlank())
 				.map(s -> s.equals(ROLE) ? "coordinator" : s).distinct().toList();
-		var ev = store.insertEvent(
-				c, channel, EventType.MESSAGE_POSTED, actor, target, body, obj("kind", "TASK", "eventType",
-						"TASK_UPDATED", "action", kind, "subject", body, "body", body, "taskId", target),
-				mentions, iso);
+		var details = obj("kind", "TASK", "eventType", "TASK_UPDATED", "action", kind, "subject", body, "body", body,
+				"taskId", target);
+		if (operatorAuth != null)
+			details.put("operatorAuth", operatorAuth);
+		var targetTask = tasks.get(target);
+		if (targetTask != null)
+			details.put("taskStatus", targetTask.status);
+		var ev = store.insertEvent(c, channel, EventType.MESSAGE_POSTED, actor, target, body, details, mentions, iso);
 		emitted.add(new StoreMutation(ev, false, null));
 	}
 
@@ -991,6 +1006,8 @@ final class TigerTeamTasks {
 						|| (!reason.equals(t.reason) && (t.reason.endsWith("FAILED") || t.reason.endsWith("CANCELLED")
 								|| t.reason.contains("needs approval") || t.reason.contains("approved v"))))
 					announce(t, "DEPENDENCIES_CHANGED", ROLE);
+				else if (!reason.equals(t.reason))
+					quietReasons.add(t.taskId);
 			}
 		Map<String, List<String>> left = new TreeMap<>();
 		Set<Task> heads = new HashSet<>();
@@ -1049,6 +1066,8 @@ final class TigerTeamTasks {
 						&& members.values().stream().filter(TigerTeamTasks::online).noneMatch(m -> eligible(t, m)))
 					active.add("NO_ELIGIBLE_AGENT");
 			}
+			if (ready && t.flags.containsKey("REVIEW_UNAVAILABLE") && !active.contains("REVIEW_UNAVAILABLE"))
+				announce(t, "REVIEW_AVAILABLE");
 			if (t.flags.keySet().retainAll(active) | t.notified.retainAll(active))
 				changed(t);
 			for (String flag : active) {
@@ -1072,6 +1091,8 @@ final class TigerTeamTasks {
 	}
 
 	boolean flush() throws SQLException {
+		// Persist the intermediate reason without invalidating an operator confirmation or waking watchers.
+		dirty.addAll(quietReasons);
 		if (dirty.isEmpty() && !counterChanged)
 			return false;
 		require(tasks.values().stream().filter(t -> !t.closed()).count() <= 200, "Channel already has 200 open tasks");
@@ -1131,10 +1152,10 @@ final class TigerTeamTasks {
 		Map<String, Object> out = obj("taskId", t.taskId, "number", t.number, "label", t.label(), "name", t.name,
 				"kind", t.kind, "revision", t.revision, "status", t.status, "blockedBy", t.blockedBy, "reason",
 				"DEPENDENCIES".equals(t.blockedBy) ? dependency(t) : t.reason, "flags", List.copyOf(t.flags.keySet()),
-				"assignee", t.assignee, "position", t.position, "dependsOn", t.dependsOn, "requirements",
-				t.requirements, "createdBy", t.createdBy, "createdAt", t.createdAt, "updatedAt", t.updatedAt,
-				"sourceEventSeq", t.sourceEventSeq, "headSince", t.headSince, "lastFamily", t.lastFamily,
-				"heldByCaller", mine(t));
+				"flagTimestamps", Map.copyOf(t.flags), "assignee", t.assignee, "position", t.position, "dependsOn",
+				t.dependsOn, "requirements", t.requirements, "createdBy", t.createdBy, "createdAt", t.createdAt,
+				"updatedAt", t.updatedAt, "sourceEventSeq", t.sourceEventSeq, "headSince", t.headSince, "lastFamily",
+				t.lastFamily, "heldByCaller", mine(t));
 		if (full)
 			out.putAll(obj("description", t.description, "history", t.history, "progress", t.progress));
 		if (!t.claim.isEmpty()) {
@@ -1142,6 +1163,17 @@ final class TigerTeamTasks {
 			if (!mine(t))
 				claim.remove("claimId");
 			out.put("claim", claim);
+		}
+		if (actor.equals(TigerTeamModel.OPERATOR_ACTOR)) {
+			if (t.held())
+				out.put("holderLocks", store.listActiveLocksInTx(c, channel, t.holder(), null, now).stream()
+						.map(l -> l.lockKey()).toList());
+			if (t.result.get("subject") instanceof Map<?, ?> reviewed
+					&& reviewed.get("document") instanceof String name) {
+				var current = doc(name);
+				if (current != null && current.visible())
+					out.put("currentVersion", current.version());
+			}
 		}
 		if (!t.subject.isEmpty())
 			out.put("subject", t.subject);
@@ -1166,10 +1198,34 @@ final class TigerTeamTasks {
 		return out;
 	}
 
+	// Build the board from this transaction's rows. No second read between an action and its queues.
+	void board(Map<String, Object> out, String selected) throws SQLException {
+		List<Map<String, Object>> rows = new ArrayList<>();
+		for (Task t : ordered()) {
+			var row = view(t, false);
+			diagnostics(t, row, false);
+			rows.add(row);
+		}
+		out.put("tasks", rows);
+		out.put("total", rows.size());
+		out.put("serverTime", now);
+		out.put("coordinator", leader);
+		out.put("members",
+				members.values().stream()
+						.map(m -> obj("agentId", m.agentId(), "role", m.role(), "presence", m.presence(), "agentGuid",
+								m.agentGuid(), "os", m.os(), "arch", m.arch(), "harness", m.harness(), "lastToolCallAt",
+								m.lastToolCallAt(), "lastSeenAt", m.lastSeenAt()))
+						.toList());
+		Task chosen = tasks.get(selected);
+		if (chosen != null)
+			out.put("selected", view(chosen, true));
+	}
+
 	private void list(Map<String, Object> a, Map<String, Object> out, TigerTeamTaskReplication.State state)
 			throws SQLException {
 		String cursor = str(a, "cursor"), filter = str(a, "query").toLowerCase(Locale.ROOT);
 		int start = 0, limit = (int) Math.clamp(number(a, "limit") == 0 ? 30 : number(a, "limit"), 1, 100);
+
 		String prefix = state.history() + "/" + state.stamp().taskRevision() + "/";
 		if (!cursor.isEmpty()) {
 			boolean changed = !cursor.startsWith(prefix);
@@ -1280,17 +1336,29 @@ final class TigerTeamTasks {
 			if (a.containsKey("requirements"))
 				preview.requirements = requirements(a.get("requirements"));
 			diagnostics(preview, out, false);
+			String pin = str(preview.requirements, "requiredAgentGuid");
+			out.put("missingPin",
+					!pin.isEmpty() && members.values().stream().noneMatch(m -> m.agentGuid().equals(pin)));
 			return out;
 		}
 		if (op.equals("listTasks")) {
-			list(a, out, state);
+			// The HTTP adapter adds the complete board with its selected detail below.
+			if (operatorAuth == null)
+				list(a, out, state);
 			return out;
 		}
 		boolean reading = op.equals("getTask");
 		String id = str(a, "taskId");
-		boolean guarded = !reading && !Set.of("createTask", "claimTask").contains(op);
+		boolean guarded = !reading
+				&& (!Set.of("createTask", "claimTask").contains(op) || (actor.equals(TigerTeamModel.OPERATOR_ACTOR)
+						&& op.equals("createTask") && a.containsKey("taskHistoryId")));
 		boolean stale = guarded && !state.history().equals(str(a, "taskHistoryId"));
-		Task t = id.isEmpty() ? null : stale ? tasks.get(uuid(id)) : get(id, reading);
+		Task t = id.isEmpty() ? null : (stale || guarded && actor.equals(TigerTeamModel.OPERATOR_ACTOR))
+				? tasks.get(uuid(id)) : get(id, reading);
+		if (guarded && actor.equals(TigerTeamModel.OPERATOR_ACTOR) && !id.isEmpty() && t == null) {
+			conflict(out, "Task no longer exists. Reload the board.");
+			return out;
+		}
 		if (!stale && !Set.of("createTask", "reorderTasks", "claimTask").contains(op))
 			require(t != null, "Task ID required");
 		if (stale && t == null)

@@ -333,6 +333,32 @@ describes the original outcome. Check `heldNow` and confirm with `claimTask` aft
 Hub history invalidates earlier confirmations. Inspect the task before resubmitting with the new history.
 [Replication and recovery](ARCHITECTURE.md#task-history-and-replication) describe the read-only period.
 
+### Operator task board
+
+Use the **Tasks** switch to review proposals, move work and inspect claims. The warning count selects
+**Needs attention**. Filters preserve queue positions. Move buttons are disabled for filtered or paged
+queues. Select a task number to open the drawer, then select a captured document version to check that exact
+revision. If access or the recorded version is unavailable, the drawer shows an error.
+
+These routes under `/api/channels/:channel/tasks` use the Console's operator checks. Read operations use the
+local copy. Send JSON changes to the active Hub only.
+
+| Method | Suffix | Operation |
+|---|---|---|
+| GET | root, optionally `?selected=<uuid>` | Board, queue positions and optional full selection |
+| GET | `/:id` | Task by UUID or display label |
+| POST | `/preview` | Check unsaved requirements and assignee without changing data |
+| POST | root | Create work or a review |
+| POST | `/:uuid` | Edit, approve, reject, cancel or reopen |
+| POST | `/:uuid/transfer` | Transfer with a reason and position |
+| POST | `/reorder` | Submit the UUID lists `seen` and `wanted` |
+| POST | `/use-hub` | Confirm the Hub's history and global revision while establishment is blocked |
+
+Use the same arguments as the corresponding task tools. Submit `requestId` for retryable writes.
+A conflict returns HTTP 409. Read the returned state before proceeding. For a transfer the operator must confirm
+the current history and task revision again. If the holder changed or the task closed, start a new action.
+The `operatorAuth` event field records `token` or `loopback-no-token` from the server's access check.
+
 ## 5. Complete MCP Tool Reference
 
 | Tool | Read-Only | Purpose |

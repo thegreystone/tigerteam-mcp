@@ -102,6 +102,12 @@ stores. Let the fresher store lead or have the coordinator explicitly confirm th
 the other branch. It does not merge tasks. Establishment assigns a new history ID and rechecks dependencies.
 An established Hub can continue through a partition. Each side can then grant a competing claim.
 
+The Console reads tasks from local SQLite, including on Spokes. A single transaction produces the task list,
+queue order, selected details and member summaries. The UI applies a response only to its current channel and
+request. A changed history invalidates prior confirmations. The board refreshes on task events and every five
+seconds while visible so quiet reports appear. A Spoke offers no operator write forwarding.
+The operator's authentication method is recorded on task events. The credential stays out of the event log.
+
 The task digest covers the stored rows in key order, including the queue positions, flags and replay results.
 Quiet progress reaches Spokes through an `event: sync` frame on the cluster stream, at most once per second.
 Spokes compare task history before using the equal-event-tail shortcut. Missing or pending task data preserves

@@ -228,6 +228,85 @@
     .right-drawer { position: absolute; top: 0; right: 0; bottom: 0; width: min(420px, 92vw); z-index: 25; box-shadow: -8px 0 24px rgba(0, 0, 0, 0.55); }
     .grid-body.drawer-collapsed .right-drawer { display: none; }
   }
+/* Channel work board */
+.task-switch, .task-tools, .task-actions, .task-heading { display:flex; align-items:center; gap:7px; flex-wrap:wrap }
+.task-switch { padding:9px 14px; border-bottom:1px solid var(--border); background:var(--sidebar) }
+.task-switch [aria-pressed="true"] { background:var(--accent-bg); border-color:var(--accent); color:var(--accent); font-weight:600 }
+.task-switch #newTask { margin-left:auto }
+.task-warn { color:#ffb86b; font-weight:500; overflow-wrap:anywhere }
+#taskBoard { min-height:0; overflow:auto; padding:0 14px 28px; flex:1; scrollbar-gutter:stable }
+#taskBoard[hidden], .task-switch [hidden], #taskDialog [hidden] { display:none }
+.task-tools { position:sticky; top:0; z-index:2; padding:12px 0; background:var(--bg); border-bottom:1px solid var(--border) }
+.task-tools select { max-width:160px }
+.task-tools input[type=search] { flex:1; min-width:100px }
+.task-tools label, .task-check { display:flex; align-items:center; gap:5px; font-size:12px }
+.task-tools input[type=checkbox], #taskDialog input[type=checkbox] { width:auto; min-width:0; margin:0; accent-color:var(--accent) }
+.task-note { padding:9px 12px; border:1px solid var(--border); border-radius:7px; background:var(--panel); margin-top:10px; overflow-wrap:anywhere }
+.task-note a { color:var(--accent) }
+.task-heading, .task-section>summary { font-size:11px; font-weight:700; color:var(--muted); text-transform:uppercase; letter-spacing:.09em; margin:19px 0 9px }
+.task-section>summary { cursor:pointer }
+.task-stack { border:1px solid var(--border); border-radius:9px; overflow:hidden; background:var(--panel); margin-bottom:10px }
+.task-queue { font-weight:600; padding:8px 12px; background:var(--panel-alt); color:var(--fg-soft); overflow-wrap:anywhere }
+.task-row { border-top:1px solid var(--border); padding:11px 12px; display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap; overflow-wrap:anywhere }
+.task-row:first-child { border-top:0 }
+.task-row.selected { box-shadow:inset 3px 0 var(--accent); background:var(--accent-bg) }
+.task-main { flex:1 1 230px; min-width:0; line-height:1.55 }
+.task-title, .task-ref { color:var(--accent); font-weight:600; padding:0; border:0; background:transparent; text-align:left; font-size:inherit; line-height:inherit; overflow-wrap:anywhere }
+.task-title { color:var(--fg); font-size:14px }
+.task-title:hover, .task-ref:hover { text-decoration:underline }
+.task-label { font-variant-numeric:tabular-nums; color:var(--accent); margin-right:7px }
+.task-ordinal { color:var(--muted); font-size:12px; margin-right:7px }
+.task-actions { gap:4px }
+.task-actions button { padding:4px 7px }
+.task-meta, .member-task { color:var(--fg-soft); font-size:12px; margin-top:4px }
+.task-success { color:#69d883 }
+.task-detail { padding:15px; overflow-wrap:anywhere; line-height:1.55 }
+.task-detail h2, #taskDialog h2 { font-size:17px; margin:0 0 8px }
+.task-detail h3 { margin:17px 0 6px; padding-top:11px; border-top:1px solid var(--border); color:var(--muted); font-size:12px; text-transform:uppercase; letter-spacing:.07em }
+.task-detail .task-actions { margin:10px 0 }
+.task-detail code { font-size:11px; user-select:all }
+#taskDialog { color:var(--fg); background:var(--panel); width:min(620px,95vw); max-height:90vh; padding:0; border:1px solid var(--border); border-radius:13px; box-shadow:0 20px 80px #0009 }
+#taskDialog::backdrop { background:#03080db8 }
+#taskFields, #taskDialog h2 { padding:16px 20px 0; overflow-wrap:anywhere }
+#taskFields { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:12px; padding-top:8px }
+#taskFields .wide, #taskFields details { grid-column:1/-1 }
+#taskFields label { display:grid; gap:4px; color:var(--fg-soft); font-size:12px }
+#taskFields :is(input,select,textarea) { width:100%; min-width:0; padding:8px; background:var(--sidebar) }
+#taskFields textarea { resize:vertical }
+#taskFields details label { margin:9px 0 }
+#taskDialog summary { cursor:pointer }
+.task-bottom { padding:12px 20px; background:var(--panel); position:sticky; bottom:0; border-top:1px solid var(--border); margin-top:14px; overflow-wrap:anywhere }
+.task-bottom .task-actions { margin-top:10px; justify-content:flex-end }
+#taskConflict, #taskFeedback { color:#ffb86b; overflow-wrap:anywhere }
+  #taskConflict { white-space:pre-wrap }
+#taskFeedback:not(:empty) { margin-top:10px }
+.task-check { padding-top:8px }
+.task-check:has(:disabled) { opacity:.7 }
+:where(.task-switch,#taskBoard,#paneTask,#taskDialog,.task-ref) :focus-visible, .task-ref:focus-visible { outline:2px solid var(--accent);outline-offset:2px }
+@media(max-width:720px) {
+ .grid-body { grid-template-columns:0 minmax(0,1fr) !important }
+    .workspace, .grid-body, .center-pane, .task-switch, #taskBoard { min-width:0; max-width:100%; }
+    .task-row { align-items:flex-start; flex-direction:column }
+    .task-main { flex:0 1 auto; max-width:100%; }
+    .task-actions { max-width:100% }
+    .task-tools { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)) }
+    .task-tools select { width:100%; max-width:none }
+    .task-tools input[type=search] { width:100%; min-width:0 }
+    .task-switch { justify-content:flex-start }
+    .task-switch #newTask { margin-left:0 }
+    .task-switch button { padding-inline:7px }
+ .grid-body:not(.sidebar-hidden)>:first-child { position:absolute; inset:0 auto 0 0; width:min(290px,90vw); z-index:24; box-shadow:8px 0 20px #0006 }
+ .grid-body .center-pane { grid-column:2 }
+ .topbar { flex-wrap:wrap; height:auto; padding:6px; gap:5px }
+ .topbar-left,.topbar-center,.topbar-right { overflow:auto; max-width:100%; flex-shrink:1 }
+ .topbar-center { display:none }
+ #taskFields { grid-template-columns:minmax(0,1fr) }
+ .task-tools { position:static }
+ .task-row { gap:7px }
+ .task-switch { padding:7px }
+ .task-bottom { position:static }
+ #taskBoard { padding:0 9px 25px }
+}
 </style>
 </head>
 <body>
@@ -257,6 +336,7 @@
         <button type="button" id="tabBtnAgents" class="drawer-tab active" data-tab="agents">Agents (0/0)</button>
         <button type="button" id="tabBtnDocs" class="drawer-tab" data-tab="docs">Docs (0)</button>
         <button type="button" id="tabBtnLocks" class="drawer-tab" data-tab="locks">Locks (0)</button>
+        <button type="button" id="tabBtnTask" class="drawer-tab" data-tab="task">Task</button>
       </div>
       <button id="toggleDrawerBtn" class="ghost" type="button" title="Collapse or expand drawer">&#10095;</button>
     </div>
@@ -291,7 +371,7 @@
       </div>
     </aside>
 
-    <main class="center-pane">
+    <main id="centerPane" class="center-pane">
       <div id="catchUpBanner" class="status-banner">
         <span id="catchUpBannerText"></span>
         <div class="row">
@@ -304,6 +384,27 @@
         <button id="retrySnapshotBtn" type="button">Reload</button>
       </div>
 
+      <nav class="task-switch" aria-label="Channel view">
+        <button id="messagesMode" type="button" aria-pressed="true">Messages</button>
+        <button id="tasksMode" type="button" aria-pressed="false">Tasks 0</button>
+        <button id="tasksAttention" type="button" class="ghost task-warn" hidden>⚠ 0</button>
+        <button id="newTask" type="button" class="primary" hidden>+ New task</button>
+      </nav>
+      <section id="taskBoard" aria-label="Channel tasks" hidden>
+        <div class="task-tools">
+          <select id="taskAgent" aria-label="Filter by agent"><option value="">All agents</option></select>
+          <select id="taskStatus" aria-label="Filter by task status">
+            <option value="">All statuses</option><option value="PROPOSED">Proposed</option><option value="READY">Ready</option>
+            <option value="IN_PROGRESS">In progress</option><option value="BLOCKED">Blocked</option><option value="DONE">Done</option>
+            <option value="FAILED">Failed</option><option value="CANCELLED">Cancelled</option><option value="CHANGES_REQUESTED">Changes requested</option>
+          </select>
+          <label><input type="checkbox" id="taskFlagged"> Needs attention</label>
+          <input id="taskFind" type="search" placeholder="Name, T-17 or UUID" aria-label="Search tasks">
+        </div>
+        <div id="taskNotice" role="status"></div>
+        <div id="taskFeedback" role="alert"></div>
+        <div id="taskGroups"></div>
+      </section>
       <div id="eventFeed" class="timeline-scroll">
         <div id="historyTopBar" class="history-bar"></div>
         <div id="timelineItems" style="display:flex;flex-direction:column;gap:8px"></div>
@@ -311,7 +412,7 @@
 
       <button id="jumpNewMessagesBtn" class="jump-pill" type="button">&#8595; New messages</button>
 
-      <div class="composer-box">
+      <div id="mainComposer" class="composer-box">
         <div class="row-wrap">
           <select id="msgKind" style="width:155px">
             <option value="DIRECTIVE">DIRECTIVE</option>
@@ -337,11 +438,12 @@
 
     <section id="rightDrawer" class="right-drawer">
       <div class="drawer-header">
-        <strong id="drawerHeaderTitle">Agents &amp; Liveness</strong>
+        <strong tabindex="-1" id="drawerHeaderTitle">Agents &amp; Liveness</strong>
         <button id="closeDrawerBtn" class="ghost" type="button" title="Collapse drawer">&#10005;</button>
       </div>
 
       <!-- Tab 0: Thread Drawer -->
+      <div id="paneTask" class="drawer-pane"><div id="taskDetails" class="drawer-scroll task-detail">Select a task to see details.</div></div>
       <div id="paneThread" class="drawer-pane">
         <div id="threadScroll" class="drawer-scroll">
           <div id="threadEmptyHint" class="muted">Click &#8220;Reply in thread&#8221;, &#8220;Suggest / Advise&#8221;, or &#8220;View thread&#8221; on any message to collaborate in a thread.</div>
@@ -485,6 +587,19 @@
   </div>
 </dialog>
 
+<dialog id="taskDialog" aria-labelledby="taskDialogTitle">
+  <h2 id="taskDialogTitle"></h2>
+  <div id="taskFields"></div>
+  <div class="task-bottom">
+    <div id="taskPreview" role="status"></div>
+    <div tabindex="-1" id="taskConflict" role="alert" aria-live="assertive"></div>
+    <label class="task-check" id="taskAckLine" hidden><input id="taskAck" type="checkbox"><span id="taskAckText"></span></label>
+    <div class="task-actions">
+      <button id="taskDismiss" type="button">Cancel</button>
+      <button id="taskSave" class="primary" type="button">Save</button>
+    </div>
+  </div>
+</dialog>
 <script>
 (() => {
   'use strict';
@@ -757,6 +872,7 @@
 
   function isCollapsibleActivityEvent(ev) {
     if (!ev) return false;
+    if(isTaskEvent(ev))return !prominentTask(ev);
     if (isLockMessagePosted(ev)) return true;
     if (ev.type === 'MESSAGE_POSTED') return false;
     return !isSystemDividerEvent(ev);
@@ -833,6 +949,7 @@
     if (!res.ok) {
       const err = new Error((data && data.error) ? data.error : ('HTTP ' + res.status));
       err.status = res.status;
+    err.payload=data;
       throw err;
     }
     return data;
@@ -920,6 +1037,7 @@
 
   function bindInteractiveMarkdownControls(root) {
     if (!root || typeof root.querySelectorAll !== 'function') return root;
+    for(const chip of root.querySelectorAll('.task-ref'))bindTaskRef(chip);
     for (const chip of root.querySelectorAll('.doc-chip')) {
       bindDocChipControl(chip);
     }
@@ -1193,6 +1311,10 @@
 
     while (i < len) {
       const ch = text[i];
+    if (ctx?.mode==='message' && ch==='T' && (i===0 || !isIdentChar(text[i-1]))) {
+      const hit=/^T-\d{1,12}\b/.exec(text.slice(i,i+15));
+      if(hit){flushText(i);parent.appendChild(taskRef(hit[0],hit[0]));i+=hit[0].length;bufStart=i;continue;}
+    }
       // Check @mention token (bounded to 64 chars)
       if (ch === '@') {
         const prev = i > 0 ? text[i - 1] : '';
@@ -1833,6 +1955,7 @@
     clearCheckpointTimer();
     currentChannel = name;
     channelLoadSeq++;
+    if(work.bound)resetTasks(switching);
     const selGen = ++currentSelectionGen;
     activeCatchUpId++;
     threadLoadGen++;
@@ -1966,6 +2089,7 @@
       snapshotFailed = false;
       applyChannelSnapshot(state, switching);
       updateMutationControlsForMode();
+        if(work.bound)refreshTasks();
 
       if (openThreadSeq !== null) {
         refreshOpenThreadIncremental(selGen, openThreadSeq);
@@ -2109,6 +2233,7 @@
     }
     const wasNearBottom = isTimelineNearBottom();
     const isNew = mergeEventIntoChannelState(ev);
+    if(work.bound && (isTaskEvent(ev) || (taskWatching() && /^(DOCUMENT_|MEMBER_|COORDINATOR_)/.test(ev.type))))refreshTasks();
     if (snapshotLoaded && historyBoundarySeq === 0 && !historyHasMoreBefore) {
       historyBoundarySeq = ev.seq;
       historyBoundaryChannelSeq = Math.max(0, Number(ev.channelSeq) || 0);
@@ -2140,6 +2265,11 @@
       if (ev.type === 'DOCUMENT_CREATED' || ev.type === 'DOCUMENT_UPDATED'
         || ev.type === 'DOCUMENT_DELETED' || ev.type === 'PERMISSIONS_UPDATED') {
         handleLiveDocumentEvent(ev);
+        if(ev.type==='DOCUMENT_DELETED' || ev.type==='PERMISSIONS_UPDATED'){
+            work.docs++;
+            byId('taskDetails').__key='';
+            if(activeDrawerTab==='task')drawTaskDetail();
+        }
       } else if (ev.type === 'MEMBER_JOINED' || ev.type === 'MEMBER_LEFT'
         || ev.type === 'MEMBER_OFFLINE' || ev.type === 'NODE_OFFLINE'
         || ev.type === 'MEMBER_STATUS_UPDATED' || ev.type === 'COORDINATOR_CHANGED') {
@@ -2183,7 +2313,7 @@
   function updateJumpPill() {
     const btn = byId('jumpNewMessagesBtn');
     if (!btn) return;
-    if (unseenWhileScrolledUp > 0) {
+    if (!work.visible && unseenWhileScrolledUp > 0) {
       btn.textContent = '↓ ' + unseenWhileScrolledUp + ' new message' + (unseenWhileScrolledUp === 1 ? '' : 's');
       btn.style.display = 'inline-block';
     } else {
@@ -2270,7 +2400,7 @@
     if (activeFilterChip === 'REVIEWS') return kind === 'REVIEW_REQUEST' || kind === 'REVIEW_VERDICT' || kind === 'PROPOSAL';
     if (activeFilterChip === 'DECISIONS') return kind === 'DECISION' || kind === 'DIRECTIVE' || kind === 'ADVICE' || kind === 'SUGGESTION';
     if (activeFilterChip === 'BLOCKERS') return kind === 'BLOCKER' || kind === 'PERMISSION_REQUEST';
-    if (activeFilterChip === 'ACTIVITY') return ev.type !== 'MESSAGE_POSTED' || isLockMessagePosted(ev);
+    if (activeFilterChip === 'ACTIVITY') return ev.type !== 'MESSAGE_POSTED' || isTaskEvent(ev) || isLockMessagePosted(ev);
     return true;
   }
 
@@ -2402,6 +2532,7 @@
       hdr.appendChild(tsEl);
     }
     main.appendChild(hdr);
+    if (isTaskEvent(ev) && ev.details.taskId)main.appendChild(taskRef(ev.details.taskId,'Open task'));
 
     if (ev.details && ev.details.subject) {
       main.appendChild(makeEl('div', 'msg-subject', ev.details.subject));
@@ -2494,6 +2625,7 @@
     row.appendChild(makeEl('span', 'seq-tag', formatSeqLabel(ev.channelSeq, ev.seq) + ' · '));
     const docName = (ev.details && ev.details.document) || (knownDocNames.has(ev.targetId) ? ev.targetId : null);
     row.appendChild(document.createTextNode((ev.summary || ev.type) + ' '));
+    if (isTaskEvent(ev) && ev.details.taskId)row.appendChild(taskRef(ev.details.taskId,'Open task'));
     if (docName && knownDocNames.has(docName)) {
       row.appendChild(createDocChip(docName, docName));
     }
@@ -3290,6 +3422,7 @@
       refs.makeCoordBtn.title = spoke ? SPOKE_READONLY_TOOLTIP : 'Promote to channel COORDINATOR';
       refs.resetBtn.title = spoke ? SPOKE_READONLY_TOOLTIP : 'Reset stored reconnectToken for offline agent';
     }
+    if(work.bound)syncMemberTasks();
   }
 
   function createMemberCardShell(agentId) {
@@ -3351,8 +3484,9 @@
     }
     detailsEl.append(makeEl('summary', null, 'Details'), detailList);
 
-    root.append(top, metaLine, statusLine, activityLine, filesLine, detailsEl);
-    return { root, nameEl, roleBadge, presenceBadge, listeningBadge, metaLine, statusLine, activityLine, filesLine,
+    const workLine=makeEl('div','member-task');
+    root.append(top, metaLine, statusLine, activityLine, filesLine, workLine, detailsEl);
+    return { workLine, root, nameEl, roleBadge, presenceBadge, listeningBadge, metaLine, statusLine, activityLine, filesLine,
       resetBtn, makeCoordBtn, removeBtn, removing: false, detailsEl, guidText, guidCopyBtn, detailCells, guid: '', copyAttempt: 0, copyTimer: null };
   }
 
@@ -4311,13 +4445,944 @@
     if (textarea.id === 'msgBody') mainDraftGen++;
   }
 
+// Tasks use one local snapshot for the rows, member cards and selected details.
+const work = {
+    bound:false, visible:false, seq:0, generation:0, data:null, selected:'', detail:null,
+    rows:new Map(), pages:new Map(), draft:null, closed:false, saving:false, queued:false,
+    timer:null, historySeen:new Set(), error:'', lookupError:'', docs:0
+};
+const taskClosed = t => ['DONE','FAILED','CANCELLED'].includes(t.status);
+const heldBy = t => t && ['IN_PROGRESS','BLOCKED'].includes(t.status) && t.claim ? t.claim.agent || '' : '';
+const taskOwner = t => JSON.stringify([t?.assignee,heldBy(t),t?.claim?.agentGuid,t?.claim?.attempt]);
+const taskVersion = (d,t) => JSON.stringify([currentChannel,d?.taskHistoryId,t?.taskId,t?.revision]);
+const taskRows = () => work.data?.tasks || [];
+const findTask = id => taskRows().find(t=>t.taskId===id);
+const attention = t => Boolean(t.flags?.length || t.status==='FAILED' || t.status==='PROPOSED'
+    || t.result?.verdict==='CHANGES_REQUESTED' || t.blockedBy==='AGENT');
+const taskWrite = () => !!(canMutateActiveChannel() && work.data && !work.data.readOnly && !work.data.spoke
+    && !work.data.legacyHub && work.data.tasksState==='ESTABLISHED' && !work.error);
+const taskMember = id => (work.data?.members || []).find(m=>m.agentId===id);
+const taskApi = () => '/api/channels/'+encodeURIComponent(currentChannel)+'/tasks';
+const taskNow = () => Date.now() + (work.offset || 0);
+const taskTime = val => typeof val==='number' ? val : Date.parse(val);
+function since(val) {
+    if (!val || !Number.isFinite(taskTime(val))) return 'unknown';
+    const sec=Math.max(0,Math.floor((taskNow()-taskTime(val))/1000));
+    return sec<60 ? sec+' s' : sec<3600 ? Math.floor(sec/60)+' min' : Math.floor(sec/3600)+' h '+Math.floor(sec/60)%60+' min';
+}
+function humanTask(s) {
+    return String(s || '').toLowerCase().replace(/_/g,' ').replace(/^./,x=>x.toUpperCase());
+}
+function taskButton(title,fn,style='') {
+    const btn=makeEl('button',style,title);
+    btn.type='button';
+    btn.addEventListener('click',()=>fn(btn));
+    return btn;
+}
+function taskBanner(text,klass='') {
+    const note=makeEl('div','task-note '+klass,text);
+    byId('taskNotice').appendChild(note);
+    return note;
+}
+function taskMode(show) {
+    work.visible=show;
+    byId('taskBoard').hidden=!show;
+    byId('messagesMode').setAttribute('aria-pressed',String(!show));
+    byId('tasksMode').setAttribute('aria-pressed',String(show));
+    byId('newTask').hidden=!show;
+    byId('eventFeed').style.display=show?'none':'';
+    byId('mainComposer').style.display=show?'none':'';
+    if (show) {
+        byId('jumpNewMessagesBtn').style.display='none';
+        drawTasks();
+        refreshTasks();
+    } else updateJumpPill();
+    scheduleTasks();
+}
+function resetTasks(switching) {
+    work.generation++;
+    work.seq++;
+    work.docs++;
+    work.saving=false;
+    work.queued=false;
+    if(work.draft) closeTaskDialog(false);
+    if(switching){
+        work.selected='';
+        work.detail=null;
+        work.data=null;
+        work.historySeen.clear();
+        work.returnTo=null;
+        work.error='';
+        work.lookupError='';
+        work.closed=false;
+        work.pages.clear();
+        work.rows.clear();
+        byId('taskGroups').replaceChildren();
+        byId('taskGroups').__layout=null;
+        byId('taskNotice').replaceChildren();
+        byId('taskFeedback').textContent='';
+        byId('taskDetails').replaceChildren();
+        byId('taskFind').value=byId('taskStatus').value=byId('taskAgent').value='';
+        byId('taskFlagged').checked=false;
+        drawTasks();
+    }
+}
+function taskWatching() {
+    return work.bound && !document.hidden && currentChannel && snapshotLoaded &&
+        (work.visible || (activeDrawerTab==='task' && !drawerCollapsed) || work.draft);
+}
+function scheduleTasks() {
+    clearTimeout(work.timer);
+    work.timer=null;
+    if(taskWatching()) work.timer=setTimeout(()=>refreshTasks(),5000);
+}
+function acceptTasks(data) {
+    const old=work.data;
+    if(!Array.isArray(data?.tasks) || typeof data.taskHistoryId!=='string')return false;
+    const changed=old && old.taskHistoryId!==data.taskHistoryId;
+    if(changed && work.historySeen.has(data.taskHistoryId))return false;
+    if(old && !changed && Number(data.taskRevision)<Number(old.taskRevision))return false;
+    if(changed) {
+        work.historySeen.add(old.taskHistoryId);
+        work.rows.clear();
+        work.pages.clear();
+        work.detail=null;
+        work.docs++;
+        work.lookupError='';
+    }
+    work.data=data;
+    work.error='';
+    work.offset=Number(data.serverTime||Date.now())-Date.now();
+    const selected=findTask(work.selected);
+    const full=[data.selected,data.task].find(t=>t && selected && t.taskId===selected.taskId && t.revision===selected.revision);
+    work.detail=full || (!changed && selected && work.detail?.taskId===selected.taskId
+        && work.detail.revision===selected.revision ? work.detail : null);
+    if(!selected)work.selected='';
+    drawTasks();
+    syncTaskDialog();
+    return true;
+}
+async function refreshTasks(openId='') {
+    if(!currentChannel || !snapshotLoaded || document.hidden)return;
+    if(work.saving){work.queued=true;return;}
+    clearTimeout(work.timer);
+    const seq=++work.seq, generation=work.generation;
+    const chosen=openId||work.selected;
+    const path=openId?'/'+encodeURIComponent(openId):chosen?'?selected='+encodeURIComponent(chosen):'';
+    try {
+        const data=await api(taskApi()+path);
+        if(seq!==work.seq || generation!==work.generation)return;
+        if(openId && data.task){work.selected=data.task.taskId;work.lookupError='';}
+        if(!acceptTasks(data))return;
+        if(work.draft) queuePreview(0);
+    } catch(err) {
+        if(seq!==work.seq || generation!==work.generation)return;
+        if(openId && (err.status===400 || err.status===404)){
+            work.lookupError=err.message;
+            work.selected='';
+            work.detail=null;
+            drawTasks();
+            return;
+        }
+        work.lookupError='';
+        work.error=err.message;
+        work.detail=null;
+        if(openId)work.selected='';
+        work.docs++;
+        drawTasks();
+        syncTaskDialog();
+    } finally {
+        if(seq===work.seq)scheduleTasks();
+    }
+}
+function showTask(id) {
+    if(!id)return;
+    activateDrawerTab('task');
+    work.selected=id;
+    work.lookupError='';
+    work.detail=null;
+    work.docs++;
+    byId('taskDetails').__key='';
+    byId('taskDetails').textContent='Loading task…';
+    return refreshTasks(id);
+}
+function bindTaskRef(btn) {
+    if(btn.__taskBound)return;
+    btn.__taskBound=true;
+    btn.addEventListener('click',()=>showTask(btn.dataset.task));
+}
+function taskRef(id,label) {
+    const btn=makeEl('button','task-ref',label);
+    btn.type='button';
+    btn.dataset.task=id;
+    btn.title=id;
+    bindTaskRef(btn);
+    return btn;
+}
+function queueRows(who) {
+    return taskRows().filter(t=>!taskClosed(t) && t.status!=='PROPOSED' && t.assignee===who);
+}
+function queueMatches(t) {
+    const agent=byId('taskAgent').value, status=byId('taskStatus').value;
+    const text=byId('taskFind').value.trim().toLowerCase();
+    return (!agent || (agent==='@backlog' ? !t.assignee : agent===t.assignee || agent===heldBy(t)))
+        && (!status || t.status===status || t.result?.verdict===status)
+        && (!byId('taskFlagged').checked || attention(t))
+        && (!text || [t.name,t.label,t.taskId].some(s=>String(s).toLowerCase().includes(text)));
+}
+function taskFiltered() {
+    return Boolean(byId('taskFind').value.trim() || byId('taskAgent').value || byId('taskStatus').value || byId('taskFlagged').checked);
+}
+function taskFlags(t) {
+    return (t.flags||[]).map(f=>{
+        const at=t.flagTimestamps?.[f];
+        if(f==='NO_PROGRESS')return '⚠ No progress for '+since(t.claim?.lastProgressAt||at)+' (limit 20 min)';
+        if(f==='NOT_STARTED')return '⚠ Not started for '+since(t.headSince||at)+' (limit 10 min)';
+        return '⚠ '+humanTask(f)+(at?' for '+since(at):'');
+    }).join(' · ');
+}
+function verdictText(t) {
+    const r=t.result;
+    if(!r?.verdict)return '';
+    const v=r.subject?.version;
+    const blocks=taskRows().filter(x=>!taskClosed(x)&&x.dependsOn?.includes(t.taskId)).map(x=>x.label);
+    const outdated=v && t.currentVersion && v!==t.currentVersion;
+    return (r.verdict==='APPROVED'?'✓ Approved':'✕ Changes requested')+(v?' v'+v:'')
+        +(outdated?', current is v'+t.currentVersion:'')
+        +((outdated||r.verdict!=='APPROVED')&&blocks.length?' · still blocks '+blocks.join(', '):'');
+}
+function taskMatches(x) {
+    const e=x.eligibility || {}, people=e.onlineMatches||[];
+    const more=e.onlineMatchesOmitted||0;
+    return [(people.length?'':'⚠ ')+'Matches '+(people.length+more)+' online'+(people.length?' · '+people.join(', '):''),
+        ...(x.warnings||[]), e.offlineMatches?.length?'Offline · '+e.offlineMatches.join(', '):'',
+        e.needsUpgrade?.length?'Needs upgrade · '+e.needsUpgrade.join(', '):'',
+        x.missingPin?'⚠ Pinned session is no longer present. Change it explicitly.':''].filter(Boolean).join('  ');
+}
+function taskLine(t) {
+    const holder=heldBy(t), m=taskMember(holder);
+    return [humanTask(t.status),t.kind==='REVIEW'?'Review':'',t.status==='PROPOSED'?'by '+t.createdBy:holder,
+        holder&&t.claim?.os,holder&&t.claim?.phase,m?.lastToolCallAt?'last activity '+since(m.lastToolCallAt)+' ago':'',t.reason].filter(Boolean).join(' · ');
+}
+function taskActions(t,detail=false) {
+    const box=makeEl('div','task-actions');
+    const add=(op,label,kind='')=>box.appendChild(taskButton(label,b=>openTaskDialog(op,detail && work.detail?.taskId===t.taskId ? work.detail : t,b),kind));
+    if(!detail)box.appendChild(taskRef(t.taskId,'Open'));
+    if(!taskWrite())return box;
+    if(t.status==='PROPOSED'){add('APPROVE','Approve','primary');add('REJECT','Reject');}
+    else if(!taskClosed(t))add('TRANSFER','Transfer…');
+    if(detail){
+        if(!taskClosed(t)){add('EDIT','Edit');if(t.status!=='PROPOSED')add('CANCEL','Cancel task','danger-btn');}
+        else add('REOPEN','Reopen');
+    }
+    return box;
+}
+function taskRow(t,ordinal,disabledReason,queueLength) {
+    let row=work.rows.get(t.taskId);
+    if(!row){row=makeEl('article','task-row');work.rows.set(t.taskId,row);}
+    row.title=t.taskId;
+    row.classList.toggle('selected',work.selected===t.taskId);
+    const line=taskLine(t),flags=taskFlags(t),verdict=verdictText(t);
+    const sig=JSON.stringify([t.taskId,t.label,t.name,t.status,t.revision,ordinal,queueLength,disabledReason,
+        taskWrite(),verdict,Boolean(flags),!t.assignee&&ordinal?taskMatches(t):'',work.data.taskHistoryId]);
+    if(row.taskSig===sig){
+        if(row.liveLine.textContent!==line)row.liveLine.textContent=line;
+        if(flags && row.liveFlags.textContent!==flags)row.liveFlags.textContent=flags;
+        return row;
+    }
+    row.taskSig=sig;
+    const main=makeEl('div','task-main');
+    if(ordinal)main.appendChild(makeEl('span','task-ordinal',ordinal+'.'));
+    const title=taskButton('',()=>showTask(t.taskId),'task-title');
+    title.append(makeEl('span','task-label',t.label),document.createTextNode(t.name));
+    row.liveLine=makeEl('div','task-meta',line);
+    main.append(title,row.liveLine);
+    if(flags)row.liveFlags=main.appendChild(makeEl('div','task-warn',flags));
+    if(verdict)main.appendChild(makeEl('div',verdict.startsWith('✓')?'task-success':'task-warn',verdict));
+    if(!t.assignee && ordinal)main.appendChild(makeEl('div','task-meta',taskMatches(t)));
+    const actions=taskActions(t);
+    if(ordinal && taskWrite()){
+
+        for(const delta of [-1,1]){
+            const b=taskButton(delta<0?'Move up':'Move down',()=>moveTask(t,delta));
+            b.disabled=Boolean(disabledReason)||ordinal+delta<1||ordinal+delta>queueLength;
+            b.title=disabledReason || (b.disabled?'End of queue':b.textContent+' in queue');
+            actions.appendChild(b);
+        }
+    }
+    row.replaceChildren(main,actions);
+    return row;
+}
+function syncMemberTasks() {
+    for(const [agent,card] of memberCards){
+        const active=taskRows().find(t=>t.status==='IN_PROGRESS' && heldBy(t)===agent);
+        const count=taskRows().filter(t=>!taskClosed(t)&&!['IN_PROGRESS','PROPOSED'].includes(t.status)
+            && (t.assignee===agent || (t.assignee==='@coordinator' && work.data?.coordinator===agent))).length;
+        if(card.workLine)card.workLine.textContent=[active?active.label+' '+active.name:'',count?count+' queued':''].filter(Boolean).join(' · ');
+    }
+}
+
+function taskModeBanners() {
+    byId('taskNotice').replaceChildren();
+    const d=work.data;
+    if(work.error)taskBanner(work.error+' · ', 'task-warn').appendChild(taskButton('Retry',()=>refreshTasks()));
+    if(!d)return;
+    if(isSpokeMode()||d.spoke){
+        const note=taskBanner('Read-only replica. ');
+        const url=d.hubUrl || clusterStatus?.activeHubUrl;
+        if(isLoopbackHttpUrl(url)){
+            const a=makeEl('a',null,"Open the active Hub's console to change tasks");
+            a.href=new URL(url).origin+'/';
+            note.appendChild(a);
+        } else note.appendChild(document.createTextNode("Open the active Hub's console on "+(clusterStatus?.activeHubNodeId||'the Hub machine')+' to change tasks.'));
+    }
+    if(d.legacyHub)taskBanner('The active Hub predates tasks. Showing the last local copy.','task-warn');
+    else if(d.tasksState!=='ESTABLISHED'){
+        const counts=d.quorum?' '+(d.reported||0)+' of '+d.quorum+' required stores have reported.':'';
+        const n=taskBanner('Tasks are read-only while establishing task history.'+counts,'task-warn');
+        for(const conflict of Object.values(d.conflicts||{}))n.appendChild(makeEl('div',null,
+            (conflict.node||'Another store')+' reports revision '+conflict.reported?.taskRevision+' against local '+d.taskRevision+'.'));
+        if(!d.spoke && canMutateActiveChannel() && Object.keys(d.conflicts||{}).length && d.reported>=d.quorum){
+            n.appendChild(taskButton("Use this Hub’s tasks",b=>openTaskDialog('USE_HUB_TASKS',null,b)));
+        }
+    }
+    if(d.taskError)taskBanner(d.taskError,'task-warn');
+    if(d.majorityWarning)taskBanner(d.majorityWarning,'task-warn');
+}
+function drawTasks() {
+    const all=taskRows(), count=all.filter(t=>!taskClosed(t)).length, flagged=all.filter(attention).length;
+    byId('tasksMode').textContent='Tasks '+count;
+    byId('tasksAttention').textContent='⚠ '+flagged;
+    byId('tasksAttention').hidden=!flagged;
+    byId('tasksAttention').setAttribute('aria-label',flagged+' tasks need attention');
+    byId('newTask').disabled=!taskWrite()||work.saving;
+    syncMemberTasks();
+    if(work.visible){
+        taskModeBanners();
+        const select=byId('taskAgent'), previous=select.value;
+        const ids=new Set(['@coordinator',...(work.data?.members||[]).map(m=>m.agentId)]);
+        for(const t of all)if(t.assignee)ids.add(t.assignee);
+        if(previous && previous!=='@backlog')ids.add(previous);
+        const options=['','@backlog',...ids];
+        if(select.__values!==JSON.stringify(options)){
+            select.replaceChildren(...options.map(id=>taskOption(id,id==='@backlog'?'Backlog':id||'All agents')));
+            select.value=previous||'';
+            select.__values=JSON.stringify(options);
+        }
+        drawTaskGroups(all);
+    }
+    if(activeDrawerTab==='task')drawTaskDetail();
+}
+function taskOption(value,text) {
+    const option=makeEl('option',null,text);
+    option.value=value;
+    return option;
+}
+// Keep existing row nodes and keyboard focus during quiet updates. The position is from the unfiltered queue.
+function drawTaskGroups(all) {
+    const container=byId('taskGroups'), prior=document.activeElement;
+    const scroll=byId("taskBoard").scrollTop;
+    const target=prior?.closest?.('.task-row')?.title;
+    const focusedButton=prior?.textContent;
+    const groups=[], filtered=taskFiltered();
+    const controls=new Map();
+    const mark=(el,key)=>{
+        el.__pageControl=JSON.stringify([work.data?.taskHistoryId,...key]);
+        controls.set(el.__pageControl,el);
+        return el;
+    };
+    const wanted=new Set(all.map(t=>t.taskId));
+    for(const id of work.rows.keys())if(!wanted.has(id))work.rows.delete(id);
+    // Reuse the attached sections, pager and row nodes. Detaching a focused node or a text
+    // selection and reattaching it, even for one frame, causes blur in real browsers.
+    const layout=JSON.stringify([currentChannel,work.data?.taskHistoryId,work.data?.coordinator,!!work.data,
+        filtered,[...work.pages],all.map(t=>[t.taskId,t.status,t.assignee,!!taskMember(t.assignee),
+            queueMatches(t),taskClosed(t)?t.updatedAt:null])]);
+    if(container.__layout===layout){
+        const tasks=new Map(all.map(t=>[t.taskId,t]));
+        for(const [id,position,reason,size] of container.__slots)taskRow(tasks.get(id),position,reason,size);
+        if(!target || prior.isConnected!==false)return;
+    }else{
+        const slots=[];
+        function section(title,items,queue=false,label=''){
+            const matches=items.filter(queueMatches);
+            if(!matches.length)return;
+            const el=makeEl(title==='Closed'?'details':'section','task-section');
+            if(title==='Closed'){
+                el.open=work.closed||filtered;
+                el.addEventListener('toggle',()=>{if(!filtered)work.closed=el.open;});
+            }
+            if(title){
+                const heading=makeEl(title==='Closed'?'summary':'h3','task-heading',title+' ('+matches.length+')');
+                el.appendChild(title==='Closed'?mark(heading,[title]):heading);
+            }
+            const stack=makeEl('div','task-stack');
+            if(label)stack.appendChild(makeEl('div','task-queue',label));
+            const key=title+'|'+label, pageSize=40, pages=Math.ceil(matches.length/pageSize);
+            const page=Math.min(work.pages.get(key)||0,pages-1);
+            const reason=filtered?'Clear search and filters to move tasks.':pages>1?'Moving requires the entire queue on one page. To move a task to the front, use Transfer and choose First.':'';
+            if(reason && queue)stack.appendChild(makeEl('div','task-queue muted',reason));
+            for(const t of matches.slice(page*pageSize,(page+1)*pageSize)){
+                const position=queue?items.indexOf(t)+1:0;
+                slots.push([t.taskId,position,reason,items.length]);
+                stack.appendChild(taskRow(t,position,reason,items.length));
+            }
+            el.appendChild(stack);
+            if(pages>1){
+                const bar=makeEl('div','task-actions');
+                const prev=taskButton('Previous',()=>{work.pages.set(key,page-1);drawTasks();});
+                const next=taskButton('Next',()=>{work.pages.set(key,page+1);drawTasks();});
+                prev.disabled=page===0;next.disabled=page+1===pages;
+                mark(prev,[title,label,'Previous']);mark(next,[title,label,'Next']);
+                prev.__alternate=next;next.__alternate=prev;
+                bar.append(prev,makeEl('span','muted','Page '+(page+1)+' of '+pages),next);
+                el.appendChild(bar);
+            }
+            groups.push(el);
+        }
+        section('Proposed',all.filter(t=>t.status==='PROPOSED'));
+        section('In progress',all.filter(t=>t.status==='IN_PROGRESS'));
+        const owners=new Set(['@coordinator',...all.map(t=>t.assignee).filter(Boolean)]);
+        const start=groups.length;
+        for(const id of owners){
+            const name=id==='@coordinator'?'@coordinator · '+(work.data?.coordinator||'vacant'):id+(taskMember(id)?'':' · left the channel');
+            section('',queueRows(id).filter(t=>t.status!=='IN_PROGRESS'),true,name);
+        }
+        if(start!==groups.length)groups.splice(start,0,makeEl('h3','task-heading','Queues'));
+        section('Backlog',queueRows('').filter(t=>t.status!=='IN_PROGRESS'),true);
+        section('Closed',all.filter(taskClosed).sort((a,b)=>String(b.updatedAt).localeCompare(String(a.updatedAt))));
+        if(!groups.length)groups.push(makeEl('div','task-note muted',all.length?'No tasks match these filters.':
+            !work.data?'Loading tasks…':'No tasks yet. Create one, or let agents propose them.'));
+        container.replaceChildren(...groups);
+        container.__layout=layout;
+        container.__slots=slots;
+    }
+    byId("taskBoard").scrollTop=scroll;
+    if(prior?.__pageControl){
+        const next=controls.get(prior.__pageControl);
+        (next?.disabled ? next.__alternate : next||byId('tasksMode')).focus({preventScroll:true});
+    }else if(target){
+        const restored=Array.from(work.rows.get(target)?.querySelectorAll?.('button')||[]).find(x=>x.textContent===focusedButton);
+        const row=work.rows.get(target);
+        const fallback=(row?.isConnected!==false && row?.querySelector('.task-title'))||byId('tasksMode');
+        (restored && !restored.disabled && restored.isConnected!==false ? restored : fallback).focus({preventScroll:true});
+    }
+}
+function taskDocument(parent,ref) {
+    if(!ref)return;
+    if(typeof ref==='string' || ref.text){
+        parent.appendChild(makeEl('div','task-meta',ref.text||ref));
+        return;
+    }
+    const caption=ref.document+(ref.version?' · v'+ref.version:'')+(ref.sha256?' · '+ref.sha256.slice(0,12):'');
+    if(!ref.version){parent.appendChild(makeEl('div','task-meta',caption));return;}
+    const preview=makeEl('div');
+    parent.append(taskButton(caption,async()=>{
+        const gen=work.generation,id=work.selected,ticket=++work.docs;
+        preview.textContent='Checking version…';
+        try {
+            const snap=await api('/api/channels/'+encodeURIComponent(currentChannel)+'/docs?name='+encodeURIComponent(ref.document)+'&version='+ref.version);
+            if(gen!==work.generation||id!==work.selected||ticket!==work.docs)return;
+            if(Number(snap.summary?.version)!==Number(ref.version) || (ref.sha256 && ref.sha256!==snap.summary?.sha256)
+                || typeof snap.content!=='string')throw new Error('Version unavailable');
+            preview.replaceChildren(renderMarkdown(snap.content));
+        }catch(_){preview.textContent='This document version is no longer available.';}
+    },'task-ref'),preview);
+}
+function drawTaskDetail() {
+    const root=byId('taskDetails'), t=work.detail;
+    if(!t){root.textContent=work.error||work.lookupError||'Select a task to see details.';root.__key='';root.__refresh=null;return;}
+    const info=findTask(t.taskId), m=taskMember(heldBy(t));
+    const deps=(t.dependsOn||[]).map(findTask);
+    // Polls can update activity, flags or progress without invalidating captured document versions.
+    const key=JSON.stringify([currentChannel,work.data.taskHistoryId,t.taskId,t.label,t.status,t.name,t.description,
+        t.kind,t.sourceEventSeq,t.assignee,t.requirements,t.subject,t.claim?.subject,t.claim?.attempt,t.claim?.agent,
+        t.claim?.agentGuid,t.result,t.history,info?.eligibility?.unmatched,taskWrite(),verdictText(info||t),
+        deps.map(x=>x&&[x.taskId,x.label,x.name,x.status,x.reason,verdictText(x)])]);
+    if(root.__key===key){root.__refresh(t,info,m);return;}
+    root.__key=key;
+    const state=makeEl('div','task-meta'), flags=makeEl('div','task-warn');
+    const title=makeEl('h2',null,t.label+' '+t.name);
+    root.replaceChildren(title,makeEl('code',null,t.taskId),document.createTextNode(' '),
+        taskButton('Copy',async b=>{try{await navigator.clipboard.writeText(t.taskId);b.textContent='Copied';}
+            catch(_){b.textContent='Select the UUID to copy';}}),state,flags,taskActions(t,true),renderMarkdown(t.description||''));
+    const heading=label=>root.appendChild(makeEl('h3',null,label));
+    const line=s=>root.appendChild(makeEl('div','task-meta',s));
+    heading('Assignment');
+    line(t.assignee||'Backlog');
+    for(const [name,values] of Object.entries(t.requirements||{})){
+        const display=Array.isArray(values)?values.map(v=>findTask(v)?.label||v).join(', '):values;
+        const missing=info?.eligibility?.unmatched?.some(r=>r.requirement===name);
+        line((missing?'⚠ ':'')+name+' · '+display);
+    }
+    const matches=line(''), sinceHead=line('');
+    if(t.sourceEventSeq)root.appendChild(taskButton('Source message #'+t.sourceEventSeq,()=>openThreadDrawer(t.sourceEventSeq,{}),'task-ref'));
+    if(t.subject){heading('Subject');taskDocument(root,t.subject);}
+    if(deps.length)heading('Dependencies');
+    for(const dep of deps) {
+        if(!dep){line('Task unavailable');continue;}
+        root.appendChild(taskRef(dep.taskId,dep.label+' '+dep.name));
+        line([humanTask(dep.status),dep.reason,verdictText(dep)].filter(Boolean).join(' · '));
+    }
+    const progressAge=makeEl('div','task-meta'),lastCall=makeEl('div','task-meta');
+    if(t.claim){
+        heading('Claim · attempt '+t.claim.attempt);
+        line(t.claim.agent+' · '+t.claim.agentGuid);
+        root.append(progressAge,lastCall);
+        taskDocument(root,t.claim.subject?.document?t.claim.subject:null);
+    }
+    const reports=makeEl('div');
+    root.appendChild(reports);
+    root.__refresh=(current,summary,member)=>{
+        state.textContent=taskLine(current);
+        flags.textContent=taskFlags(current);
+        matches.textContent=taskMatches(summary||{});
+        sinceHead.hidden=!current.headSince;
+        sinceHead.textContent=current.headSince?'First in queue for '+since(current.headSince)+' · 10 min limit':'';
+        if(current.claim){
+            progressAge.textContent='Progress '+since(current.claim.lastProgressAt)+' ago · 20 min limit';
+            lastCall.hidden=!member?.lastToolCallAt;
+            lastCall.textContent=member?.lastToolCallAt?'Last activity '+since(member.lastToolCallAt)+' ago':'';
+        }
+        const entries=[...(current.progress||[])].reverse().map(p=>[p.phase,since(p.time)+' ago',p.summary,p.filesTouched].filter(Boolean).join(' · '));
+        const next=JSON.stringify(entries);
+        if(reports.__lines!==next){
+            reports.__lines=next;
+            reports.replaceChildren();
+            if(entries.length)reports.appendChild(makeEl('h3',null,'Progress'));
+            for(const text of entries)reports.appendChild(makeEl('div','task-meta',text));
+        }
+    };
+    root.__refresh(t,info,m);
+    if(t.result){
+        heading('Result');
+        line(verdictText(info||t));line(t.result.summary);
+        taskDocument(root,t.result.subject);
+        taskDocument(root,t.result.artifactDoc);
+    }
+    if(t.history?.length)heading('Earlier claims');
+    for(const h of [...(t.history||[])].reverse())line([h.time,h.claim?.agent,h.reason||h.transfer||h.result?.summary].filter(Boolean).join(' · '));
+}
+
+const taskSelectorFields=[
+    ['os','Operating system'],['arch','Architecture'],['harness','Harness'],['modelFamily','Model family'],
+    ['modelContains','Model contains'],['excludeAgentIds','Exclude agents'],['excludeModelFamilies','Exclude families'],
+    ['differentFamilyFrom','Different family from']
+];
+function fieldTask(d,key,label,value='',choices=null,type='text',parent=byId('taskFields')){
+    const wrapper=makeEl('label',type==='textarea'?'wide':'',label);
+    const input=makeEl(choices?'select':type==='textarea'?'textarea':'input');
+    if(choices){
+        for(const [id,name] of choices)input.appendChild(taskOption(id,name));
+    }else if(type==='textarea')input.rows=4;
+    else input.type=type;
+    input.value=String(value??'');
+    input.name=key;
+    input.autocomplete='off';
+    wrapper.appendChild(input);
+    parent.appendChild(wrapper);
+    d.fields[key]=input;
+    input.addEventListener('input',()=>{
+        d.request=null;
+        if(!d.invalid&&!d.changed)byId('taskConflict').textContent='';
+        toggleTaskSubject(d);
+        queuePreview(180);
+    });
+    return input;
+}
+function taskTargetChoices(d) {
+    const targets=[['','Backlog'],['@coordinator','@coordinator · '+(work.data?.coordinator||'vacant')]];
+    for(const m of work.data?.members||[])targets.push([m.agentId,m.agentId+' · '+humanTask(m.presence)]);
+    const chooser=d.fields.assignee;
+    const value=chooser?.value??d.original?.assignee;
+    if(value&&!targets.some(a=>a[0]===value))targets.push([value,value+' · left the channel']);
+    if(chooser){
+        const k=JSON.stringify(targets);
+        if(chooser.__options!==k){
+            chooser.replaceChildren(...targets.map(a=>taskOption(...a)));
+            chooser.value=value||'';
+            chooser.__options=k;
+        }
+    }
+    return targets;
+}
+function toggleTaskSubject(d){
+    const show=d.fields.kind?.value==='REVIEW';
+    for(const k of ['subjectType','subject','version'])if(d.fields[k])
+        d.fields[k].parentNode.hidden=!show || (k==='version' && d.fields.subjectType.value==='text');
+}
+function describeTransfer(d,t) {
+    const owner=heldBy(t),m=taskMember(owner);
+    const last=t.progress?.at(-1) || (work.detail?.taskId===t.taskId?work.detail.progress?.at(-1):null);
+    d.summary.textContent=[t.label,t.name,humanTask(t.status),owner||t.assignee||'Backlog',
+        t.claim?.attempt?'attempt '+t.claim.attempt:'',t.claim?.lastProgressAt?'last progress '+since(t.claim.lastProgressAt)+' ago':'',
+        last?.summary,m?.presence,m?.lastToolCallAt?'activity '+since(m.lastToolCallAt)+' ago':'',
+        t.holderLocks?.length?'Locks stay held · '+t.holderLocks.join(', '):'Advisory locks stay held.'].filter(Boolean).join(' · ');
+}
+function openTaskDialog(op,t,source){
+    if(work.saving||work.draft||(!taskWrite()&&op!=='USE_HUB_TASKS'))return;
+    const current=t&&findTask(t.taskId);
+    if(t && (!current || t.revision!==current.revision)){refreshTasks();return;}
+    const d={op,source,original:t,base:taskVersion(work.data,t),history:work.data.taskHistoryId,
+        global:work.data.taskRevision,fields:{},previewSeq:0,pending:false,changed:false,invalid:false};
+    work.draft=d;
+    const modal=byId('taskDialog'), fields=byId('taskFields');
+    fields.replaceChildren();
+    byId('taskConflict').textContent=byId('taskPreview').textContent='';
+    byId('taskAckLine').hidden=true;byId('taskAck').checked=false;
+    const title=op==='CREATE'?'New task':humanTask(op);
+    byId('taskDialogTitle').textContent=title+(t?' · '+t.label+' '+t.name:'');
+    byId('taskSave').textContent=op==='CREATE'?'Create task':op==='EDIT'?'Save changes':title;
+    if(op==='TRANSFER'){
+        d.summary=makeEl('div','wide task-note');
+        fields.appendChild(d.summary);
+        describeTransfer(d,t);
+        if(work.detail?.taskId!==t.taskId){work.selected=t.taskId;refreshTasks();}
+    }
+    if(op==='USE_HUB_TASKS')fields.appendChild(makeEl('div','wide task-warn',
+        'Use the tasks on this Hub and start a new history? Other stores save a backup before replacing divergent work. No data is merged.'));
+    const textEdit=op==='EDIT' || op==='CREATE';
+    if(textEdit){
+        fieldTask(d,'name','Name',t?.name).maxLength=120;
+        fieldTask(d,'description','Description · Markdown',t?.description,null,'textarea').maxLength=4000;
+        if(!heldBy(t)){
+            fieldTask(d,'kind','Kind',t?.kind||'WORK',[['WORK','Work'],['REVIEW','Review']]);
+            fieldTask(d,'subjectType','Review subject',t?.subject?.text?'text':'document',[['document','Document'],['text','Fixed text']]);
+            fieldTask(d,'subject','Document name or fixed text',t?.subject?.document||t?.subject?.text||'');
+            fieldTask(d,'version','Fixed version · optional',t?.subject?.version||'',null,'number').min='1';
+            fieldTask(d,'dependsOn','Prerequisites · T-n or UUID, comma-separated',displayTaskRefs(t?.dependsOn));
+            toggleTaskSubject(d);
+        }else fields.appendChild(makeEl('div','muted wide','Use Transfer to change the assignee or requirements during a claim.'));
+    }
+    if(op==='TRANSFER' || (textEdit&&!heldBy(t))){
+        fieldTask(d,'assignee','Assign to',t?.assignee||'',taskTargetChoices(d));
+        if(op==='TRANSFER')fieldTask(d,'position','Position','LAST',[['FIRST','First'],['LAST','Last']]);
+        fields.appendChild(makeEl('div','wide muted','Requirements · optional. Separate multiple exclusions and task references with commas.'));
+        for(const [k,label] of taskSelectorFields){
+            const val=t?.requirements?.[k];
+            fieldTask(d,k,label,k==='differentFamilyFrom'?displayTaskRefs(val):Array.isArray(val)?val.join(', '):val||'',
+                k==='modelFamily'?[['','Any family'],['claude','Claude'],['gemini','Gemini'],['gpt','GPT']]:null);
+        }
+        const advanced=makeEl('details','wide');
+        advanced.appendChild(makeEl('summary',null,'Advanced · exact session and stall limits'));
+        fieldTask(d,'requiredAgentGuid','Exact session GUID',t?.requirements?.requiredAgentGuid||'',null,'text',advanced);
+        advanced.appendChild(makeEl('div','task-meta','Start within 10 min. Report every 15 min. No progress after 20 min or offline for 2 min alerts the coordinator.'));
+        fields.appendChild(advanced);
+        if(t?.requirements?.requiredAgentGuid)advanced.open=true;
+    }
+    if(['CANCEL','REJECT','TRANSFER'].includes(op))
+        fieldTask(d,'reason',op==='TRANSFER'?'Reason · required':'Reason','',null,'textarea').maxLength=500;
+    if(op==='TRANSFER'){
+        byId('taskAckLine').hidden=false;
+        byId('taskAckText').textContent='Confirm transfer. The previous holder will be told to stop.';
+    }
+    if(op==='EDIT')d.baseline=editValues(t);
+    if(modal.showModal)modal.showModal();else modal.open=true;
+    Object.values(d.fields)[0]?.focus();
+    queuePreview(0);
+    scheduleTasks();
+}
+function closeTaskDialog(restore=true) {
+    const d=work.draft;
+    if(!d)return;
+    clearTimeout(d.timer);
+    work.draft=null;
+    const modal=byId('taskDialog');
+    if(modal.close && modal.open)modal.close();else modal.open=false;
+    byId('taskFields').replaceChildren();
+    if(restore){
+        const row=work.rows.get(d.original?.taskId);
+        const button=d.source?.isConnected!==false && !d.source?.disabled ? d.source
+            : (row?.isConnected!==false && row?.querySelector('.task-title'));
+        (button||byId('tasksMode')).focus();
+    }
+    scheduleTasks();
+}
+function displayTaskRefs(values) {
+    return (values||[]).map(id=>findTask(id)?.label||id).join(', ');
+}
+function taskListInput(value) { return String(value||'').split(',').map(v=>v.trim()).filter(Boolean); }
+function taskRefs(value) {
+    return taskListInput(value).map(token=>{
+        const t=taskRows().find(x=>x.label.toLowerCase()===token.toLowerCase()||x.taskId===token);
+        if(!t)throw new Error('Unknown task '+token);
+        return t.taskId;
+    });
+}
+function taskRequirements(f) {
+    const req={};
+    for(const key of [...taskSelectorFields.map(x=>x[0]),'requiredAgentGuid']){
+        const val=f[key]?.value.trim();
+        if(!val)continue;
+        req[key]=key==='differentFamilyFrom'?taskRefs(val):key.startsWith('exclude')?taskListInput(val):val;
+    }
+    return req;
+}
+function taskSaveState() {
+    const d=work.draft;
+    if(!d)return;
+    const check=!byId('taskAckLine').hidden && !byId('taskAck').checked;
+    const button=byId('taskSave');
+    d.disabled=!!(work.saving||d.pending||d.invalid||d.blocked||check||
+        (d.op==='USE_HUB_TASKS' ? !canMutateActiveChannel()||work.data?.spoke : !taskWrite()));
+    // Disabling a focused button blurs it in Edge. Guard the handler during background checks.
+    button.disabled=d.disabled && document.activeElement!==button;
+    button.setAttribute('aria-disabled',String(d.disabled));
+}
+function queuePreview(delay) {
+    const d=work.draft;
+    if(!d)return;
+    if(!d.fields.assignee){taskSaveState();return;}
+    d.pending=true;taskSaveState();
+    const ticket=++d.previewSeq, generation=work.generation;
+    clearTimeout(d.timer);
+    d.timer=setTimeout(async()=>{
+        const current=()=>work.draft===d&&ticket===d.previewSeq&&generation===work.generation;
+        try{
+            const payload={taskId:d.original?.taskId,assignee:d.fields.assignee.value,requirements:taskRequirements(d.fields)};
+            const preview=await api(taskApi()+'/preview',{method:'POST',body:JSON.stringify(payload)});
+            if(!current())return;
+            if(preview.taskHistoryId!==work.data?.taskHistoryId || preview.taskRevision<work.data?.taskRevision){
+                d.blocked=true;
+                byId('taskPreview').textContent='Refreshing changed task history…';
+                refreshTasks();
+                return;
+            }
+            d.blocked=Boolean(preview.contradiction || (preview.missingPin && d.op==='TRANSFER') || preview.readOnly);
+            byId('taskPreview').textContent=taskMatches(preview);
+        }catch(e){if(current()){byId('taskPreview').textContent=e.message;d.blocked=true;}}
+        finally {if(current()){d.pending=false;taskSaveState();}}
+    },delay);
+}
+  function editValues(t) {
+    const values={
+        name:t.name,description:t.description,kind:t.kind,assignee:t.assignee||'',
+        subjectType:t.subject?.text?'text':'document',subject:t.subject?.document||t.subject?.text||'',
+        version:String(t.subject?.version||''),dependsOn:displayTaskRefs(t.dependsOn)
+    };
+    for(const key of [...taskSelectorFields.map(x=>x[0]),'requiredAgentGuid']){
+        const val=t.requirements?.[key];
+        values[key]=key==='differentFamilyFrom'?displayTaskRefs(val):Array.isArray(val)?val.join(', '):val||'';
+    }
+    return values;
+  }
+  // Merge untouched fields. Keep the review kind, subject and version together.
+  function refreshEditFields(d,latest) {
+    const hub=editValues(latest), note=[];
+    const subject=['kind','subjectType','subject','version'];
+    const groups=[subject,...Object.keys(d.fields).filter(k=>!subject.includes(k)).map(k=>[k])];
+    for(const keys of groups){
+        const key=keys[0];
+        if(!d.fields[key])continue;
+        const edited=keys.some(k=>d.fields[k].value!==d.baseline[k]);
+        const updated=keys.some(k=>hub[k]!==d.baseline[k]);
+        if(!updated)continue;
+        if(edited && keys.some(k=>d.fields[k].value!==hub[k])){
+            const label=keys.length>1?'Review subject':humanTask(key);
+            note.push(label+' on Hub · '+keys.map(k=>hub[k]||'—').join(' / '));
+        }else{
+            for(const k of keys){
+                d.fields[k].value=hub[k];
+                d.baseline[k]=hub[k];
+            }
+        }
+    }
+    toggleTaskSubject(d);
+    return note.length?'\nYour entries remain in the form. Check the overlapping changes before saving.\n'+note.join('\n'):'';
+  }
+function syncTaskDialog(force=false) {
+    const d=work.draft;
+    if(!d)return;
+    const t=d.original&&findTask(d.original.taskId), history=work.data?.taskHistoryId;
+    if(d.fields.assignee)taskTargetChoices(d);
+    const changedHub=history!==d.history;
+    const changed=taskVersion(work.data,t)!==d.base;
+    const reason=byId('taskConflict');
+    if(d.summary&&t)describeTransfer(d,t);
+    if(d.op==='USE_HUB_TASKS'){
+        d.invalid=changedHub||d.global!==work.data?.taskRevision||!work.data?.readOnly;
+        if(d.invalid)reason.textContent='Hub state changed. Review the new history before deciding.';
+    }else if(force||changed||changedHub){
+        d.request=null;
+        byId('taskAck').checked=false;
+        const transfer=d.op==='TRANSFER';
+        const detail=work.detail?.taskId===t?.taskId?work.detail:null;
+        const editable=d.op==='EDIT' && detail && Boolean(heldBy(t))===Boolean(heldBy(d.original));
+        const retry=editable || (d.op==='CANCEL' && t?.status!=='PROPOSED') || (d.op==='REJECT' && t?.status==='PROPOSED');
+        d.invalid=!t || taskClosed(t) || (transfer
+            ? t.status==='PROPOSED'||taskOwner(t)!==taskOwner(d.original)
+            : changedHub||!retry);
+        const message=(changedHub?'The Hub changed. ':'')+(!t&&d.original?'Task no longer exists. ':t?
+            t.label+' · '+t.name+' · '+humanTask(t.status)+' · '+(heldBy(t)||t.assignee||'Backlog')+'. ':'');
+        reason.textContent=message+(d.invalid?'Close and reopen to use the current state.':transfer?
+            'Review the new state before transferring.':'Check revision '+t.revision+' before continuing. '+taskFlags(t));
+        byId('taskAckLine').hidden=d.invalid;
+        if(!d.invalid){
+            d.base=taskVersion(work.data,t);
+            d.history=history;
+            d.changed=true;
+            if(transfer){
+                const progress=t.claim?.lastProgressAt;
+                byId('taskAckText').textContent=(progress?(heldBy(t)+' reported progress '+since(progress)+' ago. '):'Task changed. ')+'Transfer anyway';
+            }else{
+                if(editable)reason.textContent+=refreshEditFields(d,detail);
+                byId('taskAckText').textContent='I reviewed revision '+t.revision+'. Continue with '+humanTask(d.op).toLowerCase()+'.';
+            }
+        }
+        queuePreview(0);
+    }
+    taskSaveState();
+}
+
+function saveTaskDialog() {
+    const d=work.draft;
+    if(!d || d.disabled || byId('taskSave').disabled)return;
+    const f=d.fields, t=d.original&&findTask(d.original.taskId);
+    if(d.base!==taskVersion(work.data,t)){syncTaskDialog(true);return;}
+    try{
+        const a={taskHistoryId:d.history};
+        let path=t?'/'+t.taskId:'';
+        if(t)a.expectedRevision=t.revision;
+        if(d.op==='USE_HUB_TASKS'){path='/use-hub';a.expectedRevision=d.global;}
+        else if(d.op==='TRANSFER'){
+            path+='/transfer';a.position=f.position.value;
+            if(!f.reason.value.trim())throw new Error('Enter a reason for the transfer.');
+        }else if(d.op!=='CREATE')a.action=d.op;
+        if(f.reason)a.reason=f.reason.value.trim();
+        if(f.name){
+            a.name=f.name.value.trim();a.description=f.description.value.trim();
+            if(!a.name||!a.description)throw new Error('Enter a name and description.');
+        }
+        if(f.kind){
+            a.kind=f.kind.value;
+            a.dependsOn=taskRefs(f.dependsOn.value);
+            if(a.kind==='REVIEW'){
+                if(!f.subject.value.trim())throw new Error('Enter a review subject.');
+                a.subject={[f.subjectType.value]:f.subject.value.trim()};
+                if(f.subjectType.value==='document'&&f.version.value)a.subject.version=Number(f.version.value);
+            }
+            if(t && a.kind===t.kind){
+                delete a.kind;
+                if(t.subject?.document===a.subject?.document && t.subject?.text===a.subject?.text &&
+                    (t.subject?.version||0)===(a.subject?.version||0))delete a.subject;
+            }
+            if(t && JSON.stringify(t.dependsOn||[])===JSON.stringify(a.dependsOn))delete a.dependsOn;
+        }
+        if(f.assignee){
+            const req=taskRequirements(f);
+            if(!t || f.assignee.value!==t.assignee || d.op==='TRANSFER')a.assignee=f.assignee.value;
+            if(!t || d.op==='TRANSFER' || JSON.stringify(Object.entries(req).sort())!==JSON.stringify(Object.entries(t.requirements||{}).sort()))a.requirements=req;
+        }
+        if(!d.request)d.request=taskRequestId();
+        a.requestId=d.request;
+        return commitTasks(path,a,d);
+    }catch(err){byId('taskConflict').textContent=err.message;byId('taskConflict').focus();}
+}
+function taskRequestId() {
+    return globalThis.crypto?.randomUUID?.() || 'console-'+Date.now()+'-'+Math.random().toString(36).slice(2);
+}
+async function commitTasks(path,a,d=null) {
+    if(work.saving||(!taskWrite()&&d?.op!=='USE_HUB_TASKS'))return;
+    const generation=work.generation, ticket=++work.seq;
+    work.saving=true;
+    work.queued=false;
+    taskSaveState();
+    byId('taskFeedback').textContent='';
+    const valid=()=>ticket===work.seq && generation===work.generation && (!d||work.draft===d);
+    try{
+        const result=await api(taskApi()+path,{method:'POST',body:JSON.stringify({...a,selected:work.selected,requestId:a.requestId||taskRequestId()})});
+        if(!valid())return;
+        work.saving=false;
+        if(d)closeTaskDialog();
+        if(result.replayed||!acceptTasks(result))work.queued=true;
+    }catch(err){
+        if(!valid())return;
+        if(err.status===409){
+            const oldHistory=d?.history;
+            const applied=acceptTasks(err.payload);
+            if(!applied)work.queued=true;
+            if(d){
+                if(oldHistory===d.history)syncTaskDialog(true);
+                if(!applied){d.invalid=true;byId('taskConflict').textContent=err.message;}
+            }else byId('taskFeedback').textContent=err.payload?.reason||err.message;
+        }else byId(d?'taskConflict':'taskFeedback').textContent=err.message;
+        if(d && work.draft===d)byId('taskConflict').focus();
+    }finally{
+        if(ticket===work.seq&&generation===work.generation){
+            work.saving=false;taskSaveState();drawTasks();
+            if(d && !work.draft && d.source?.isConnected && !d.source.disabled)d.source.focus();
+            if(work.queued){work.queued=false;refreshTasks();}
+            else scheduleTasks();
+        }
+    }
+}
+function moveTask(t,delta) {
+    if(taskFiltered() || !taskWrite() || work.saving)return;
+    const all=queueRows(t.assignee), waiting=all.filter(x=>x.status!=='IN_PROGRESS');
+    if(waiting.length>40)return;
+    const i=waiting.findIndex(x=>x.taskId===t.taskId),other=waiting[i+delta];
+    if(i<0||!other)return;
+    const seen=all.map(x=>x.taskId);
+    const wanted=seen.map(id=>id===t.taskId?other.taskId:id===other.taskId?t.taskId:id);
+    return commitTasks('/reorder',{taskHistoryId:work.data.taskHistoryId,assignee:t.assignee,seen,wanted});
+}
+function isTaskEvent(e){return e?.type==='MESSAGE_POSTED' && e.details?.kind==='TASK';}
+function prominentTask(ev) {
+    return ['PROPOSED','BLOCKED','FAILED'].includes(ev.details?.taskStatus) ||
+        /^(PROPOSED|BLOCKED|FAILED|NO_|NOT_|HOLDER_|ASSIGNEE_|SESSION_|REVIEW_|COORDINATOR_|DEPENDENCY_|MEMBER_LEFT)/.test(ev.details?.action||'');
+}
+function bindTasks(){
+    if(work.bound)return;
+    work.bound=true;
+    byId('messagesMode').addEventListener('click',()=>taskMode(false));
+    byId('tasksMode').addEventListener('click',()=>taskMode(true));
+    byId('tasksAttention').addEventListener('click',()=>{byId('taskFlagged').checked=true;taskMode(true);});
+    byId('newTask').addEventListener('click',()=>openTaskDialog('CREATE',null,byId('newTask')));
+    for(const id of ['taskFind','taskStatus','taskAgent','taskFlagged'])
+        byId(id).addEventListener('input',()=>{work.pages.clear();drawTasks();});
+    byId('taskDismiss').addEventListener('click',()=>closeTaskDialog());
+    byId('taskAck').addEventListener('change',taskSaveState);
+    byId('taskSave').addEventListener('click',saveTaskDialog);
+    byId('taskDialog').addEventListener('cancel',e=>{e.preventDefault();closeTaskDialog();});
+    document.addEventListener('visibilitychange',()=>{if(taskWatching())refreshTasks();else scheduleTasks();});
+    document.addEventListener('keydown',event=>{
+        if(event.key==='Escape' && !work.draft && !drawerCollapsed && narrowTasks()){
+            event.preventDefault();
+            closeDrawer();
+        }
+    });
+    window.matchMedia?.('(max-width: 720px)').addEventListener?.('change',()=>taskOverlay(true));
+}
+
+  function narrowTasks(){
+    return activeDrawerTab==='task' && window.matchMedia?.('(max-width: 720px)').matches;
+  }
+  function taskOverlay(opening){
+    const overlay=!drawerCollapsed && narrowTasks();
+    const center=byId('centerPane');
+    if(overlay && opening){
+        const source=document.activeElement;
+        if(!byId('rightDrawer')?.contains?.(source))work.returnTo=source;
+        byId('drawerHeaderTitle')?.focus();
+    }
+    if(center)center.inert=!!overlay;
+  }
+  function closeDrawer(){
+    const restore=narrowTasks() && work.returnTo;
+    drawerCollapsed=true;
+    byId('gridBody')?.classList.add('drawer-collapsed');
+    taskOverlay(false);
+    work.returnTo=null;
+    if(restore)(restore.isConnected!==false && !restore.disabled?restore:byId('tabBtnTask')).focus();
+    scheduleTasks();
+  }
   function activateDrawerTab(tabName) {
     activeDrawerTab = tabName;
     if (drawerCollapsed) {
       drawerCollapsed = false;
       if (byId('gridBody')) byId('gridBody').classList.remove('drawer-collapsed');
     }
-    const map = { thread: 'paneThread', agents: 'paneAgents', docs: 'paneDocs', locks: 'paneLocks' };
+    const map = { task:'paneTask', thread: 'paneThread', agents: 'paneAgents', docs: 'paneDocs', locks: 'paneLocks' };
     for (const [k, paneId] of Object.entries(map)) {
       const p = byId(paneId);
       if (p) p.classList.toggle('active', k === tabName);
@@ -4329,11 +5394,14 @@
       thread: openThreadSeq !== null ? ('Thread · #' + openThreadSeq) : 'Thread',
       agents: 'Agents & Liveness',
       docs: 'Docs & Reviews',
-      locks: 'Advisory Locks'
+      locks: 'Advisory Locks',
+        task:'Task details'
     };
     if (byId('drawerHeaderTitle')) byId('drawerHeaderTitle').textContent = titles[tabName] || 'Workspace';
     if (tabName === 'thread') renderOpenThreadDrawer();
     if (tabName === 'locks') triggerImmediateLocksRefresh();
+    taskOverlay(tabName==='task');
+    if(work.bound)scheduleTasks();
   }
 
   function updateTabCounters(explicitLockCount) {
@@ -4347,6 +5415,7 @@
   }
 
   function updateMutationControlsForMode() {
+    if(work.bound){taskSaveState();drawTasks();}
     const spoke = isSpokeMode();
     const canMutateCh = canMutateActiveChannel();
     const newChBtn = byId('newChannelBtn');
@@ -4499,14 +5568,13 @@
       btn.addEventListener('click', () => activateDrawerTab(btn.dataset.tab));
     }
     const toggleDrawer = () => {
-      drawerCollapsed = !drawerCollapsed;
+      if(!drawerCollapsed){closeDrawer();return;}
+      drawerCollapsed = false;
       byId('gridBody')?.classList.toggle('drawer-collapsed', drawerCollapsed);
+      taskOverlay(true);
     };
     byId('toggleDrawerBtn')?.addEventListener('click', toggleDrawer);
-    byId('closeDrawerBtn')?.addEventListener('click', () => {
-      drawerCollapsed = true;
-      byId('gridBody')?.classList.add('drawer-collapsed');
-    });
+    byId('closeDrawerBtn')?.addEventListener('click', closeDrawer);
     byId('toggleSidebarBtn')?.addEventListener('click', () => {
       byId('gridBody')?.classList.toggle('sidebar-hidden');
     });
@@ -4524,6 +5592,11 @@
 
   function boot() {
     bindUiEvents();
+    bindTasks();
+    if(window.matchMedia?.('(max-width: 720px)').matches){
+        drawerCollapsed=true;
+        byId('gridBody').classList.add('drawer-collapsed','sidebar-hidden');
+    }
     const es = new EventSource('/api/events/stream');
     es.onopen = handleSseOpen;
     es.onerror = handleSseError;
@@ -4547,6 +5620,9 @@
 
   if (globalThis.__TT_TEST_HOOK__) {
     globalThis.__TT_CONSOLE_EXPORT__ = {
+        tasks:{work,activateDrawerTab,bindTasks,taskMode,refreshTasks,acceptTasks,showTask,drawTasks,moveTask,openTaskDialog,closeTaskDialog,
+            syncTaskDialog,taskSaveState,saveTaskDialog,queuePreview,commitTasks,taskWatching,taskMatches,taskFlags,
+            taskDocument,taskRef,taskRow,taskFiltered,queueMatches,isTaskEvent,prominentTask},
       renderMarkdown,
       renderCachedEventMarkdown,
       renderActiveDocPreview,

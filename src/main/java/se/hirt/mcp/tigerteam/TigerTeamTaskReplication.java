@@ -289,6 +289,8 @@ final class TigerTeamTaskReplication {
 					| java.nio.file.FileAlreadyExistsException unsupported) {
 				Files.move(tmp, complete, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
 			}
+			org.jboss.logging.Logger.getLogger(TigerTeamTaskReplication.class).infof("Saved task history backup at %s",
+					complete.toAbsolutePath());
 			return true;
 		} finally {
 			Files.deleteIfExists(tmp);

@@ -120,7 +120,8 @@ public class TigerTeamStore {
 	private static final Pattern AGENT_ID_PATTERN = Pattern.compile("^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$");
 	private static final Pattern MENTION_PATTERN = Pattern
 			.compile("(?<![a-zA-Z0-9._@-])@([a-zA-Z0-9][a-zA-Z0-9._-]{0,63})");
-	private static final Set<String> RESERVED_AGENT_IDS = Set.of("operator", "all", "coordinator", "collaborators");
+	private static final Set<String> RESERVED_AGENT_IDS = Set.of("operator", "system", "all", "coordinator",
+			"collaborators");
 	private static final Set<String> RESERVED_MENTION_TARGETS = Set.of("all", "coordinator", "collaborators");
 
 	private static final TypeReference<Map<String, Object>> MAP_TYPE = new TypeReference<>() {
@@ -6825,6 +6826,7 @@ public class TigerTeamStore {
 				&& snapshot.hubStorageInstanceId().equals(this.storageInstanceId)) {
 			if (maxIncomingEventSeq == snapshot.globalLastSeq() && snapshot.hubEpoch() > 0L) {
 				clearSharedStoragePendingSyncAtOrBelow(snapshot.hubEpoch());
+				taskHub.imported(snapshot);
 			}
 			return SnapshotImportOutcome.SHARED_STORAGE;
 		}
