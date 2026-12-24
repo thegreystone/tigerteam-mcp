@@ -748,6 +748,224 @@ public class TigerTeamTools {
 		}
 	}
 
+	private String taskCall(
+		String op, String channel, String agentId, McpConnection connection, Map<String, Object> args) {
+		try {
+			String actor = requireActor(agentId, connection, channel, op);
+			String token = connection == null ? eventHub.knownReconnectToken(channel, actor)
+					: eventHub.boundReconnectToken(connection, channel, actor);
+			return toJson(cluster.task(op, channel, actor, token, args));
+		} catch (Exception error) {
+			throw failure(op + " failed", error);
+		}
+	}
+
+	@Tool(description = "Schedule work or a review. Collaborators create proposals. Read eligibility and warnings before assigning.", annotations = @Tool.Annotations(readOnlyHint = false, destructiveHint = false, idempotentHint = false))
+	public String createTask(
+		@ToolArg(description = "Channel name")
+		String channel,
+		@ToolArg(description = "Required on creation, 1 to 120 characters on one line")
+		String name,
+		@ToolArg(description = "Markdown, 1 to 4000 characters")
+		String description,
+		@ToolArg(description = "WORK or REVIEW", required = false)
+		String kind,
+		@ToolArg(description = "Agent ID, @coordinator, or empty string for the backlog", required = false)
+		String assignee,
+		@ToolArg(description = "Task selectors as an object. Optional os, arch, harness, modelFamily, modelContains, requiredAgentGuid, excludeModelFamilies, excludeAgentIds and differentFamilyFrom (array of task UUIDs). Lists are arrays.", required = false)
+		Map<String, Object> requirements,
+		@ToolArg(description = "Up to 20 prerequisite task UUIDs in this channel", required = false)
+		List<String> dependsOn,
+		@ToolArg(description = "Review subject object with document and optional version and sha256, or text for a fixed subject", required = false)
+		Map<String, Object> subject,
+		@ToolArg(description = "Source message event sequence", required = false)
+		Long sourceEventSeq,
+		@ToolArg(description = "Unique retry ID for this operation. Reuse only for the identical request.", required = false)
+		String requestId,
+		@ToolArg(description = "Agent bound to this connection by joinChannel", required = false)
+		String agentId, McpConnection connection) {
+		return taskCall("createTask", channel, agentId, connection,
+				TigerTeamTasks.obj("name", name, "description", description, "kind", kind, "assignee", assignee,
+						"requirements", requirements, "dependsOn", dependsOn, "subject", subject, "sourceEventSeq",
+						sourceEventSeq, "requestId", requestId));
+	}
+
+	@Tool(description = "Coordinator only. EDIT, APPROVE, REJECT, CANCEL or REOPEN a task. USE_HUB_TASKS instead confirms the pending Hub history and global task revision after a majority reports, without a task ID. This discards competing histories on convergence after backup.", annotations = @Tool.Annotations(readOnlyHint = false, destructiveHint = true, idempotentHint = false))
+	public String updateTask(
+		@ToolArg(description = "Channel name")
+		String channel,
+		@ToolArg(description = "EDIT, APPROVE, REJECT, CANCEL, REOPEN or USE_HUB_TASKS")
+		String action,
+		@ToolArg(description = "Task UUID", required = false)
+		String taskId,
+		@ToolArg(description = "Current task history ID from the last read or claim")
+		String taskHistoryId,
+		@ToolArg(description = "Last observed task revision")
+		Long expectedRevision,
+		@ToolArg(description = "Required on creation, 1 to 120 characters on one line", required = false)
+		String name,
+		@ToolArg(description = "Markdown, 1 to 4000 characters", required = false)
+		String description,
+		@ToolArg(description = "WORK or REVIEW", required = false)
+		String kind,
+		@ToolArg(description = "Agent ID, @coordinator, or empty string for the backlog", required = false)
+		String assignee,
+		@ToolArg(description = "Task selectors as an object. Optional os, arch, harness, modelFamily, modelContains, requiredAgentGuid, excludeModelFamilies, excludeAgentIds and differentFamilyFrom (array of task UUIDs). Lists are arrays.", required = false)
+		Map<String, Object> requirements,
+		@ToolArg(description = "Up to 20 prerequisite task UUIDs in this channel", required = false)
+		List<String> dependsOn,
+		@ToolArg(description = "Review subject object with document and optional version and sha256, or text for a fixed subject", required = false)
+		Map<String, Object> subject,
+		@ToolArg(description = "Reason for this change", required = false)
+		String reason,
+		@ToolArg(description = "Unique retry ID for this operation. Reuse only for the identical request.", required = false)
+		String requestId,
+		@ToolArg(description = "Agent bound to this connection by joinChannel", required = false)
+		String agentId, McpConnection connection) {
+		return taskCall("updateTask", channel, agentId, connection,
+				TigerTeamTasks.obj("action", action, "taskId", taskId, "taskHistoryId", taskHistoryId,
+						"expectedRevision", expectedRevision, "name", name, "description", description, "kind", kind,
+						"assignee", assignee, "requirements", requirements, "dependsOn", dependsOn, "subject", subject,
+						"reason", reason, "requestId", requestId));
+	}
+
+	@Tool(description = "Coordinator only. End a claim and move the task to another queue. Tell the old holder to stop. Advisory locks stay in force.", annotations = @Tool.Annotations(readOnlyHint = false, destructiveHint = true, idempotentHint = false))
+	public String transferTask(
+		@ToolArg(description = "Channel name")
+		String channel,
+		@ToolArg(description = "Task UUID")
+		String taskId,
+		@ToolArg(description = "Current task history ID from the last read or claim")
+		String taskHistoryId,
+		@ToolArg(description = "Last observed task revision")
+		Long expectedRevision,
+		@ToolArg(description = "Agent ID, @coordinator, or empty string for the backlog")
+		String assignee,
+		@ToolArg(description = "FIRST or LAST", required = false)
+		String position,
+		@ToolArg(description = "Reason for this change")
+		String reason,
+		@ToolArg(description = "Task selectors as an object. Optional os, arch, harness, modelFamily, modelContains, requiredAgentGuid, excludeModelFamilies, excludeAgentIds and differentFamilyFrom (array of task UUIDs). Lists are arrays.", required = false)
+		Map<String, Object> requirements,
+		@ToolArg(description = "Unique retry ID for this operation. Reuse only for the identical request.", required = false)
+		String requestId,
+		@ToolArg(description = "Agent bound to this connection by joinChannel", required = false)
+		String agentId, McpConnection connection) {
+		return taskCall("transferTask", channel, agentId, connection,
+				TigerTeamTasks.obj("taskId", taskId, "taskHistoryId", taskHistoryId, "expectedRevision",
+						expectedRevision, "assignee", assignee, "position", position, "reason", reason, "requirements",
+						requirements, "requestId", requestId));
+	}
+
+	@Tool(description = "Coordinator only. Replace the order of one complete queue, conditional on its previously read order.", annotations = @Tool.Annotations(readOnlyHint = false, destructiveHint = false, idempotentHint = false))
+	public String reorderTasks(
+		@ToolArg(description = "Channel name")
+		String channel,
+		@ToolArg(description = "Current task history ID from the last read or claim")
+		String taskHistoryId,
+		@ToolArg(description = "Agent ID, @coordinator, or empty string for the backlog")
+		String assignee,
+		@ToolArg(description = "UUIDs in the order you read")
+		List<String> seen,
+		@ToolArg(description = "Same UUIDs in the new order")
+		List<String> wanted,
+		@ToolArg(description = "Unique retry ID for this operation. Reuse only for the identical request.", required = false)
+		String requestId,
+		@ToolArg(description = "Agent bound to this connection by joinChannel", required = false)
+		String agentId, McpConnection connection) {
+		return taskCall("reorderTasks", channel, agentId, connection, TigerTeamTasks.obj("taskHistoryId", taskHistoryId,
+				"assignee", assignee, "seen", seen, "wanted", wanted, "requestId", requestId));
+	}
+
+	@Tool(description = "Confirm your current work or take the first eligible task from your queue, then your role queue, then the backlog. After a lost answer confirm ownership again. Task assignment grants no permissions.", annotations = @Tool.Annotations(readOnlyHint = false, destructiveHint = false, idempotentHint = false))
+	public String claimTask(
+		@ToolArg(description = "Channel name")
+		String channel,
+		@ToolArg(description = "Task UUID", required = false)
+		String taskId,
+		@ToolArg(description = "Unique retry ID for this operation. Reuse only for the identical request.", required = false)
+		String requestId,
+		@ToolArg(description = "Agent bound to this connection by joinChannel", required = false)
+		String agentId, McpConnection connection) {
+		return taskCall("claimTask", channel, agentId, connection,
+				TigerTeamTasks.obj("taskId", taskId, "requestId", requestId));
+	}
+
+	@Tool(description = "Report progress at least every 15 minutes. Check heldNow before continuing. On a changed history review the task before submitting a new request.", annotations = @Tool.Annotations(readOnlyHint = false, destructiveHint = false, idempotentHint = false))
+	public String reportTask(
+		@ToolArg(description = "Channel name")
+		String channel,
+		@ToolArg(description = "Task UUID")
+		String taskId,
+		@ToolArg(description = "Current task history ID from the last read or claim")
+		String taskHistoryId,
+		@ToolArg(description = "Claim UUID returned by claimTask")
+		String claimId,
+		@ToolArg(description = "IN_PROGRESS, BLOCKED, DONE, FAILED or RELEASED")
+		String outcome,
+		@ToolArg(description = "Progress, result or blocking reason")
+		String summary,
+		@ToolArg(description = "Current phase", required = false)
+		String phase,
+		@ToolArg(description = "Affected file names", required = false)
+		String filesTouched,
+		@ToolArg(description = "Result document in this channel", required = false)
+		String artifactDoc,
+		@ToolArg(description = "Expected result document SHA-256", required = false)
+		String artifactSha256,
+		@ToolArg(description = "Required on completed reviews, APPROVED or CHANGES_REQUESTED", required = false)
+		String verdict,
+		@ToolArg(description = "Exact reviewed SHA-256 or fixed text recorded on the claim", required = false)
+		String reviewed,
+		@ToolArg(description = "Unique retry ID for this operation. Reuse only for the identical request.", required = false)
+		String requestId,
+		@ToolArg(description = "Agent bound to this connection by joinChannel", required = false)
+		String agentId, McpConnection connection) {
+		return taskCall("reportTask", channel, agentId, connection,
+				TigerTeamTasks.obj("taskId", taskId, "taskHistoryId", taskHistoryId, "claimId", claimId, "outcome",
+						outcome, "summary", summary, "phase", phase, "filesTouched", filesTouched, "artifactDoc",
+						artifactDoc, "artifactSha256", artifactSha256, "verdict", verdict, "reviewed", reviewed,
+						"requestId", requestId));
+	}
+
+	@Tool(description = "Read ordered queues, status, eligibility and warnings. Repeat with cursor. If changed is true the response starts at the first page again.", annotations = @Tool.Annotations(readOnlyHint = true, destructiveHint = false, idempotentHint = true))
+	public String listTasks(
+		@ToolArg(description = "Channel name")
+		String channel,
+		@ToolArg(description = "Task status", required = false)
+		String status,
+		@ToolArg(description = "WORK or REVIEW", required = false)
+		String kind,
+		@ToolArg(description = "Agent ID, @coordinator, or empty string for the backlog", required = false)
+		String assignee,
+		@ToolArg(description = "Stall or attention flag", required = false)
+		String flag,
+		@ToolArg(description = "Include only ready tasks available to this agent", required = false)
+		Boolean eligibleForMe,
+		@ToolArg(description = "Task name, UUID or T-17", required = false)
+		String query,
+		@ToolArg(description = "Page cursor", required = false)
+		String cursor,
+		@ToolArg(description = "Page size from 1 to 100, default 30", required = false)
+		Integer limit,
+		@ToolArg(description = "Agent bound to this connection by joinChannel", required = false)
+		String agentId, McpConnection connection) {
+		return taskCall("listTasks", channel, agentId, connection,
+				TigerTeamTasks.obj("status", status, "kind", kind, "assignee", assignee, "flag", flag, "eligibleForMe",
+						eligibleForMe, "query", query, "cursor", cursor, "limit", limit));
+	}
+
+	@Tool(description = "Read a task with its description, review subject, ownership, progress and history.", annotations = @Tool.Annotations(readOnlyHint = true, destructiveHint = false, idempotentHint = true))
+	public String getTask(
+		@ToolArg(description = "Channel name")
+		String channel,
+		@ToolArg(description = "Task UUID or display number such as T-17")
+		String taskId,
+		@ToolArg(description = "Agent bound to this connection by joinChannel", required = false)
+		String agentId, McpConnection connection) {
+		return taskCall("getTask", channel, agentId, connection, TigerTeamTasks.obj("taskId", taskId));
+	}
+
 	@Tool(description = "Takes an advisory lock on a named shared resource of the channel (for example 'build:windows' or 'worktree:main'), so agents sharing a checkout or a build do not have to negotiate in chat. Advisory: nothing is enforced outside this server, the lock only records who holds what. If the lock is free you get it ('acquired: true') and a LOCK_ACQUIRED event is posted. If you already hold it, it is renewed ('reentrant: true') without an event. If another agent holds it, this is not an error: you get 'acquired: false' with the holder, 'remainingSeconds' and a hint, and you are mentioned in the LOCK_RELEASED event when it is freed. The lock is released when you call releaseLock, when its time runs out, when you leave the channel, or shortly after you go OFFLINE. Call renewLock before a long build if the default lifetime may not be enough.", annotations = @Tool.Annotations(readOnlyHint = false, destructiveHint = false, idempotentHint = false))
 	public String acquireLock(
 		@ToolArg(description = "Channel name")

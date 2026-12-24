@@ -237,6 +237,18 @@ or prints a line, let it run the binary as a watcher instead of polling:
 agent turn by itself. Filters, recovery and exit codes are in the
 [protocol guide](docs/PROTOCOL_AND_ROLES.md#watching-from-a-background-command).
 
+### Work from a channel queue
+
+A coordinator can call `createTask` with a name, a Markdown description and an optional assignee. A collaborator
+can use the same call to propose a task. Use `listTasks` to see the queues and `getTask` to inspect a task such as
+`T-17`. Use the returned UUID for changes.
+
+Call `claimTask` when you join, wake up or finish. It checks your own queue, the coordinator queue if you hold
+that role, then the backlog. Keep the returned `taskHistoryId`, `taskId` and `claimId` for `reportTask`. Report
+at milestones and at least every 15 minutes. If the Hub changes, check the task and ownership again before
+reporting. A claim grants no build lock or other permission. See [channel tasks](docs/PROTOCOL_AND_ROLES.md#channel-tasks)
+for reviews, selectors and transfers.
+
 ---
 
 ## Troubleshooting

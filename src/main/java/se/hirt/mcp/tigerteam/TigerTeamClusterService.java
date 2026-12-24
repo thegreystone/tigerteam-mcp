@@ -208,6 +208,9 @@ public class TigerTeamClusterService {
 			if (!"IllegalArgumentException".equals(errorType) || message == null) {
 				return false;
 			}
+			if (message.startsWith(UNKNOWN_RPC_OP_PREFIX)
+					&& isTaskOperation(message.substring(UNKNOWN_RPC_OP_PREFIX.length())))
+				return true;
 			if ((UNKNOWN_RPC_OP_PREFIX + "postThreadedMessage").equals(message)
 					|| (UNKNOWN_RPC_OP_PREFIX + "pollEventsThreaded").equals(message)
 					|| (UNKNOWN_RPC_OP_PREFIX + "removeOfflineAgent").equals(message)) {
@@ -289,7 +292,7 @@ public class TigerTeamClusterService {
 	private String workerLoopHint() {
 		String base = (workerInstructions == null || workerInstructions.isBlank()) ? ""
 				: (workerInstructions.trim() + " ");
-		return base + "Maximum wait: " + config.maxWaitSeconds() + " seconds.";
+		return base + TigerTeamTasks.HINT + " " + "Maximum wait: " + config.maxWaitSeconds() + " seconds.";
 	}
 
 	private volatile String nodeId;
@@ -332,6 +335,9 @@ public class TigerTeamClusterService {
 	private volatile Set<String> previousReachable = Set.of();
 	private final Map<String, ProbeWindow> pendingProbes = new ConcurrentHashMap<>();
 	private final Set<HttpServerResponse> hubStreams = ConcurrentHashMap.newKeySet();
+	private final AtomicBoolean taskSyncPending = new AtomicBoolean();
+	private final Map<String, HubHealth> campaignHealth = new ConcurrentHashMap<>();
+	private final Map<String, AtomicLong> reportCounters = new ConcurrentHashMap<>();
 	private volatile ExecutorService probeExecutor;
 	private volatile ScheduledExecutorService heartbeatScheduler;
 
@@ -612,6 +618,23 @@ public class TigerTeamClusterService {
 		});
 
 		store.setLocalActivitySource(nodeId, eventHub::localActivity);
+		store.taskHub().onSync(() -> {
+			// A new Spoke already gets a full snapshot on attachment.
+			if (!hubStreams.isEmpty())
+				taskSyncPending.set(true);
+		});
+		clusterScheduler.scheduleWithFixedDelay(() -> {
+			if (mode != ClusterMode.HUB || !taskSyncPending.getAndSet(false))
+				return;
+			for (HttpServerResponse response : hubStreams) {
+				try {
+					if (!response.closed())
+						response.write("event: sync\ndata: {}\n\n");
+				} catch (RuntimeException disconnected) {
+					hubStreams.remove(response);
+				}
+			}
+		}, 1, 1, TimeUnit.SECONDS);
 		eventHub.addDisconnectListener(this::onLocalSessionClosed);
 
 		if (config.lanEnabled().orElse(false) && configuredAuthToken().isEmpty()) {
@@ -890,6 +913,7 @@ public class TigerTeamClusterService {
 	void onStop(
 		@Observes
 		ShutdownEvent ev) {
+		store.taskHub().stop();
 		shuttingDown.set(true);
 		synchronized (electionLock) {
 			cancelCampaignRetry();
@@ -1068,7 +1092,8 @@ public class TigerTeamClusterService {
 	private HubHealth readLocalHealth() {
 		return new HubHealth(nodeId, mode, epoch, store.globalLastEventSeq(), localBaseUrl, activeHubUrl,
 				PlatformInfo.localOs(), PlatformInfo.localArch(), store.dataDirPath().toString(), startedAt,
-				store.clusterId(), store.storageInstanceId(), localProtocolVersion, localMinProtocolVersion);
+				store.clusterId(), store.storageInstanceId(), localProtocolVersion, localMinProtocolVersion,
+				store.taskHub().stamp());
 	}
 
 	/** A new Spoke can still be holding a temporary local ID before the first snapshot. */
@@ -1280,6 +1305,7 @@ public class TigerTeamClusterService {
 		Map<String, Object> args = new LinkedHashMap<>();
 		args.put("channel", channel);
 		args.put("agentId", agentId);
+		args.put("supportsTasks", true);
 		args.put("displayName", displayName);
 		args.put("harness", resolvedHarness);
 		args.put("model", resolvedModel);
@@ -1347,7 +1373,7 @@ public class TigerTeamClusterService {
 			List<ChannelMember> members = state.members() == null ? null : state.members().stream()
 					.map(m -> isCallerWithoutGuid(m, caller) ? m.withAgentGuid(guid) : m).toList();
 			state = new ChannelState(state.channel(), stateCaller, members, state.documents(), state.recentEvents(),
-					state.locks(), state.locksAvailable());
+					state.locks(), state.locksAvailable(), state.taskSummary());
 		}
 		return new JoinResult(res.createdChannel(), caller.withAgentGuid(guid), state, res.reconnectToken(),
 				res.workerLoopHint());
@@ -1828,6 +1854,44 @@ public class TigerTeamClusterService {
 	private String legacyHubLockMessage() {
 		return "The active Hub (" + this.activeHubNodeId + ") runs cluster protocol 1, which has no advisory locks."
 				+ " Upgrade that node or let a v2 node become Hub.";
+	}
+
+	private static boolean isTaskOperation(String op) {
+		return op != null && (TigerTeamTasks.TOOLS.contains(op) || op.equals("taskReportSequence"));
+	}
+
+	Map<String, Object> task(String op, String channel, String actor, String token, Map<String, Object> args) {
+		awaitBootstrappedForOperation();
+		if (!TigerTeamTasks.TOOLS.contains(op))
+			throw new IllegalArgumentException("Unknown task operation");
+		Map<String, Object> input = new LinkedHashMap<>(args);
+		if (!op.equals("listTasks") && !op.equals("getTask"))
+			input.putIfAbsent("requestId", UUID.randomUUID().toString());
+		if (op.equals("reportTask")) {
+			String claim = TigerTeamTasks.str(input, "claimId");
+			String key = channel + "/" + actor + "/" + claim;
+			AtomicLong seq = reportCounters.computeIfAbsent(key, k -> {
+				var result = taskRpc("taskReportSequence", channel, actor, token,
+						TigerTeamTasks.obj("taskId", input.get("taskId"), "claimId", claim));
+				return new AtomicLong(TigerTeamTasks.number(result, "last"));
+			});
+			input.put("reportNumber", seq.incrementAndGet());
+		}
+		return taskRpc(op, channel, actor, token, input);
+	}
+
+	private Map<String, Object> taskRpc(
+		String op, String channel, String actor, String token, Map<String, Object> input) {
+		if (mode == ClusterMode.HUB)
+			return store.taskHub().invoke(op, channel, actor, token, input);
+		try {
+			return callHubRpc(op,
+					TigerTeamTasks.obj("channel", channel, "agentId", actor, "agentToken", token, "taskArgs", input),
+					MAP_OBJ_TYPE, ignored -> store.taskHub().invoke(op, channel, actor, token, input));
+		} catch (LegacyHubUnsupportedException old) {
+			throw new IllegalArgumentException(
+					"Tasks are not supported by the active Hub. Upgrade it before using task tools.", old);
+		}
 	}
 
 	private void attachAgentToken(Map<String, Object> args, String channel, String agentId) {
@@ -2316,6 +2380,11 @@ public class TigerTeamClusterService {
 	}
 
 	private void promoteSelfToHubLocked(long newEpoch, Set<String> grantedStores) {
+		promoteSelfToHubLocked(newEpoch, grantedStores, Map.of());
+	}
+
+	private void promoteSelfToHubLocked(
+		long newEpoch, Set<String> grantedStores, Map<String, TigerTeamModel.TaskStamp> taskReports) {
 		if (newEpoch < this.epoch) {
 			throw new IllegalStateException("Refusing to promote local node " + nodeId
 					+ " with superseded candidate epoch " + newEpoch + " below current epoch " + this.epoch);
@@ -2335,6 +2404,7 @@ public class TigerTeamClusterService {
 		this.activeHubUrl = advertisedClusterUrl();
 		store.recordLocalHubLeadership(this.epoch);
 		store.upsertClusterVoter(store.storageInstanceId(), this.nodeId, advertisedClusterUrl());
+		store.taskHub().promote(newEpoch, taskReports);
 		// Lock leases copied from the previous Hub get a full lease from now: this node never saw their renewals.
 		int rebasedLocks = store.rebaseReplicatedLockLeases(System.currentTimeMillis());
 		if (rebasedLocks > 0) {
@@ -2394,6 +2464,7 @@ public class TigerTeamClusterService {
 		this.mode = ClusterMode.SPOKE;
 		awaitingFirstLeader = false;
 		store.stopHubPruning();
+		store.taskHub().stop();
 		store.recordPendingSpokeTransition(this.activeHubEpoch, leaderNodeId, changedLeader && !sameSharedDataDir);
 
 		resetCampaignDelay();
@@ -2546,7 +2617,8 @@ public class TigerTeamClusterService {
 		if (mode == ClusterMode.HUB) {
 			NodeHeartbeatRequest hb = new NodeHeartbeatRequest(nodeId, ClusterMode.HUB, epoch, localBaseUrl,
 					PlatformInfo.localOs(), PlatformInfo.localArch(), active, disconnected, store.storageInstanceId(),
-					advertisedClusterUrl(), localServerVersion(), localProtocolVersion, store.clusterId());
+					advertisedClusterUrl(), localServerVersion(), localProtocolVersion, store.clusterId(),
+					store.taskHub().stamp());
 			store.recordNodeHeartbeat(hb, nowMs, leaseMs);
 			store.expireStaleLeases(nowMs, nodeId);
 			return;
@@ -2562,7 +2634,7 @@ public class TigerTeamClusterService {
 		NodeHeartbeatRequest hb = new NodeHeartbeatRequest(nodeId, ClusterMode.SPOKE, targetEpoch, localBaseUrl,
 				PlatformInfo.localOs(), PlatformInfo.localArch(), active, disconnected, store.storageInstanceId(),
 				advertisedClusterUrl(), localServerVersion(), localProtocolVersion,
-				verifiedReplicaReady ? store.clusterId() : null);
+				verifiedReplicaReady ? store.clusterId() : null, store.taskHub().stamp());
 		try {
 			byte[] payload = mapper.writeValueAsBytes(hb);
 			HttpResponse<String> resp = sendClusterRequest(hubUrl, "POST", "/api/cluster/heartbeat", payload,
@@ -2787,6 +2859,7 @@ public class TigerTeamClusterService {
 		if (health == null || !voter.storageInstanceId().equals(health.storageInstanceId())
 				|| !store.clusterId().equals(health.clusterId()))
 			return null;
+		campaignHealth.put(voter.storageInstanceId(), health);
 		if (!previousReachable.contains(voter.storageInstanceId())) {
 			campaignDelayMs = 2000;
 			nextCampaignMs = 0;
@@ -2829,10 +2902,16 @@ public class TigerTeamClusterService {
 		return window.seen().get();
 	}
 
-	private PeerProof preVote(ClusterVoter peer, VoteRequest proposal, long delayMicros) {
+	private HubHealth preVoteHealth(ClusterVoter peer, VoteRequest proposal) {
 		HubHealth health = healthAsync(peer.clusterUrl(), 700).join();
 		if (health == null || !proposal.clusterId().equals(health.clusterId())
 				|| !peer.storageInstanceId().equals(health.storageInstanceId()) || nodeId.equals(health.nodeId()))
+			return null;
+		return health;
+	}
+
+	private PeerProof preVote(ClusterVoter peer, VoteRequest proposal, long delayMicros, HubHealth health) {
+		if (health == null)
 			return null;
 		long term = health.epoch();
 		try {
@@ -2958,6 +3037,7 @@ public class TigerTeamClusterService {
 	private void runCampaign(boolean coldBoot) throws InterruptedException {
 		if (shuttingDown.get() || mode == ClusterMode.HUB)
 			return;
+		campaignHealth.clear();
 		prepareDiscovery(150, true);
 		HubCandidate hub = findBestReachableLocalOrVoterHub(null, null);
 		if (hub != null) {
@@ -2992,7 +3072,15 @@ public class TigerTeamClusterService {
 		var preference = store.electionPreference(coldBoot, System.currentTimeMillis());
 		long jitterMs = retryRound > 0 ? java.util.concurrent.ThreadLocalRandom.current().nextLong(1001L) : 0;
 		long delayMicros = Math.round((electionDelayMs(preference, index, voters.size()) + jitterMs) * 1000);
-		var replies = parallelBallot(peers, v -> preVote(v, proposal, delayMicros));
+// Collect this round's authenticated peer states before advertising any pre-vote order.
+		var freshHealth = new java.util.HashMap<String, HubHealth>();
+		for (HubHealth h : parallelBallot(peers, v -> preVoteHealth(v, proposal)))
+			freshHealth.put(h.storageInstanceId(), h);
+		campaignHealth.putAll(freshHealth);
+		long announcedDelay = taskBallotDelay(delayMicros, retryRound,
+				hasNewerTasksAtSameTail(proposal, store.taskHub().stamp()));
+		var replies = parallelBallot(peers,
+				v -> preVote(v, proposal, announcedDelay, freshHealth.get(v.storageInstanceId())));
 		Set<String> reachable = replies.stream().map(r -> r.peer().storageInstanceId()).collect(Collectors.toSet());
 		if (!previousReachable.containsAll(reachable))
 			campaignDelayMs = 2000;
@@ -3037,7 +3125,8 @@ public class TigerTeamClusterService {
 		}
 		unreachableRounds = 0;
 		// Stagger after proof collection so a dead store does not determine the start order.
-		TimeUnit.MICROSECONDS.sleep(delayMicros);
+
+		TimeUnit.MICROSECONDS.sleep(announcedDelay);
 		final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(1);
 		// A legacy peer can campaign repeatedly between its initial health
 		// check and the callback. Refresh terms after the stagger. A changed
@@ -3064,7 +3153,8 @@ public class TigerTeamClusterService {
 			}
 		}
 		synchronized (electionLock) {
-			if (!awaitBallotTurn(proposal, leaderEpoch, leader, delayMicros, deadline) || !tryAcquireLocalHubFileLock())
+			if (!awaitBallotTurn(proposal, leaderEpoch, leader, announcedDelay, deadline)
+					|| !tryAcquireLocalHubFileLock())
 				return;
 		}
 		try {
@@ -3072,7 +3162,7 @@ public class TigerTeamClusterService {
 			synchronized (electionLock) {
 				var guard = new TigerTeamStore.CampaignGuard(proposal, generation, voters, this::maySelfVote);
 				while (true) {
-					if (!awaitBallotTurn(proposal, leaderEpoch, leader, delayMicros, deadline)
+					if (!awaitBallotTurn(proposal, leaderEpoch, leader, announcedDelay, deadline)
 							|| !holdsLocalHubFileLock())
 						return;
 					// The post-lock cluster, term, log, generation and voter checks share the vote
@@ -3115,7 +3205,11 @@ public class TigerTeamClusterService {
 					deferCampaign(leaderEpoch, leader);
 					return;
 				}
-				promoteSelfToHubLocked(term, granted);
+				Map<String, TigerTeamModel.TaskStamp> reports = new java.util.HashMap<>();
+				campaignHealth.forEach((id, h) -> reports.put(id, h.taskState()));
+				for (var response : responses)
+					reports.put(response.voterStorageId(), response.taskState());
+				promoteSelfToHubLocked(term, granted, reports);
 			}
 			LeaderAnnouncement ann = new LeaderAnnouncement(ballot.clusterId(), nodeId, own, ballot.candidateUrl(),
 					ballot.candidateEpoch());
@@ -3136,6 +3230,18 @@ public class TigerTeamClusterService {
 					releaseLocalHubFileLock();
 			}
 		}
+	}
+
+	static long taskBallotDelay(long delayMicros, int round, boolean newer) {
+		// Rank 3 can otherwise yield to the stale candidate even while it sleeps.
+		return round == 0 && newer ? Math.max(delayMicros + 500_000L, 600_000L) : delayMicros;
+	}
+
+	private boolean hasNewerTasksAtSameTail(VoteRequest proposal, TigerTeamModel.TaskStamp local) {
+		return campaignHealth.values().stream()
+				.anyMatch(peer -> proposal.clusterId().equals(peer.clusterId())
+						&& peer.globalLastSeq() == proposal.lastLogSeq() && peer.taskState() != null
+						&& TigerTeamTaskReplication.compare(peer.taskState(), local) > 0);
 	}
 
 	boolean maySelfVote() {
@@ -3315,6 +3421,7 @@ public class TigerTeamClusterService {
 				activeHubUrl = "";
 				stopSpokeReplicationStream();
 				store.stopHubPruning();
+				store.taskHub().stop();
 				withdrawLeadershipLocked();
 			}
 			store.refreshKnownVoter(req.candidateStorageId(), req.candidateNodeId(), req.candidateUrl());
@@ -3331,7 +3438,7 @@ public class TigerTeamClusterService {
 
 	private VoteResponse voteReply(boolean granted, boolean reverse, String reason) {
 		return new VoteResponse(granted, Math.max(epoch, store.currentPersistedEpoch()), store.storageInstanceId(),
-				activeHubNodeId, activeHubUrl, reverse, reason);
+				activeHubNodeId, activeHubUrl, reverse, reason, store.taskHub().stamp());
 	}
 
 	private void withdrawLeadershipLocked() {
@@ -3955,6 +4062,11 @@ public class TigerTeamClusterService {
 	 */
 	private Object executeRpcOperation(String op, Map<String, Object> a) {
 		String agentToken = str(a.get("agentToken"));
+		if (isTaskOperation(op)) {
+			String agent = rpcRequiredNonOperatorAgent(a.get("agentId"));
+			Map<String, Object> taskArgs = mapper.convertValue(a.get("taskArgs"), MAP_OBJ_TYPE);
+			return store.taskHub().invoke(op, str(a.get("channel")), agent, agentToken, taskArgs);
+		}
 		return switch (op) {
 		case "listChannels" -> store.listChannels();
 		case "listAgents" -> store.listAgents(str(a.get("channel")), str(a.get("role")), str(a.get("os")),
@@ -3976,7 +4088,7 @@ public class TigerTeamClusterService {
 				bool(a.get("persistentSession"), false), str(a.get("reconnectToken")), str(a.get("proposedTokenHash")),
 				str(a.get("agentVersion")), str(a.get("mcpProtocolVersion")),
 				nonBlankOrEmpty(str(a.get("serverVersion"))), intVal(a.get("protocolVersion"), 1),
-				intVal(a.get("recentEventLimit"), 20));
+				intVal(a.get("recentEventLimit"), 20), bool(a.get("supportsTasks"), false));
 		case "leaveChannel" -> {
 			String ch = str(a.get("channel"));
 			String agent = rpcRequiredNonOperatorAgent(a.get("agentId"));

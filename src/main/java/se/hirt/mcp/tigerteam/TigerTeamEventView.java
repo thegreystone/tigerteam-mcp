@@ -68,7 +68,7 @@ record TigerTeamEventView(boolean includeMessageBodies, Integer maxBodyPreviewCh
 		}
 		events = apply(events);
 		return events == state.recentEvents() ? state : new ChannelState(state.channel(), state.caller(),
-				state.members(), state.documents(), events, state.locks(), state.locksAvailable());
+				state.members(), state.documents(), events, state.locks(), state.locksAvailable(), state.taskSummary());
 	}
 
 	List<ChannelEvent> apply(List<ChannelEvent> events) {

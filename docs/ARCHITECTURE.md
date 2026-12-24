@@ -86,6 +86,31 @@ Before Quarkus starts, `TigerTeamMain` inspects how the process was launched and
 
 ---
 
+### Task history and replication
+
+Tasks, queue positions, per-channel counters, notification state and idempotency records live in
+`channel_tasks`, `channel_task_counters` and `channel_task_requests`. These tables survive a full channel import
+from a server without task support. Only an established Hub removes orphaned task rows. The Hub retains 200 open
+and the latest 200 closed tasks per channel, plus closed tasks that reference or are referenced by open work.
+Replay rows expire after 15 minutes on the Hub.
+
+A newly elected Hub keeps tasks read-only until a voter majority including itself has reported. A legacy voter
+counts as a report. A candidate that sees newer task data at the same event tail gives the other voter a 500 ms
+head start. If a reported (epoch, revision) is newer or tied with a different digest, inspect the conflicting
+stores. Let the fresher store lead or have the coordinator explicitly confirm the local history using
+`updateTask` with `action=USE_HUB_TASKS`, `taskHistoryId` and the global `expectedRevision`. This choice can discard
+the other branch. It does not merge tasks. Establishment assigns a new history ID and rechecks dependencies.
+An established Hub can continue through a partition. Each side can then grant a competing claim.
+
+The task digest covers the stored rows in key order, including the queue positions, flags and replay results.
+Quiet progress reaches Spokes through an `event: sync` frame on the cluster stream, at most once per second.
+Spokes compare task history before using the equal-event-tail shortcut. Missing or pending task data preserves
+the local rows. In one history an older snapshot is ignored. Across histories the last 20 fork points show
+whether local work is already included. An unproven branch or equal revision with a different digest requires
+a verified SQLite copy under `task-backups/`. A fresh isolated-write backup can serve both purposes. On failure,
+local tasks stay intact and later syncs retry. Channel and document replication can continue unless the
+isolated-write rule also requires a backup.
+
 ## 5. Two-Layer Agent & MCP-Instance Liveness Detection
 
 Determining quickly when an agent or MCP server instance is no longer available requires separating **transport connection state** from **LLM turn activity** (since an agent waiting at a user prompt for 20 minutes makes zero tool calls while remaining online):

@@ -137,7 +137,28 @@ public class TigerTeamStore {
 	@org.eclipse.microprofile.config.inject.ConfigProperty(name = "quarkus.application.version", defaultValue = "")
 	String applicationVersion;
 
-	private final Object writeLock = new Object();
+	final Object writeLock = new Object();
+	private final TigerTeamTaskHub taskHub = new TigerTeamTaskHub(this);
+
+	TigerTeamTaskHub taskHub() {
+		return taskHub;
+	}
+
+	long taskPromotionTime() {
+		return taskHub.promoted();
+	}
+
+	record TaskDoc(String document, long version, String sha256, boolean visible) {
+	}
+
+	TaskDoc taskDoc(Connection c, String channel, String name, String actor, ChannelMember viewer) throws SQLException {
+		RawDocRow doc = findRawDoc(c, channel, name);
+		if (doc == null)
+			return null;
+		boolean visible = computeEffectiveAccess(doc, loadAgentOverrides(c, channel, name), actor, viewer).canRead();
+		return new TaskDoc(name, doc.version(), doc.sha256(), visible);
+	}
+
 	private volatile long hubSinceMs = Long.MAX_VALUE;
 	private volatile long lastSweepMs = Long.MAX_VALUE;
 	private volatile String backupError;
@@ -719,7 +740,7 @@ public class TigerTeamStore {
 		}
 	}
 
-	private boolean hasLiveVoterMajority(Connection conn, long nowMs) throws SQLException {
+	boolean hasLiveVoterMajority(Connection conn, long nowMs) throws SQLException {
 		LeaseWindow window = leases;
 		int voters = 0;
 		int live = 0;
@@ -747,7 +768,7 @@ public class TigerTeamStore {
 	// Mark channel, document and lock writes, including eventless RPCs. Routine
 	// lease maintenance and promotion bookkeeping do not need a backup.
 	// The marker commits or rolls back with the mutation and survives step-down.
-	private void commitHubChange(Connection conn) throws SQLException {
+	void commitHubChange(Connection conn) throws SQLException {
 		try (Statement st = conn.createStatement()) {
 			boolean changed;
 			try (ResultSet rs = st.executeQuery("SELECT total_changes()")) {
@@ -761,7 +782,7 @@ public class TigerTeamStore {
 	}
 
 	String backupError() {
-		return backupError;
+		return backupError != null ? backupError : taskHub.issue().isBlank() ? null : taskHub.issue();
 	}
 
 	private static long dataVersion(Connection conn) throws SQLException {
@@ -1092,7 +1113,7 @@ public class TigerTeamStore {
 		}
 	}
 
-	private static List<ClusterVoter> readVoters(Connection conn) throws SQLException {
+	static List<ClusterVoter> readVoters(Connection conn) throws SQLException {
 		List<ClusterVoter> out = new ArrayList<>();
 		try (PreparedStatement ps = conn.prepareStatement("""
 				SELECT storage_instance_id, node_id, cluster_url, updated_at
@@ -1291,7 +1312,7 @@ public class TigerTeamStore {
 		return toDocumentSummary(current, overrides, callerAccess);
 	}
 
-	private Connection openConnection() throws SQLException {
+	Connection openConnection() throws SQLException {
 		Connection conn = JDBC.createConnection(jdbcUrl, new Properties());
 		try (Statement st = conn.createStatement()) {
 			// Set busy_timeout FIRST before journal_mode=WAL so simultaneous multi-JVM startup waits cleanly on WAL creation!
@@ -1429,6 +1450,7 @@ public class TigerTeamStore {
 				ensureColumn(conn, "channel_members", "os", "TEXT NOT NULL DEFAULT ''");
 				ensureColumn(conn, "channel_members", "arch", "TEXT NOT NULL DEFAULT ''");
 				ensureColumn(conn, "channel_members", "session_token_hash", "TEXT NOT NULL DEFAULT ''");
+				ensureColumn(conn, "channel_members", "supports_tasks", "INTEGER NOT NULL DEFAULT 0");
 				ensureColumn(conn, "channel_members", "agent_version", "TEXT NOT NULL DEFAULT ''");
 				ensureColumn(conn, "channel_members", "mcp_protocol_version", "TEXT NOT NULL DEFAULT ''");
 				ensureColumn(conn, "channel_members", "server_version", "TEXT NOT NULL DEFAULT ''");
@@ -1757,6 +1779,12 @@ public class TigerTeamStore {
 			ensureColumn(conn, "cluster_meta", "pending_sync_epoch", "INTEGER NOT NULL DEFAULT 0");
 			ensureColumn(conn, "cluster_meta", "isolated_writes", "INTEGER NOT NULL DEFAULT 0");
 			ensureColumn(conn, "cluster_meta", "voter_generation", "INTEGER NOT NULL DEFAULT 0");
+			ensureColumn(conn, "cluster_meta", "task_epoch", "INTEGER NOT NULL DEFAULT 0");
+			ensureColumn(conn, "cluster_meta", "task_revision", "INTEGER NOT NULL DEFAULT 0");
+			ensureColumn(conn, "cluster_meta", "task_digest", "TEXT NOT NULL DEFAULT ''");
+			ensureColumn(conn, "cluster_meta", "task_history_id", "TEXT NOT NULL DEFAULT ''");
+			ensureColumn(conn, "cluster_meta", "task_ancestors", "TEXT NOT NULL DEFAULT '[]'");
+			TigerTeamTaskReplication.init(conn);
 			ensureColumn(conn, "cluster_meta", "schema_version", "INTEGER NOT NULL DEFAULT 1");
 			ensureColumn(conn, "cluster_meta", "min_reader_schema_version", "INTEGER NOT NULL DEFAULT 1");
 			if (!hadVerifiedLogEpoch) {
@@ -2029,6 +2057,19 @@ public class TigerTeamStore {
 		String rawRequestedRole, boolean createStatusDoc, String initialChannelDescription, String ownerNodeId,
 		boolean persistentSession, String reconnectToken, String proposedTokenHash, String rawAgentVersion,
 		String rawMcpProtocolVersion, String rawServerVersion, int rawProtocolVersion, int recentEventLimit) {
+		return joinChannel(rawChannel, rawAgentId, displayName, rawHarness, rawModel, rawEffort, rawOs, rawArch,
+				worktree, branch, autoWorktree, autoBranch, rawRequestedRole, createStatusDoc,
+				initialChannelDescription, ownerNodeId, persistentSession, reconnectToken, proposedTokenHash,
+				rawAgentVersion, rawMcpProtocolVersion, rawServerVersion, rawProtocolVersion, recentEventLimit, true);
+	}
+
+	public JoinResult joinChannel(
+		String rawChannel, String rawAgentId, String displayName, String rawHarness, String rawModel, String rawEffort,
+		String rawOs, String rawArch, String worktree, String branch, String autoWorktree, String autoBranch,
+		String rawRequestedRole, boolean createStatusDoc, String initialChannelDescription, String ownerNodeId,
+		boolean persistentSession, String reconnectToken, String proposedTokenHash, String rawAgentVersion,
+		String rawMcpProtocolVersion, String rawServerVersion, int rawProtocolVersion, int recentEventLimit,
+		boolean supportsTasks) {
 		String channel = normalizeChannelName(rawChannel);
 		String agentId = validateAgentId(rawAgentId, false);
 		ChannelRole requestedRole = ChannelRole.parse(rawRequestedRole, null);
@@ -2280,6 +2321,13 @@ public class TigerTeamStore {
 						}
 					}
 
+					try (var capability = conn.prepareStatement(
+							"UPDATE channel_members SET supports_tasks=? WHERE channel=? AND agent_id=?")) {
+						capability.setBoolean(1, supportsTasks);
+						capability.setString(2, channel);
+						capability.setString(3, agentId);
+						capability.executeUpdate();
+					}
 					touchChannel(conn, channel, now);
 					if (existing != null) {
 						restoreLocksOfLiveOwnerInTx(conn, channel, agentId, nowMs);
@@ -2347,6 +2395,7 @@ public class TigerTeamStore {
 						}
 					}
 
+					taskHub.reconcile(conn, channel, emitted);
 					member = findMember(conn, channel, agentId);
 					state = buildChannelState(conn, channel, agentId, recentEventLimit);
 					recordProcessedRequestInTx(conn, "joinChannel", channel, agentId, createdChannel ? 1L : 0L, nowMs);
@@ -2380,8 +2429,7 @@ public class TigerTeamStore {
 		}
 	}
 
-	private static String findMemberSessionTokenHash(Connection conn, String channel, String agentId)
-			throws SQLException {
+	static String findMemberSessionTokenHash(Connection conn, String channel, String agentId) throws SQLException {
 		try (PreparedStatement ps = conn.prepareStatement(
 				"SELECT session_token_hash FROM channel_members WHERE channel = ? AND agent_id = ?")) {
 			ps.setString(1, channel);
@@ -2445,6 +2493,7 @@ public class TigerTeamStore {
 							details, List.of(), now);
 					emitted.add(new StoreMutation(ev, false, null));
 					releaseLocksOfOwnerInTx(conn, channel, agentId, "owner-left", now, emitted);
+					taskHub.reconcile(conn, channel, emitted);
 					updated = requireChannelSummary(conn, channel);
 					recordProcessedRequestInTx(conn, "leaveChannel", channel, agentId, ev.seq(),
 							System.currentTimeMillis());
@@ -2511,6 +2560,7 @@ public class TigerTeamStore {
 					result = removeOfflineInTx(conn, channel, target, actor, why, false, expectedGuid,
 							Instant.ofEpochMilli(now).toString(), emitted);
 					recordProcessedRequestInTx(conn, "removeOfflineAgent", channel, requestTarget, result.seq(), now);
+					taskHub.reconcile(conn, channel, emitted);
 					commitHubChange(conn);
 				} catch (Exception e) {
 					conn.rollback();
@@ -2642,6 +2692,7 @@ public class TigerTeamStore {
 					updated = findMember(conn, channel, targetAgentId);
 					recordProcessedRequestInTx(conn, "resetMemberSessionToken", channel, targetAgentId, ev.seq(),
 							System.currentTimeMillis());
+					taskHub.reconcile(conn, channel, emitted);
 					commitHubChange(conn);
 				} catch (Exception e) {
 					conn.rollback();
@@ -2768,6 +2819,7 @@ public class TigerTeamStore {
 							newCoordinatorId, msg, details, mentions, now);
 					emitted.add(new StoreMutation(ev, false, TigerTeamModel.PLAN_DOC));
 
+					taskHub.reconcile(conn, channel, emitted);
 					String viewAs = TigerTeamModel.OPERATOR_ACTOR.equals(actorId) ? newCoordinatorId : actorId;
 					state = buildChannelState(conn, channel, viewAs, 20);
 					recordProcessedRequestInTx(conn, "setCoordinator", channel, newCoordinatorId, ev.seq(),
@@ -3126,6 +3178,7 @@ public class TigerTeamStore {
 					}
 					recordProcessedRequestInTx(conn, "writeDocument", channel, docName, summary.version(),
 							System.currentTimeMillis());
+					taskHub.reconcile(conn, channel, emitted);
 					commitHubChange(conn);
 				} catch (Exception e) {
 					conn.rollback();
@@ -3378,6 +3431,7 @@ public class TigerTeamStore {
 					emitted.add(new StoreMutation(ev, true, docName));
 					recordProcessedRequestInTx(conn, "deleteDocument", channel, docName, ev.seq(),
 							System.currentTimeMillis());
+					taskHub.reconcile(conn, channel, emitted);
 					commitHubChange(conn);
 				} catch (Exception e) {
 					conn.rollback();
@@ -4845,7 +4899,7 @@ public class TigerTeamStore {
 		}
 	}
 
-	private List<ChannelLock> listActiveLocksInTx(
+	List<ChannelLock> listActiveLocksInTx(
 		Connection conn, String channel, String ownerAgentId, String keyPrefix, long nowMs) throws SQLException {
 		List<ChannelLock> out = new ArrayList<>();
 		try (PreparedStatement ps = conn.prepareStatement("SELECT " + LOCK_COLUMNS
@@ -5214,17 +5268,18 @@ public class TigerTeamStore {
 			Collections.reverse(events);
 		}
 		return new ChannelState(summary, caller, members, docs, events,
-				listActiveLocksInTx(conn, channel, null, null, System.currentTimeMillis()), true);
+				listActiveLocksInTx(conn, channel, null, null, System.currentTimeMillis()), true,
+				taskHub.summary(conn, channel, viewerId));
 	}
 
-	private List<ChannelMember> listMembersInternal(Connection conn, String channel) throws SQLException {
+	List<ChannelMember> listMembersInternal(Connection conn, String channel) throws SQLException {
 		List<ChannelMember> out = new ArrayList<>();
 		try (PreparedStatement ps = conn.prepareStatement(
 				"""
 						SELECT channel, agent_id, display_name, role, presence, owner_node_id, harness, model, effort, os, arch,
 						       worktree, branch, status, active_milestone, files_touched, joined_at, last_seen_at,
 						       agent_version, mcp_protocol_version, server_version, protocol_version, last_tool_call_at, waiting_until_ms,
-						       session_token_hash
+						       session_token_hash, supports_tasks
 						FROM channel_members
 						WHERE channel = ?
 						ORDER BY CASE WHEN role = 'COORDINATOR' THEN 0 ELSE 1 END, joined_at ASC, agent_id ASC
@@ -5270,7 +5325,7 @@ public class TigerTeamStore {
 		return out;
 	}
 
-	private ChannelSummary requireChannelSummary(Connection conn, String channel) throws SQLException {
+	ChannelSummary requireChannelSummary(Connection conn, String channel) throws SQLException {
 		ChannelSummary s = findChannelSummary(conn, channel);
 		if (s == null) {
 			throw new IllegalArgumentException("Channel '" + channel + "' does not exist");
@@ -5302,7 +5357,7 @@ public class TigerTeamStore {
 						SELECT channel, agent_id, display_name, role, presence, owner_node_id, harness, model, effort, os, arch,
 						       worktree, branch, status, active_milestone, files_touched, joined_at, last_seen_at,
 						       agent_version, mcp_protocol_version, server_version, protocol_version, last_tool_call_at, waiting_until_ms,
-						       session_token_hash
+						       session_token_hash, supports_tasks
 						FROM channel_members
 						WHERE channel = ? AND agent_id = ?
 						""")) {
@@ -5401,7 +5456,7 @@ public class TigerTeamStore {
 		restoreLocksOfLiveOwnerInTx(conn, channel, agentId, seenMs);
 	}
 
-	private ChannelEvent insertEvent(
+	ChannelEvent insertEvent(
 		Connection conn, String channel, EventType type, String actorId, String targetId, String summary,
 		Map<String, Object> details, List<String> mentions, String now) throws SQLException {
 		String detailsJson = toJson(details != null ? details : Map.of());
@@ -5483,7 +5538,7 @@ public class TigerTeamStore {
 		}
 	}
 
-	private void fireMutations(List<StoreMutation> emitted) {
+	void fireMutations(List<StoreMutation> emitted) {
 		for (StoreMutation m : emitted) {
 			for (Consumer<StoreMutation> listener : listeners) {
 				try {
@@ -5539,7 +5594,8 @@ public class TigerTeamStore {
 				protoVersion >= 2 && presence == AgentPresence.ONLINE && waiting, protoVersion >= 2 ? lastCall : "",
 				// Derived on every read and never stored, so a snapshot from an older Hub cannot erase it.
 				// Only the GUID leaves the store. The hash itself stays here.
-				TigerTeamTlsAndAuth.agentGuidForTokenHash(rs.getString("session_token_hash")));
+				TigerTeamTlsAndAuth.agentGuidForTokenHash(rs.getString("session_token_hash")),
+				rs.getBoolean("supports_tasks"));
 	}
 
 	private static RawDocRow readRawDoc(ResultSet rs) throws SQLException {
@@ -6011,6 +6067,7 @@ public class TigerTeamStore {
 					markMemberOfflineInternal(conn, channel, agentId, expectedOwnerNodeId,
 							nonBlankOr(reason, "MCP session closed"), nowIso, emitted,
 							boundedActivity(lastCall, nowMs));
+					taskHub.reconcile(conn, channel, emitted);
 					commitHubChange(conn);
 				} catch (Exception e) {
 					conn.rollback();
@@ -6120,7 +6177,7 @@ public class TigerTeamStore {
 								    server_version = CASE WHEN ? <> '' THEN ? ELSE server_version END,
 								    protocol_version = ?,
 								    last_tool_call_at = MAX(last_tool_call_at, ?),
-								    waiting_until_ms = ?
+								    waiting_until_ms = ?, supports_tasks = ?
 								WHERE channel = ? AND agent_id = ? AND (owner_node_id = ? OR owner_node_id = '')
 								""")) {
 							for (ChannelAgentRef ref : active) {
@@ -6137,9 +6194,10 @@ public class TigerTeamStore {
 								ps.setString(8,
 										nodeProtoVersion >= 2 ? boundedActivity(ref.lastToolCallAt(), nowMs) : "");
 								ps.setLong(9, nodeProtoVersion >= 2 && ref.waitingForEvents() ? expiresAt : 0L);
-								ps.setString(10, normalizeChannelName(ref.channel()));
-								ps.setString(11, validateAgentId(ref.agentId(), false));
-								ps.setString(12, nodeId);
+								ps.setBoolean(10, req.taskState() != null);
+								ps.setString(11, normalizeChannelName(ref.channel()));
+								ps.setString(12, validateAgentId(ref.agentId(), false));
+								ps.setString(13, nodeId);
 								ps.executeUpdate();
 							}
 						}
@@ -6165,6 +6223,8 @@ public class TigerTeamStore {
 		}
 
 		fireMutations(emitted);
+		if (mode == ClusterMode.SPOKE)
+			taskHub.reported(req.storageInstanceId(), req.taskState());
 	}
 
 	public void markNodeOffline(String rawDeadNodeId, String reason, long nowMs) {
@@ -6347,7 +6407,10 @@ public class TigerTeamStore {
 					// Advisory locks: lapsed leases and locks whose owner is no longer a member.
 					transitions += sweepLocksInTx(conn, nowMs, nowIso, emitted);
 
+					boolean taskChanges = taskHub.sweep(conn, nowMs, emitted, false);
 					conn.commit();
+					if (taskChanges)
+						taskHub.changed();
 				} catch (Exception e) {
 					conn.rollback();
 					throw e;
@@ -6526,7 +6589,7 @@ public class TigerTeamStore {
 						SELECT channel, agent_id, display_name, role, presence, owner_node_id, harness, model, effort, os, arch,
 						       worktree, branch, status, active_milestone, files_touched, joined_at, last_seen_at,
 						       agent_version, mcp_protocol_version, server_version, protocol_version, last_tool_call_at, waiting_until_ms,
-						       session_token_hash
+						       session_token_hash, supports_tasks
 						FROM channel_members
 						WHERE 1 = 1
 						""");
@@ -6562,7 +6625,7 @@ public class TigerTeamStore {
 							m.ownerNodeId(), m.harness(), m.model(), m.effort(), m.os(), m.arch(), m.worktree(),
 							m.branch(), m.status(), m.activeMilestone(), m.filesTouched(), m.joinedAt(), m.lastSeenAt(),
 							m.agentVersion(), m.mcpProtocolVersion(), m.serverVersion(), m.protocolVersion(),
-							m.waitingForEvents(), m.lastToolCallAt(), m.agentGuid()));
+							m.waitingForEvents(), m.lastToolCallAt(), m.agentGuid(), m.supportsTasks()));
 				}
 			}
 			return out;
@@ -6620,7 +6683,7 @@ public class TigerTeamStore {
 				try (PreparedStatement ps = conn.prepareStatement(
 						"""
 								SELECT channel, agent_id, display_name, role, presence, owner_node_id, harness, model, effort, os, arch,
-								       worktree, branch, status, active_milestone, files_touched, joined_at, last_seen_at, session_token_hash,
+								       worktree, branch, status, active_milestone, files_touched, joined_at, last_seen_at, session_token_hash, supports_tasks,
 								       agent_version, mcp_protocol_version, server_version, protocol_version, last_tool_call_at, waiting_until_ms
 								FROM channel_members
 								ORDER BY channel ASC, agent_id ASC
@@ -6704,10 +6767,15 @@ public class TigerTeamStore {
 
 				List<ChannelLock> locks = exportLocksInTx(conn, System.currentTimeMillis());
 
+				var taskData = TigerTeamTaskReplication.export(conn, mapper);
+				var taskState = taskData.state();
 				conn.rollback();
 				return new ClusterSnapshot(hubNodeId, hubEpoch, maxSeq, dataDirPath.toString(), exportedClusterId,
 						exportedStorageId, channels, members, memberTokenHashes, documents, events, voters,
-						processedReqs, localProtocolVersion, localMinProtocolVersion, locks);
+						processedReqs, localProtocolVersion, localMinProtocolVersion, locks, taskData.tasks(),
+						taskData.counters(), taskData.requests(), taskHub.stateName(), taskState.stamp().taskEpoch(),
+						taskState.stamp().taskRevision(), taskState.stamp().taskDigest(), taskState.history(),
+						taskState.ancestors());
 			} catch (Exception e) {
 				conn.rollback();
 				throw e;
@@ -6770,13 +6838,62 @@ public class TigerTeamStore {
 						conn.rollback();
 						return SnapshotImportOutcome.REJECTED_STALE;
 					}
-					boolean backedUp = backup.prepareIfDirty(conn);
-					if (backedUp) {
-						head = readImportHead(conn, snapshot);
-						if (head == null) {
-							conn.rollback();
-							return SnapshotImportOutcome.REJECTED_STALE;
+					boolean backedUp = false;
+					boolean tasksChanged = false;
+					for (int attempt = 0;; attempt++) {
+						if (attempt >= 6)
+							throw new SQLException("Task history changed repeatedly during backup");
+						backedUp = backup.prepareIfDirty(conn);
+						if (backedUp) {
+							head = readImportHead(conn, snapshot);
+							if (head == null) {
+								conn.rollback();
+								return SnapshotImportOutcome.REJECTED_STALE;
+							}
 						}
+						var local = TigerTeamTaskReplication.state(conn, mapper);
+						var action = TigerTeamTaskReplication.decide(snapshot, local,
+								TigerTeamTaskReplication.empty(conn));
+						if (action == TigerTeamTaskReplication.Import.KEEP)
+							break;
+						if (action == TigerTeamTaskReplication.Import.BACKUP && !backedUp) {
+							conn.rollback();
+							conn.setAutoCommit(true);
+							boolean copied = false;
+							String error = "";
+							try {
+								copied = TigerTeamTaskReplication.backup(conn, dataDirPath, local, mapper);
+							} catch (IOException | SQLException | RuntimeException ex) {
+								error = "Task backup failed. Local tasks preserved. " + ex.getMessage();
+							} finally {
+								conn.setAutoCommit(false);
+							}
+							// Lock the writer and re-read both timelines, including TT-8a's independent marker.
+							try (Statement check = conn.createStatement()) {
+								check.executeUpdate("UPDATE cluster_meta SET task_revision=task_revision WHERE id=1");
+								try (ResultSet marker = check
+										.executeQuery("SELECT isolated_writes FROM cluster_meta WHERE id=1")) {
+									if (marker.next() && marker.getInt(1) != 0)
+										continue;
+								}
+							}
+							head = readImportHead(conn, snapshot);
+							if (head == null) {
+								conn.rollback();
+								return SnapshotImportOutcome.REJECTED_STALE;
+							}
+							if (!local.equals(TigerTeamTaskReplication.state(conn, mapper)))
+								continue;
+							if (!error.isEmpty()) {
+								taskHub.importIssue(error);
+								break;
+							}
+							if (!copied)
+								continue;
+						}
+						tasksChanged = TigerTeamTaskReplication.replace(conn, mapper, snapshot, local);
+						taskHub.importIssue("");
+						break;
 					}
 					boolean adoptingExistingClusterIntoEmptyStore = head.adopting();
 					String incomingClusterId = head.incomingClusterId();
@@ -6814,9 +6931,25 @@ public class TigerTeamStore {
 								.equals(lockSignatures(snapshot.locks()));
 						boolean requestsCurrent = processedRequestSignatures(readProcessedRequestsInTx(conn))
 								.equals(processedRequestSignatures(snapshot.processedRequests()));
-						if (locksCurrent && requestsCurrent) {
+						if (locksCurrent && requestsCurrent && !tasksChanged) {
 							conn.rollback();
 						} else {
+							if (tasksChanged && snapshot.members() != null) {
+								try (var p = conn.prepareStatement(
+										"UPDATE channel_members SET active_milestone=?, files_touched=?, last_seen_at=?, status=?,supports_tasks=? WHERE channel=? AND agent_id=?")) {
+									for (var m : snapshot.members()) {
+										p.setString(1, m.activeMilestone());
+										p.setString(2, m.filesTouched());
+										p.setString(3, m.lastSeenAt());
+										p.setString(4, m.status());
+										p.setBoolean(5, m.supportsTasks());
+										p.setString(6, m.channel());
+										p.setString(7, m.agentId());
+										p.addBatch();
+									}
+									p.executeBatch();
+								}
+							}
 							if (!locksCurrent) {
 								importLocksInTx(conn, snapshot);
 							}
@@ -6828,6 +6961,7 @@ public class TigerTeamStore {
 							}
 							conn.commit();
 						}
+						taskHub.imported(snapshot);
 						return SnapshotImportOutcome.ALREADY_CURRENT;
 					}
 
@@ -6898,8 +7032,8 @@ public class TigerTeamStore {
 											channel, agent_id, display_name, role, presence, owner_node_id,
 											persistent_session, lease_expires_ms, harness, model, effort, os, arch,
 											worktree, branch, status, active_milestone, files_touched, joined_at, last_seen_at,
-											session_token_hash, agent_version, mcp_protocol_version, server_version, protocol_version, last_tool_call_at
-										) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+											session_token_hash, agent_version, mcp_protocol_version, server_version, protocol_version, last_tool_call_at, supports_tasks
+										) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 										""")) {
 							ps.setString(1, safeCh);
 							ps.setString(2, safeAgent);
@@ -6928,6 +7062,7 @@ public class TigerTeamStore {
 							ps.setInt(25, TigerTeamModel.normalizeProtocolVersion(m.protocolVersion()));
 							// A wait is local to a live connection. Never revive one from snapshot data.
 							ps.setString(26, boundedActivity(m.lastToolCallAt(), System.currentTimeMillis()));
+							ps.setBoolean(27, m.supportsTasks());
 							ps.executeUpdate();
 						}
 					}
@@ -7124,6 +7259,7 @@ public class TigerTeamStore {
 
 					conn.commit();
 					backup.committed();
+					taskHub.imported(snapshot);
 					return SnapshotImportOutcome.APPLIED;
 				} catch (Exception e) {
 					if (!conn.getAutoCommit())

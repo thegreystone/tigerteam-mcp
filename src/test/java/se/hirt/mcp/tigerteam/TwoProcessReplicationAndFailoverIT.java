@@ -232,6 +232,34 @@ class TwoProcessReplicationAndFailoverIT {
 			assertEquals(TigerTeamTlsAndAuth.agentGuidForToken(geminiReconnectToken), geminiGuid);
 			assertFalse(geminiGuid.isEmpty());
 			assertNotEquals(walkerGuid, geminiGuid);
+			assertTrue(joinOut.path("state").path("taskSummary").has("counts"));
+			String taskSession = initializeMcpHttpSession(spokeALoopbackUrl);
+			JsonNode runner = callMcpTool(spokeALoopbackUrl, taskSession, 2, "joinChannel",
+					Map.of("channel", "live-failover", "agentId", "runner", "model", "GPT-5.5", "harness", "codex"));
+			JsonNode work = callMcpTool(hubLoopbackUrl, hubMcpSession, 31, "createTask",
+					Map.of("channel", "live-failover", "name", "exercise tasks", "description",
+							"Check the replicated task state", "assignee", "runner", "requirements",
+							Map.of("modelFamily", "gpt"), "requestId", "integration-create"));
+			String taskId = work.path("taskId").asString();
+			JsonNode liveClaim = callMcpTool(spokeALoopbackUrl, taskSession, 32, "claimTask",
+					Map.of("channel", "live-failover", "taskId", taskId));
+			assertTrue(liveClaim.path("claimed").asBoolean(), liveClaim.toString());
+			JsonNode beforeProgress = signedLoopbackGetJson(hubLoopbackUrl, "/api/cluster/health");
+			JsonNode quiet = callMcpTool(spokeALoopbackUrl, taskSession, 33, "reportTask",
+					Map.of("channel", "live-failover", "taskId", taskId, "outcome", "IN_PROGRESS", "summary",
+							"quiet on the wire", "claimId", liveClaim.path("claimId").asString(), "taskHistoryId",
+							liveClaim.path("taskHistoryId").asString(), "phase", "test", "filesTouched", "Task.java"));
+			assertTrue(quiet.path("accepted").asBoolean(), quiet.toString());
+			assertEquals(beforeProgress.path("globalLastSeq").asLong(),
+					signedLoopbackGetJson(hubLoopbackUrl, "/api/cluster/health").path("globalLastSeq").asLong());
+			awaitCondition("Quiet sync at unchanged event tail", Duration.ofSeconds(8), () -> {
+				for (String url : List.of(spokeALoopbackUrl, spokeBLoopbackUrl)) {
+					if (!quiet.path("taskDigest").asString().equals(signedLoopbackGetJson(url, "/api/cluster/health")
+							.path("taskState").path("taskDigest").asString()))
+						return null;
+				}
+				return Boolean.TRUE;
+			});
 
 			callMcpTool(hubLoopbackUrl, hubMcpSession, 3, "postMessage",
 					Map.of("channel", "live-failover", "body", "Intermediate message before final check"));
@@ -369,6 +397,24 @@ class TwoProcessReplicationAndFailoverIT {
 			assertEquals(geminiGuid, rejoinB.path("member").path("agentGuid").asString());
 			assertEquals(geminiGuid, rejoinA.path("state").path("caller").path("agentGuid").asString());
 			assertEquals(geminiGuid, rejoinB.path("state").path("caller").path("agentGuid").asString());
+			JsonNode survivorTask = callMcpTool(spokeBLoopbackUrl, sessionB, 35, "getTask",
+					Map.of("channel", "live-failover", "taskId", taskId));
+			assertEquals("IN_PROGRESS", survivorTask.path("task").path("status").asString());
+			assertFalse(
+					survivorTask.path("taskHistoryId").asString().equals(liveClaim.path("taskHistoryId").asString()));
+			JsonNode stale = callMcpTool(spokeALoopbackUrl, taskSession, 36, "reportTask",
+					Map.of("channel", "live-failover", "taskId", taskId, "outcome", "DONE", "summary", "stale",
+							"claimId", liveClaim.path("claimId").asString(), "taskHistoryId",
+							liveClaim.path("taskHistoryId").asString()));
+			assertTrue(stale.path("conflict").asBoolean(), stale.toString());
+			JsonNode confirmed = callMcpTool(spokeALoopbackUrl, taskSession, 37, "claimTask",
+					Map.of("channel", "live-failover", "taskId", taskId));
+			assertTrue(confirmed.path("reentrant").asBoolean());
+			JsonNode done = callMcpTool(spokeALoopbackUrl, taskSession, 38, "reportTask",
+					Map.of("channel", "live-failover", "taskId", taskId, "outcome", "DONE", "summary", "confirmed",
+							"claimId", confirmed.path("claimId").asString(), "taskHistoryId",
+							confirmed.path("taskHistoryId").asString()));
+			assertTrue(done.path("accepted").asBoolean(), done.toString());
 
 			JsonNode conflictWriteA = callMcpToolRaw(spokeALoopbackUrl, sessionA, 13, "writeDocument",
 					Map.of("channel", "live-failover", "docName", "PLAN.md", "content", "# Plan A (from node A)\n",
@@ -437,8 +483,13 @@ class TwoProcessReplicationAndFailoverIT {
 					"HUB".equals(failoverRoles[0]) ? spokeBLoopbackUrl : spokeALoopbackUrl,
 					"HUB".equals(failoverRoles[0]) ? sessionB : sessionA, 22, "listAgents",
 					Map.of("channel", "live-failover"));
-			assertEquals(1, agentsViaSpoke.get("count").asInt());
-			JsonNode liveAgent = agentsViaSpoke.get("agents").get(0);
+			assertEquals(2, agentsViaSpoke.get("count").asInt());
+			Map<String, JsonNode> membersAfterFailover = new java.util.HashMap<>();
+			for (JsonNode agent : agentsViaSpoke.get("agents"))
+				membersAfterFailover.put(agent.get("agentId").asString(), agent);
+			assertEquals(runner.path("member").path("agentGuid").asString(),
+					membersAfterFailover.get("runner").path("agentGuid").asString());
+			JsonNode liveAgent = membersAfterFailover.get("gemini");
 			assertEquals("1.0", liveAgent.get("agentVersion").asString());
 			assertEquals("2025-06-18", liveAgent.get("mcpProtocolVersion").asString());
 			assertFalse(liveAgent.get("serverVersion").asString().isBlank());

@@ -2526,6 +2526,7 @@ class TigerTeamMdnsAndFailoverTest {
 	private TestClusterNode openStoreOnly(Path dataDir) throws Exception {
 		TigerTeamConfig cfg = buildNodeConfig(dataDir, null, null, false);
 		TigerTeamStore s = new TigerTeamStore();
+		s.mapper = mapper;
 		s.config = cfg;
 		s.applicationVersion = "0.1.0-SNAPSHOT";
 		s.init();
@@ -2571,6 +2572,7 @@ class TigerTeamMdnsAndFailoverTest {
 		TigerTeamConfig cfg = buildNodeConfig(dataDir, optionalHubUrl, authToken, peerElectionRpcEnabled, lan, lanPort,
 				advertisedHost);
 		TigerTeamStore nodeStore = new TigerTeamStore();
+		nodeStore.mapper = mapper;
 		nodeStore.config = cfg;
 		nodeStore.applicationVersion = "0.1.0-SNAPSHOT";
 		nodeStore.init();

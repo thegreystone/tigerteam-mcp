@@ -1,0 +1,378 @@
+/*
+ * Copyright (C) 2026 Marcus Hirt
+ *
+ * This software is free:
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions
+ * are met:
+ *
+ * 1. Redistributions of source code must retain the above copyright
+ *    notice, this list of conditions and the following disclaimer.
+ * 2. Redistributions in binary form must reproduce the above copyright
+ *    notice, this list of conditions and the following disclaimer in the
+ *    documentation and/or other materials provided with the distribution.
+ * 3. The name of the author may not be used to endorse or promote products
+ *    derived from this software without specific prior written permission.
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE AUTHOR ``AS IS'' AND ANY EXPRESSED OR
+ * IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES
+ * OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED.
+ * IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY DIRECT, INDIRECT,
+ * INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT
+ * NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+ * DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+ * THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+ * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF
+ * THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ */
+package se.hirt.mcp.tigerteam;
+
+import java.nio.charset.StandardCharsets;
+import java.sql.Connection;
+import java.sql.SQLException;
+import java.sql.Statement;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+
+import se.hirt.mcp.tigerteam.TigerTeamModel.TaskStamp;
+import se.hirt.mcp.tigerteam.TigerTeamStore.StoreMutation;
+import se.hirt.mcp.tigerteam.TigerTeamTaskReplication.State;
+import static se.hirt.mcp.tigerteam.TigerTeamTasks.obj;
+import static se.hirt.mcp.tigerteam.TigerTeamTasks.str;
+
+/** Lifecycle of the writable task history. Establishment is local to a single Hub term. */
+final class TigerTeamTaskHub {
+	private final TigerTeamStore store;
+	private final Map<String, TaskStamp> reports = new HashMap<>();
+	private volatile boolean established;
+	private volatile String replicaState = "PENDING";
+
+	void imported(TigerTeamModel.ClusterSnapshot snapshot) {
+		replicaState = "ESTABLISHED".equals(snapshot.tasksState()) && snapshot.tasks() != null && issue.isEmpty()
+				? "ESTABLISHED" : "PENDING";
+	}
+
+	private volatile long epoch, promoted;
+	private volatile String issue = "";
+	private volatile Runnable signal = () -> {
+	};
+	private int reported, quorum;
+	private Map<String, Object> conflicts = Map.of();
+
+	TigerTeamTaskHub(TigerTeamStore store) {
+		this.store = store;
+	}
+
+	long promoted() {
+		return promoted;
+	}
+
+	void changed() {
+		signal.run();
+	}
+
+	void onSync(Runnable callback) {
+		signal = callback;
+	}
+
+	boolean established() {
+		return established && epoch > 0;
+	}
+
+	String stateName() {
+		return established() ? "ESTABLISHED" : "PENDING";
+	}
+
+	String issue() {
+		return issue;
+	}
+
+	void importIssue(String error) {
+		issue = error;
+	}
+
+	TaskStamp stamp() {
+		try (var c = store.openConnection()) {
+			return TigerTeamTaskReplication.stamp(c);
+		} catch (SQLException e) {
+			throw new IllegalStateException("Cannot read task history", e);
+		}
+	}
+
+	void stop() {
+		synchronized (store.writeLock) {
+			epoch = 0;
+			replicaState = "PENDING";
+			established = false;
+			reports.clear();
+			conflicts = Map.of();
+			reported = 0;
+			quorum = 0;
+		}
+	}
+
+	void promote(long newEpoch, Map<String, TaskStamp> votes) {
+		List<StoreMutation> ready;
+		synchronized (store.writeLock) {
+			stop();
+			epoch = newEpoch;
+			promoted = System.currentTimeMillis();
+			reports.putAll(votes);
+			ready = consider();
+		}
+		publish(ready);
+	}
+
+	void reported(String storage, TaskStamp state) {
+		if (established || epoch == 0 || storage == null || storage.isBlank())
+			return;
+		List<StoreMutation> ready;
+		synchronized (store.writeLock) {
+			if (established || epoch == 0)
+				return;
+			reports.put(storage, state);
+			ready = consider();
+		}
+		publish(ready);
+	}
+
+	private void assess(Connection c) throws SQLException {
+		var voters = TigerTeamStore.readVoters(c);
+		quorum = voters.size() / 2 + 1;
+		reported = 0;
+		var ours = TigerTeamTaskReplication.stamp(c);
+		Map<String, Object> ahead = new LinkedHashMap<>();
+		for (var v : voters) {
+			String id = v.storageInstanceId();
+			if (id.equals(store.storageInstanceId())) {
+				reported++;
+				continue;
+			}
+			if (!reports.containsKey(id))
+				continue;
+			reported++;
+			var theirs = reports.get(id);
+			if (TigerTeamTaskReplication.conflict(theirs, ours))
+				ahead.put(id, obj("node", v.nodeId(), "local", ours, "reported", theirs));
+		}
+		conflicts = ahead;
+	}
+
+	private List<StoreMutation> consider() {
+		List<StoreMutation> events = new ArrayList<>();
+		try (var c = store.openConnection()) {
+			c.setAutoCommit(false);
+			try {
+				assess(c);
+				if (reported < quorum || !conflicts.isEmpty()) {
+					c.rollback();
+					return null;
+				}
+				establish(c, events);
+				store.commitHubChange(c);
+				established = true;
+				issue = "";
+			} catch (Exception failure) {
+				c.rollback();
+				throw failure;
+			}
+		} catch (Exception failure) {
+			issue = "Cannot establish task history. " + failure.getMessage();
+			return null;
+		}
+		return events;
+	}
+
+	private void publish(List<StoreMutation> events) {
+		if (events == null)
+			return;
+		store.fireMutations(events);
+		signal.run();
+	}
+
+	private void establish(Connection c, List<StoreMutation> events) throws SQLException {
+		sweep(c, System.currentTimeMillis(), events, true);
+		TigerTeamTaskReplication.advance(c, store.mapper, epoch, true);
+	}
+
+	private Map<String, Object> status(State state) {
+		Map<String, Object> status = new LinkedHashMap<>(state.fields());
+		status.putAll(obj("tasksState", epoch == 0 ? replicaState : stateName(), "readOnly", !established(), "reported",
+				reported, "quorum", quorum, "conflicts", conflicts, "taskError", issue));
+		return status;
+	}
+
+	Map<String, Object> summary(Connection c, String channel, String actor) throws SQLException {
+		var out = status(TigerTeamTaskReplication.state(c, store.mapper));
+		if (actor != null && !actor.isBlank()) {
+			var engine = new TigerTeamTasks(store, c, channel, actor, System.currentTimeMillis(), new ArrayList<>());
+			out.putAll(engine.summary());
+		}
+		return out;
+	}
+
+	void reconcile(Connection c, String channel, List<StoreMutation> events) throws SQLException {
+		if (!established())
+			return;
+		var engine = new TigerTeamTasks(store, c, channel, "system", System.currentTimeMillis(), events);
+		engine.reconcile();
+		if (engine.flush())
+			TigerTeamTaskReplication.advance(c, store.mapper, epoch, false);
+	}
+
+	boolean sweep(Connection c, long now, List<StoreMutation> events, boolean establishing) throws SQLException {
+		if (!establishing && !established())
+			return false;
+		boolean changed = false;
+		List<String> names = new ArrayList<>();
+		try (Statement s = c.createStatement()) {
+			for (String table : List.of("channel_tasks", "channel_task_requests", "channel_task_counters"))
+				changed |= s.executeUpdate(
+						"DELETE FROM " + table + " WHERE channel NOT IN (SELECT name FROM channels)") != 0;
+			try (var p = c
+					.prepareStatement("DELETE FROM channel_task_requests WHERE json_extract(payload,'$.time')<=?")) {
+				p.setLong(1, now - 900000L);
+				changed |= p.executeUpdate() != 0;
+			}
+			try (var r = s.executeQuery("SELECT DISTINCT channel FROM channel_tasks")) {
+				while (r.next())
+					names.add(r.getString(1));
+			}
+		}
+		for (String channel : names) {
+			var engine = new TigerTeamTasks(store, c, channel, "system", now, events);
+			engine.reconcile();
+			changed |= engine.flush();
+		}
+		if (changed && !establishing)
+			TigerTeamTaskReplication.advance(c, store.mapper, epoch, false);
+		return changed;
+	}
+
+	Map<String, Object> invoke(String op, String rawChannel, String rawActor, String token, Map<String, Object> args) {
+		return execute(op, rawChannel, TigerTeamStore.validateAgentId(rawActor, false), token, args);
+	}
+
+	// Only for the authenticated local operator adapter. Cluster RPC cannot select this path.
+	Map<String, Object> operator(String op, String channel, Map<String, Object> args) {
+		var request = new LinkedHashMap<>(args);
+		if (!isRead(op))
+			request.putIfAbsent("requestId", java.util.UUID.randomUUID().toString());
+		return execute(op, channel, TigerTeamModel.OPERATOR_ACTOR, null, request);
+	}
+
+	private static boolean isRead(String op) {
+		return op.equals("getTask") || op.equals("listTasks") || op.equals("previewTask");
+	}
+
+// An authenticated task call also proves support after a legacy Hub omitted the capability.
+	private boolean recordSupport(Connection c, String channel, String actor) throws SQLException {
+		try (var p = c.prepareStatement(
+				"UPDATE channel_members SET supports_tasks=1 WHERE channel=? AND agent_id=? AND supports_tasks=0")) {
+			p.setString(1, channel);
+			p.setString(2, actor);
+			return p.executeUpdate() != 0;
+		}
+	}
+
+	private Map<String, Object> execute(
+		String op, String rawChannel, String actor, String token, Map<String, Object> a) {
+		String channel = TigerTeamStore.normalizeChannelName(rawChannel);
+		List<StoreMutation> events = new ArrayList<>();
+		Map<String, Object> result;
+		boolean mutated = false;
+		synchronized (store.writeLock) {
+			boolean operator = actor.equals(TigerTeamModel.OPERATOR_ACTOR);
+			boolean read = isRead(op);
+			if (epoch == 0 && !(operator && read))
+				throw new IllegalStateException("Task changes and agent calls require the active Hub");
+			try (var c = store.openConnection()) {
+				c.setAutoCommit(false);
+				try {
+					store.requireChannelSummary(c, channel);
+					if (!actor.equals(TigerTeamModel.OPERATOR_ACTOR)) {
+						String expected = TigerTeamStore.findMemberSessionTokenHash(c, channel, actor);
+						if (expected == null || expected.isBlank() || token == null || token.isBlank()
+								|| !TigerTeamTlsAndAuth.constantTimeEquals(expected,
+										TigerTeamTlsAndAuth.sha256Hex(token.trim().getBytes(StandardCharsets.UTF_8))))
+							throw new SecurityException("Join or reconnect to the channel first");
+					}
+					boolean refreshed = !operator && recordSupport(c, channel, actor);
+					var engine = new TigerTeamTasks(store, c, channel, actor, System.currentTimeMillis(), events);
+					if (op.equals("taskReportSequence")) {
+						long counter = engine.lastReport(str(a, "taskId"), str(a, "claimId"));
+						c.commit();
+						return obj("last", counter);
+					}
+					engine.checkRole(op);
+
+					if (!read) {
+						var prior = engine.replay(op, a);
+						if (prior != null) {
+							c.commit();
+							prior.put("currentState", status(TigerTeamTaskReplication.state(c, store.mapper)));
+							return prior;
+						}
+					}
+					State before = TigerTeamTaskReplication.state(c, store.mapper);
+					boolean resolve = op.equals("updateTask") && "USE_HUB_TASKS".equals(str(a, "action"));
+					if (resolve) {
+						assess(c);
+						if (established || reported < quorum || conflicts.isEmpty() || !a.containsKey("taskHistoryId")
+								|| !before.history().equals(str(a, "taskHistoryId"))
+								|| TigerTeamTasks.number(a, "expectedRevision") != before.stamp().taskRevision())
+							throw new IllegalArgumentException(
+									"Confirm the pending Hub's current task history and revision after a majority reports");
+						establish(c, events);
+						engine = new TigerTeamTasks(store, c, channel, actor, System.currentTimeMillis(), events);
+						engine.event("USE_HUB_TASKS", "", "Coordinator or operator chose this Hub's tasks",
+								List.of("coordinator"));
+						result = obj("accepted", true, "taskHistoryId",
+								TigerTeamTaskReplication.state(c, store.mapper).history());
+					} else
+						result = engine.execute(op, a, before, established());
+					if (epoch != 0 && !store.hasLiveVoterMajority(c, System.currentTimeMillis()))
+						result.put("majorityWarning", "No majority. A competing Hub may have another task history.");
+// The digest includes replay records. Attach volatile cluster metadata only after saving the operation result.
+					if (!read && !Boolean.TRUE.equals(result.get("conflict")) && (resolve || engine.flush()
+							|| Boolean.TRUE.equals(result.get("claimed")) || op.equals("reorderTasks"))) {
+						engine.remember(op, a, result);
+						TigerTeamTaskReplication.advance(c, store.mapper, epoch, false);
+						mutated = true;
+					}
+					var current = TigerTeamTaskReplication.state(c, store.mapper);
+					result.putAll(status(current));
+
+					if (mutated) {
+						store.commitHubChange(c);
+						if (resolve) {
+							established = true;
+							issue = "";
+							conflicts = Map.of();
+							result.putAll(status(current));
+						}
+					} else {
+						if (refreshed && (read || !result.containsKey("conflict")))
+							c.commit();
+						else
+							c.rollback();
+						events.clear();
+					}
+				} catch (Exception e) {
+					c.rollback();
+					throw e;
+				}
+			} catch (SQLException e) {
+				throw new IllegalStateException("Task operation failed", e);
+			}
+		}
+		store.fireMutations(events);
+		if (events.isEmpty() && mutated)
+			signal.run();
+		return result;
+	}
+}

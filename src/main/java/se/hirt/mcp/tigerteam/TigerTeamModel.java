@@ -249,7 +249,19 @@ public final class TigerTeamModel {
 			AgentPresence presence, String ownerNodeId, String harness, String model, String effort, String os,
 			String arch, String worktree, String branch, String status, String activeMilestone, String filesTouched,
 			String joinedAt, String lastSeenAt, String agentVersion, String mcpProtocolVersion, String serverVersion,
-			int protocolVersion, Boolean waitingForEvents, String lastToolCallAt, String agentGuid) {
+			int protocolVersion, Boolean waitingForEvents, String lastToolCallAt, String agentGuid,
+			Boolean supportsTasks) {
+		public ChannelMember(String channel, String agentId, String displayName, ChannelRole role,
+				AgentPresence presence, String ownerNodeId, String harness, String model, String effort, String os,
+				String arch, String worktree, String branch, String status, String activeMilestone, String filesTouched,
+				String joinedAt, String lastSeenAt, String agentVersion, String mcpProtocolVersion,
+				String serverVersion, int protocolVersion, Boolean waitingForEvents, String lastToolCallAt,
+				String agentGuid) {
+			this(channel, agentId, displayName, role, presence, ownerNodeId, harness, model, effort, os, arch, worktree,
+					branch, status, activeMilestone, filesTouched, joinedAt, lastSeenAt, agentVersion,
+					mcpProtocolVersion, serverVersion, protocolVersion, waitingForEvents, lastToolCallAt, agentGuid,
+					false);
+		}
 
 		public ChannelMember(String channel, String agentId, String displayName, ChannelRole role,
 				AgentPresence presence, String ownerNodeId, String harness, String model, String effort, String os,
@@ -272,6 +284,7 @@ public final class TigerTeamModel {
 		}
 
 		public ChannelMember {
+			supportsTasks = Boolean.TRUE.equals(supportsTasks);
 			waitingForEvents = Boolean.TRUE.equals(waitingForEvents);
 			lastToolCallAt = lastToolCallAt == null ? "" : lastToolCallAt;
 			// Absent when an older node built the member: the session GUID is then unknown, not missing.
@@ -296,7 +309,7 @@ public final class TigerTeamModel {
 			return new ChannelMember(channel, agentId, displayName, role, presence, ownerNodeId, harness, model, effort,
 					os, arch, worktree, branch, status, activeMilestone, filesTouched, joinedAt, lastSeenAt,
 					agentVersion, mcpProtocolVersion, serverVersion, protocolVersion, waitingForEvents, lastToolCallAt,
-					guid);
+					guid, supportsTasks);
 		}
 	}
 
@@ -305,7 +318,19 @@ public final class TigerTeamModel {
 			AgentPresence presence, String ownerNodeId, String harness, String model, String effort, String os,
 			String arch, String worktree, String branch, String status, String activeMilestone, String filesTouched,
 			String joinedAt, String lastSeenAt, String agentVersion, String mcpProtocolVersion, String serverVersion,
-			int protocolVersion, Boolean waitingForEvents, String lastToolCallAt, String agentGuid) {
+			int protocolVersion, Boolean waitingForEvents, String lastToolCallAt, String agentGuid,
+			Boolean supportsTasks) {
+		public AgentInfo(String channel, String agentId, String displayName, ChannelRole role, AgentPresence presence,
+				String ownerNodeId, String harness, String model, String effort, String os, String arch,
+				String worktree, String branch, String status, String activeMilestone, String filesTouched,
+				String joinedAt, String lastSeenAt, String agentVersion, String mcpProtocolVersion,
+				String serverVersion, int protocolVersion, Boolean waitingForEvents, String lastToolCallAt,
+				String agentGuid) {
+			this(channel, agentId, displayName, role, presence, ownerNodeId, harness, model, effort, os, arch, worktree,
+					branch, status, activeMilestone, filesTouched, joinedAt, lastSeenAt, agentVersion,
+					mcpProtocolVersion, serverVersion, protocolVersion, waitingForEvents, lastToolCallAt, agentGuid,
+					false);
+		}
 
 		public AgentInfo(String channel, String agentId, String displayName, ChannelRole role, AgentPresence presence,
 				String ownerNodeId, String harness, String model, String effort, String os, String arch,
@@ -328,6 +353,7 @@ public final class TigerTeamModel {
 		}
 
 		public AgentInfo {
+			supportsTasks = Boolean.TRUE.equals(supportsTasks);
 			waitingForEvents = Boolean.TRUE.equals(waitingForEvents);
 			lastToolCallAt = lastToolCallAt == null ? "" : lastToolCallAt;
 			// Absent when an older node built the entry: the session GUID is then unknown, not missing.
@@ -381,7 +407,15 @@ public final class TigerTeamModel {
 	@RegisterForReflection
 	public record NodeHeartbeatRequest(String nodeId, ClusterMode mode, long epoch, String baseUrl, String os,
 			String arch, List<ChannelAgentRef> activeAgents, List<ChannelAgentRef> disconnectedAgents,
-			String storageInstanceId, String clusterUrl, String serverVersion, int protocolVersion, String clusterId) {
+			String storageInstanceId, String clusterUrl, String serverVersion, int protocolVersion, String clusterId,
+			TaskStamp taskState) {
+		public NodeHeartbeatRequest(String nodeId, ClusterMode mode, long epoch, String baseUrl, String os, String arch,
+				List<ChannelAgentRef> activeAgents, List<ChannelAgentRef> disconnectedAgents, String storageInstanceId,
+				String clusterUrl, String serverVersion, int protocolVersion, String clusterId) {
+			this(nodeId, mode, epoch, baseUrl, os, arch, activeAgents, disconnectedAgents, storageInstanceId,
+					clusterUrl, serverVersion, protocolVersion, clusterId, null);
+		}
+
 		public NodeHeartbeatRequest(String nodeId, ClusterMode mode, long epoch, String baseUrl, String os, String arch,
 				List<ChannelAgentRef> activeAgents, List<ChannelAgentRef> disconnectedAgents, String storageInstanceId,
 				String clusterUrl, String serverVersion, int protocolVersion) {
@@ -425,7 +459,12 @@ public final class TigerTeamModel {
 
 	@RegisterForReflection
 	public record VoteResponse(boolean granted, long term, String voterStorageId, String activeHubNodeId,
-			String activeHubUrl, Boolean reverseVerified, String denyReason) {
+			String activeHubUrl, Boolean reverseVerified, String denyReason, TaskStamp taskState) {
+		public VoteResponse(boolean granted, long term, String voterStorageId, String activeHubNodeId,
+				String activeHubUrl, Boolean reverseVerified, String denyReason) {
+			this(granted, term, voterStorageId, activeHubNodeId, activeHubUrl, reverseVerified, denyReason, null);
+		}
+
 		public VoteResponse {
 			denyReason = denyReason == null ? "" : denyReason;
 		}
@@ -611,9 +650,15 @@ public final class TigerTeamModel {
 	@RegisterForReflection
 	public record ChannelState(ChannelSummary channel, ChannelMember caller, List<ChannelMember> members,
 			List<DocumentSummary> documents, List<ChannelEvent> recentEvents, List<ChannelLock> locks,
-			Boolean locksAvailable) {
+			Boolean locksAvailable, Map<String, Object> taskSummary) {
+		public ChannelState(ChannelSummary channel, ChannelMember caller, List<ChannelMember> members,
+				List<DocumentSummary> documents, List<ChannelEvent> recentEvents, List<ChannelLock> locks,
+				Boolean locksAvailable) {
+			this(channel, caller, members, documents, recentEvents, locks, locksAvailable, Map.of());
+		}
 
 		public ChannelState {
+			taskSummary = taskSummary == null ? Map.of() : taskSummary;
 			locks = locks == null ? List.of() : List.copyOf(locks);
 			// Absent when a protocol 1 Hub built the state: that Hub has no locks, so say so.
 			locksAvailable = Boolean.TRUE.equals(locksAvailable);
@@ -655,7 +700,13 @@ public final class TigerTeamModel {
 	@RegisterForReflection
 	public record HubHealth(String nodeId, ClusterMode mode, long epoch, long globalLastSeq, String localUrl,
 			String activeHubUrl, String os, String arch, String dataDir, String startedAt, String clusterId,
-			String storageInstanceId, int protocolVersion, int minProtocolVersion) {
+			String storageInstanceId, int protocolVersion, int minProtocolVersion, TaskStamp taskState) {
+		public HubHealth(String nodeId, ClusterMode mode, long epoch, long globalLastSeq, String localUrl,
+				String activeHubUrl, String os, String arch, String dataDir, String startedAt, String clusterId,
+				String storageInstanceId, int protocolVersion, int minProtocolVersion) {
+			this(nodeId, mode, epoch, globalLastSeq, localUrl, activeHubUrl, os, arch, dataDir, startedAt, clusterId,
+					storageInstanceId, protocolVersion, minProtocolVersion, null);
+		}
 
 		public HubHealth {
 			protocolVersion = normalizeProtocolVersion(protocolVersion);
@@ -726,13 +777,43 @@ public final class TigerTeamModel {
 	}
 
 	@RegisterForReflection
+	public record TaskRow(String channel, String key, String payload) {
+	}
+
+	@RegisterForReflection
+	public record TaskAncestor(String taskHistoryId, Long taskRevision, String taskDigest) {
+	}
+
+	@RegisterForReflection
+	public record TaskStamp(Long taskEpoch, Long taskRevision, String taskDigest) {
+		public TaskStamp {
+			taskEpoch = taskEpoch == null ? 0L : taskEpoch;
+			taskRevision = taskRevision == null ? 0L : taskRevision;
+			taskDigest = taskDigest == null ? "" : taskDigest;
+		}
+	}
+
+	@RegisterForReflection
 	public record ClusterSnapshot(String hubNodeId, long hubEpoch, long globalLastSeq, String hubDataDir,
 			String clusterId, String hubStorageInstanceId, List<ReplicatedChannelDump> channels,
 			List<ChannelMember> members, Map<String, String> memberTokenHashes, List<ReplicatedDocumentDump> documents,
 			List<ChannelEvent> events, List<ClusterVoter> voters, List<ProcessedRequestRecord> processedRequests,
-			int protocolVersion, int minProtocolVersion, List<ChannelLock> locks) {
+			int protocolVersion, int minProtocolVersion, List<ChannelLock> locks, List<TaskRow> tasks,
+			List<TaskRow> taskCounters, List<TaskRow> taskRequests, String tasksState, Long taskEpoch,
+			Long taskRevision, String taskDigest, String taskHistoryId, List<TaskAncestor> taskAncestors) {
+		public ClusterSnapshot(String hubNodeId, long hubEpoch, long globalLastSeq, String hubDataDir, String clusterId,
+				String hubStorageInstanceId, List<ReplicatedChannelDump> channels, List<ChannelMember> members,
+				Map<String, String> memberTokenHashes, List<ReplicatedDocumentDump> documents,
+				List<ChannelEvent> events, List<ClusterVoter> voters, List<ProcessedRequestRecord> processedRequests,
+				int protocolVersion, int minProtocolVersion, List<ChannelLock> locks) {
+			this(hubNodeId, hubEpoch, globalLastSeq, hubDataDir, clusterId, hubStorageInstanceId, channels, members,
+					memberTokenHashes, documents, events, voters, processedRequests, protocolVersion,
+					minProtocolVersion, locks, null, null, null, null, null, null, null, null, null);
+		}
 
 		public ClusterSnapshot {
+			tasksState = tasksState == null ? "UNSUPPORTED" : tasksState;
+			taskAncestors = taskAncestors == null ? List.of() : List.copyOf(taskAncestors);
 			protocolVersion = normalizeProtocolVersion(protocolVersion);
 			minProtocolVersion = normalizeProtocolVersion(minProtocolVersion);
 			// Absent in a protocol 1 snapshot: that Hub has no locks.
