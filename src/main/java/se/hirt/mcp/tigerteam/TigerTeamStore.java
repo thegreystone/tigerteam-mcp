@@ -31,10 +31,13 @@ package se.hirt.mcp.tigerteam;
 import tools.jackson.core.type.TypeReference;
 import tools.jackson.databind.ObjectMapper;
 import jakarta.annotation.PostConstruct;
+import jakarta.annotation.PreDestroy;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 import org.jboss.logging.Logger;
 import org.sqlite.JDBC;
+import org.sqlite.SQLiteConfig.TransactionMode;
+import org.sqlite.SQLiteConnection;
 import se.hirt.mcp.tigerteam.TigerTeamModel.AccessLevel;
 import se.hirt.mcp.tigerteam.TigerTeamModel.AgentInfo;
 import se.hirt.mcp.tigerteam.TigerTeamModel.AgentPresence;
@@ -103,6 +106,9 @@ import java.util.Properties;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -112,7 +118,7 @@ import java.util.regex.Pattern;
  * revisions, mirrored Markdown files, and the monotonic per-channel event stream.
  */
 @ApplicationScoped
-public class TigerTeamStore {
+public class TigerTeamStore implements AutoCloseable {
 
 	private static final Logger LOG = Logger.getLogger(TigerTeamStore.class);
 
@@ -214,6 +220,201 @@ public class TigerTeamStore {
 			PosixFilePermission.GROUP_WRITE, PosixFilePermission.GROUP_EXECUTE, PosixFilePermission.OTHERS_READ,
 			PosixFilePermission.OTHERS_WRITE, PosixFilePermission.OTHERS_EXECUTE);
 
+// All application writes are serialized by writeLock. SQLite's keeper has its own
+// thread after initialization so a checkpoint never holds that monitor.
+	private volatile Connection keeperConnection;
+	private Connection writerConnection;
+	private ScheduledExecutorService checkpoints;
+	private final Object checkpointLock = new Object();
+	private volatile long lastWriteNanos;
+	private volatile boolean writing;
+	private static final long WAL_LIMIT = 64L * 1024 * 1024;
+
+	private Connection writer() throws SQLException {
+		if (!Thread.holdsLock(writeLock))
+			throw new IllegalStateException("SQLite writer needs the store write lock");
+		if (keeperConnection == null)
+			throw new SQLException("Store is closed");
+		if (writerConnection == null) {
+			var c = openWriteConnection();
+			try (var st = c.createStatement()) {
+				st.execute("PRAGMA wal_autocheckpoint=0");
+				st.execute("PRAGMA journal_size_limit=" + WAL_LIMIT);
+			} catch (SQLException failure) {
+				c.close();
+				throw failure;
+			}
+			writerConnection = c;
+		}
+		if (writing)
+			throw new IllegalStateException("Nested SQLite writer");
+		lastWriteNanos = System.nanoTime();
+		return writerConnection;
+	}
+
+	private void discardWriter() {
+		var failed = writerConnection;
+		writerConnection = null;
+		if (failed != null) {
+			try {
+				failed.close();
+			} catch (SQLException error) {
+				LOG.warn("Could not close SQLite writer", error);
+			}
+		}
+	}
+
+	private static long totalChanges(Connection c) throws SQLException {
+		try (var st = c.createStatement(); var rs = st.executeQuery("SELECT total_changes()")) {
+			if (!rs.next())
+				throw new SQLException("Missing SQLite change counter");
+			return rs.getLong(1);
+		}
+	}
+
+	WriteTransaction beginWrite() throws SQLException {
+		return new WriteTransaction(writer());
+	}
+
+	private static void rollbackWriter(Connection connection) throws SQLException {
+		if (connection.getAutoCommit())
+			return;
+		// sqlite-jdbc starts another transaction inside rollback(). A deferred BEGIN
+		// leaves the writer lock free while we switch back to auto-commit.
+		var config = ((SQLiteConnection) connection).getConnectionConfig();
+		config.setTransactionMode(TransactionMode.DEFERRED);
+		try {
+			connection.rollback();
+			connection.setAutoCommit(true);
+		} finally {
+			config.setTransactionMode(TransactionMode.IMMEDIATE);
+		}
+	}
+
+	final class WriteTransaction implements AutoCloseable {
+		final Connection connection;
+		private final long baseline;
+		private boolean finished;
+
+		private WriteTransaction(Connection c) throws SQLException {
+			connection = c;
+			writing = true;
+			try {
+				c.setAutoCommit(false);
+				baseline = totalChanges(c);
+			} catch (SQLException | RuntimeException failure) {
+				discardWriter();
+				writing = false;
+				throw failure;
+			}
+		}
+
+// sqlite-jdbc commit() immediately begins another IMMEDIATE transaction.
+// A failure to reacquire that lock would report a saved operation as failed.
+		void finish() throws SQLException {
+			connection.setAutoCommit(true);
+			finished = true;
+		}
+
+		void commitHubChange() throws SQLException {
+			if (totalChanges(connection) > baseline) {
+				bumpState(connection);
+				if (!hasLiveVoterMajority(connection, System.currentTimeMillis())) {
+					try (var st = connection.createStatement()) {
+						st.executeUpdate("UPDATE cluster_meta SET isolated_writes=1 WHERE id=1 AND isolated_writes=0");
+					}
+				}
+			}
+			finish();
+		}
+
+		@Override
+		public void close() throws SQLException {
+			try {
+				if (!finished) {
+// The JDBC flag can already be true when COMMIT itself failed.
+// Never reuse a connection in an uncertain state.
+					if (!connection.getAutoCommit()) {
+						rollbackWriter(connection);
+						if (!connection.getAutoCommit())
+							discardWriter();
+					} else
+						discardWriter();
+				}
+			} catch (SQLException | RuntimeException failure) {
+				discardWriter();
+				throw failure;
+			} finally {
+				lastWriteNanos = System.nanoTime();
+				writing = false;
+			}
+		}
+	}
+
+	private void startCheckpoints() throws SQLException {
+		try (var st = keeperConnection.createStatement()) {
+			st.execute("PRAGMA busy_timeout=0");
+			st.execute("PRAGMA journal_size_limit=" + WAL_LIMIT);
+		}
+		checkpoints = Executors.newSingleThreadScheduledExecutor(r -> {
+			var t = new Thread(r, "tigerteam-wal-checkpoint");
+			t.setDaemon(true);
+			return t;
+		});
+		checkpoints.scheduleWithFixedDelay(this::checkpoint, 2, 2, TimeUnit.SECONDS);
+	}
+
+	void checkpoint() {
+		synchronized (checkpointLock) {
+			var keeper = keeperConnection;
+			if (keeper == null || lastWriteNanos == 0)
+				return;
+			try {
+				Path wal = dataDirPath.resolve("tigerteam.db-wal");
+				long size = Files.exists(wal) ? Files.size(wal) : 0;
+				if (size == 0)
+					return;
+				try (var st = keeper.createStatement()) {
+// PASSIVE leaves readers and writers alone. SQLite can reuse the frames
+// on the next write. Reclaim excess space only after a quiet interval.
+					try (var result = st.executeQuery("PRAGMA wal_checkpoint(PASSIVE)")) {
+						if (!result.next() || result.getInt(1) != 0 || result.getLong(2) != result.getLong(3))
+							return;
+					}
+					if (size > WAL_LIMIT && !writing
+							&& System.nanoTime() - lastWriteNanos >= TimeUnit.MILLISECONDS.toNanos(500))
+						st.execute("PRAGMA wal_checkpoint(TRUNCATE)");
+				}
+			} catch (IOException | SQLException | RuntimeException e) {
+				LOG.debug("Deferring SQLite checkpoint", e);
+			}
+		}
+	}
+
+	@PreDestroy
+	@Override
+	public void close() {
+		Connection keeper;
+		synchronized (writeLock) {
+			if (checkpoints != null) {
+				checkpoints.shutdownNow();
+				checkpoints = null;
+			}
+			discardWriter();
+			keeper = keeperConnection;
+			keeperConnection = null;
+		}
+		synchronized (checkpointLock) {
+			if (keeper != null) {
+				try {
+					keeper.close();
+				} catch (SQLException e) {
+					LOG.warn("Could not close the SQLite keeper", e);
+				}
+			}
+		}
+	}
+
 	@PostConstruct
 	void init() {
 		try {
@@ -229,9 +430,15 @@ public class TigerTeamStore {
 			Path dbPath = dataDirPath.resolve("tigerteam.db");
 			jdbcUrl = "jdbc:sqlite:" + dbPath;
 			initSchemaWithRetry();
+			taskHub.adopt(replicaHead());
 			restrictSqliteFilesToOwnerOnly(dbPath);
+			startCheckpoints();
 		} catch (IOException | SQLException e) {
+			close();
 			throw new IllegalStateException("Failed to initialize TigerTeamStore in " + config.dataDir(), e);
+		} catch (RuntimeException e) {
+			close();
+			throw e;
 		}
 	}
 
@@ -279,9 +486,14 @@ public class TigerTeamStore {
 		SQLException last = null;
 		for (int attempt = 0; attempt < 10; attempt++) {
 			try {
-				initSchema();
+				keeperConnection = openWriteConnection();
+				try (Statement st = keeperConnection.createStatement()) {
+					st.execute("PRAGMA journal_mode = WAL");
+				}
+				initSchema(keeperConnection);
 				return;
 			} catch (SQLException e) {
+				close();
 				last = e;
 				if (attempt < 9) {
 					try {
@@ -378,8 +590,12 @@ public class TigerTeamStore {
 		}
 
 		public boolean isFreshUninitializedStore() {
+			return hasNoReplicationHistory() && globalLastSeq == 0L && !hasChannelsOrVoters;
+		}
+
+		boolean hasNoReplicationHistory() {
 			return readSucceeded && localHubEpoch == 0L && lastImportedEpoch == 0L && verifiedLogEpoch == 0L
-					&& votedForEpoch == 0L && pendingSyncEpoch == 0L && globalLastSeq == 0L && !hasChannelsOrVoters;
+					&& votedForEpoch == 0L && pendingSyncEpoch == 0L;
 		}
 	}
 
@@ -466,9 +682,9 @@ public class TigerTeamStore {
 	 */
 	public long allocateNextHubEpoch(long floorEpoch) {
 		synchronized (writeLock) {
-			try (Connection conn = openConnection()) {
-				conn.setAutoCommit(false);
-				try {
+			try {
+				var conn = writer();
+				try (var tx = new WriteTransaction(conn)) {
 					long persistedMax = 0L;
 					try (PreparedStatement ps = conn.prepareStatement(
 							"SELECT MAX(last_imported_epoch, local_hub_epoch, verified_log_epoch, pending_sync_epoch, voted_for_epoch) FROM cluster_meta WHERE id = 1");
@@ -494,11 +710,8 @@ public class TigerTeamStore {
 						upd.setLong(5, next);
 						upd.executeUpdate();
 					}
-					conn.commit();
+					tx.finish();
 					return next;
-				} catch (Exception e) {
-					conn.rollback();
-					throw e;
 				}
 			} catch (SQLException e) {
 				LOG.debug("Could not persist allocated hub epoch", e);
@@ -515,7 +728,7 @@ public class TigerTeamStore {
 
 	public void recordLocalHubLeadership(long hubEpoch) {
 		synchronized (writeLock) {
-			try (Connection conn = openConnection(); PreparedStatement ps = conn.prepareStatement("""
+			try (PreparedStatement ps = writer().prepareStatement("""
 					UPDATE cluster_meta
 					SET local_hub_epoch = CASE WHEN local_hub_epoch < ? THEN ? ELSE local_hub_epoch END,
 					    verified_log_epoch = CASE WHEN verified_log_epoch < ? THEN ? ELSE verified_log_epoch END,
@@ -542,12 +755,12 @@ public class TigerTeamStore {
 		}
 		String normLeader = leaderNodeId != null ? leaderNodeId.trim() : "";
 		synchronized (writeLock) {
-			try (Connection conn = openConnection(); PreparedStatement ps = conn.prepareStatement("""
+			try (PreparedStatement ps = writer().prepareStatement("""
 					UPDATE cluster_meta
 					SET voted_for_node_id = CASE WHEN voted_for_epoch < ? THEN ? ELSE voted_for_node_id END,
 					    voted_for_epoch = CASE WHEN voted_for_epoch < ? THEN ? ELSE voted_for_epoch END,
 					    pending_sync_epoch = CASE
-					        WHEN ? <> 0 THEN MAX(pending_sync_epoch, ?)
+					        WHEN ? <> 0 AND verified_log_epoch < ? THEN MAX(pending_sync_epoch, ?)
 					        ELSE pending_sync_epoch
 					    END
 					WHERE id = 1
@@ -558,6 +771,7 @@ public class TigerTeamStore {
 				ps.setLong(4, observedLeaderEpoch);
 				ps.setInt(5, markSyncPending ? 1 : 0);
 				ps.setLong(6, observedLeaderEpoch);
+				ps.setLong(7, observedLeaderEpoch);
 				ps.executeUpdate();
 			} catch (SQLException e) {
 				LOG.debug("Could not record pending spoke transition metadata", e);
@@ -574,7 +788,7 @@ public class TigerTeamStore {
 			return;
 		}
 		synchronized (writeLock) {
-			try (Connection conn = openConnection(); PreparedStatement ps = conn.prepareStatement("""
+			try (PreparedStatement ps = writer().prepareStatement("""
 					UPDATE cluster_meta
 					SET verified_log_epoch = CASE WHEN verified_log_epoch < ? THEN ? ELSE verified_log_epoch END,
 					    last_imported_epoch = CASE WHEN last_imported_epoch < ? THEN ? ELSE last_imported_epoch END,
@@ -607,7 +821,7 @@ public class TigerTeamStore {
 			return;
 		}
 		synchronized (writeLock) {
-			try (Connection conn = openConnection(); PreparedStatement ps = conn.prepareStatement("""
+			try (PreparedStatement ps = writer().prepareStatement("""
 					UPDATE cluster_meta
 					SET pending_sync_epoch = 0
 					WHERE id = 1 AND pending_sync_epoch > 0 AND pending_sync_epoch <= ?
@@ -654,9 +868,9 @@ public class TigerTeamStore {
 		}
 		String normCandidate = candidateNodeId.trim();
 		synchronized (writeLock) {
-			try (Connection conn = openConnection()) {
-				conn.setAutoCommit(false);
-				try {
+			try {
+				var conn = writer();
+				try (var tx = new WriteTransaction(conn)) {
 					long localEpoch = 0L;
 					long lastImpEpoch = 0L;
 					long verifiedEpoch = 0L;
@@ -682,11 +896,9 @@ public class TigerTeamStore {
 					long currentTerm = Math.max(Math.max(Math.max(localEpoch, lastImpEpoch), verifiedEpoch),
 							Math.max(votedEpoch, pendingSyncEpoch));
 					if (candidateEpoch < currentTerm) {
-						conn.rollback();
 						return false;
 					}
 					if (votedEpoch == candidateEpoch && !votedFor.isEmpty() && !votedFor.equals(normCandidate)) {
-						conn.rollback();
 						return false;
 					}
 					try (PreparedStatement upd = conn.prepareStatement("""
@@ -698,16 +910,12 @@ public class TigerTeamStore {
 						upd.setLong(1, candidateEpoch);
 						upd.setString(2, normCandidate);
 						if (guard != null && (!guard.matches(conn, currentTerm) || !guard.mayVote().getAsBoolean())) {
-							conn.rollback();
 							return false;
 						}
 						upd.executeUpdate();
 					}
-					conn.commit();
+					tx.finish();
 					return true;
-				} catch (Exception e) {
-					conn.rollback();
-					throw e;
 				}
 			} catch (SQLException e) {
 				LOG.debug("Failed to persist cluster vote", e);
@@ -723,8 +931,11 @@ public class TigerTeamStore {
 		}
 		String nowIso = Instant.now().toString();
 		synchronized (writeLock) {
-			try (Connection conn = openConnection()) {
-				upsertClusterVoterInTx(conn, voterStorageId.trim(), voterNodeId.trim(), clusterUrl.trim(), nowIso);
+			try (var tx = beginWrite()) {
+				var conn = tx.connection;
+				if (upsertClusterVoterInTx(conn, voterStorageId.trim(), voterNodeId.trim(), clusterUrl.trim(), nowIso))
+					bumpState(conn);
+				tx.finish();
 			} catch (SQLException e) {
 				LOG.debug("Failed to upsert cluster voter", e);
 			}
@@ -766,20 +977,103 @@ public class TigerTeamStore {
 		return voters == 0 || live > voters / 2;
 	}
 
-	// Mark channel, document and lock writes, including eventless RPCs. Routine
-	// lease maintenance and promotion bookkeeping do not need a backup.
-	// The marker commits or rolls back with the mutation and survives step-down.
-	void commitHubChange(Connection conn) throws SQLException {
-		try (Statement st = conn.createStatement()) {
-			boolean changed;
-			try (ResultSet rs = st.executeQuery("SELECT total_changes()")) {
-				changed = rs.next() && rs.getLong(1) > 0;
-			}
-			if (changed && !hasLiveVoterMajority(conn, System.currentTimeMillis())) {
-				st.executeUpdate("UPDATE cluster_meta SET isolated_writes=1 WHERE id=1 AND isolated_writes=0");
-			}
+	record ReplicaHead(long epoch, long version, String tasks, String error, boolean marked, long localHub,
+			long verified, long imported, long pending, long seq, long tail, boolean isolated) {
+		boolean incomplete() {
+			return "INCOMPLETE".equals(tasks);
 		}
-		conn.commit();
+
+		boolean stale() {
+			return marked || seq != tail;
+		}
+
+		boolean proven(long leader) {
+			return leader > 0 && verified == leader && imported == leader && pending == 0 && seq == tail;
+		}
+
+		boolean fresh(long leader) {
+			return proven(leader) && epoch == leader && !marked && !isolated;
+		}
+
+		boolean older(ClusterSnapshot s) {
+			return s.hubEpoch() < epoch
+					|| s.hubEpoch() == epoch && s.stateVersion() != null && s.stateVersion() < version;
+		}
+	}
+
+	ReplicaHead replicaHead() {
+		try (var c = openConnection()) {
+			return replicaHead(c);
+		} catch (SQLException e) {
+			throw new IllegalStateException("Cannot read replica state", e);
+		}
+	}
+
+	private static ReplicaHead replicaHead(Connection c) throws SQLException {
+		try (var s = c.createStatement(); var r = s.executeQuery("""
+				SELECT replica_tasks_epoch,state_version,replica_tasks_state,replica_task_error,replica_stale,
+				local_hub_epoch,verified_log_epoch,last_imported_epoch,pending_sync_epoch,last_imported_seq,
+				(SELECT COALESCE(MAX(seq),0) FROM channel_events),isolated_writes FROM cluster_meta WHERE id=1
+				""")) {
+			if (!r.next())
+				throw new SQLException("Missing cluster metadata");
+			return new ReplicaHead(r.getLong(1), r.getLong(2), r.getString(3), r.getString(4), r.getBoolean(5),
+					r.getLong(6), r.getLong(7), r.getLong(8), r.getLong(9), r.getLong(10), r.getLong(11),
+					r.getBoolean(12));
+		}
+	}
+
+	long stateVersion() {
+		return replicaHead().version();
+	}
+
+	static void bumpState(Connection c) throws SQLException {
+		try (var s = c.createStatement()) {
+			s.executeUpdate("UPDATE cluster_meta SET state_version=state_version+1 WHERE id=1");
+		}
+	}
+
+	void publishTaskState(long epoch, String error) {
+		try (var p = writer().prepareStatement(
+				"""
+						UPDATE cluster_meta SET replica_tasks_epoch=?,replica_tasks_state='PENDING',replica_task_error=?,state_version=state_version+1
+						WHERE id=1 AND (replica_tasks_epoch<>? OR replica_tasks_state<>'PENDING' OR replica_task_error<>?)
+						""")) {
+			p.setLong(1, epoch);
+			p.setString(2, error);
+			p.setLong(3, epoch);
+			p.setString(4, error);
+			p.executeUpdate();
+		} catch (SQLException e) {
+			throw new IllegalStateException("Cannot publish task state", e);
+		}
+	}
+
+	private static ReplicaHead finishImport(Connection c, ClusterSnapshot snapshot, boolean incomplete, boolean proven)
+			throws SQLException {
+		try (var p = c.prepareStatement(
+				"""
+						UPDATE cluster_meta SET replica_tasks_epoch=?,state_version=?,replica_tasks_state=?,replica_task_error=?,
+						voted_for_epoch=MAX(voted_for_epoch,?),replica_stale=? WHERE id=1
+						""")) {
+			p.setLong(1, snapshot.hubEpoch());
+			p.setLong(2, snapshot.stateVersion() == null ? 0L : snapshot.stateVersion());
+			p.setString(3, incomplete ? "INCOMPLETE" : snapshot.tasksState());
+			p.setString(4, snapshot.taskError() == null ? "" : snapshot.taskError());
+			p.setLong(5, snapshot.hubEpoch());
+			p.setInt(6, proven ? 0 : 1);
+			p.executeUpdate();
+		}
+		return replicaHead(c);
+	}
+
+	boolean retryTaskBackup() {
+		try (var c = openConnection()) {
+			return TigerTeamTaskReplication.backup(c, dataDirPath, TigerTeamTaskReplication.state(c, mapper), mapper);
+		} catch (Exception e) {
+			LOG.debug("Cannot retry local task backup", e);
+			return false;
+		}
 	}
 
 	String backupError() {
@@ -850,6 +1144,8 @@ public class TigerTeamStore {
 
 		long minAcceptableEpoch = adoptingExistingClusterIntoEmptyStore ? 1L
 				: Math.max(Math.max(lastImportedEpoch, localHubEpoch), Math.max(verifiedLogEpoch, pendingSyncEpoch));
+		if (!adoptingExistingClusterIntoEmptyStore && replicaHead(conn).older(snapshot))
+			return null;
 		if (snapshot.hubEpoch() < minAcceptableEpoch || (!adoptingExistingClusterIntoEmptyStore
 				&& snapshot.hubEpoch() == lastImportedEpoch && snapshot.globalLastSeq() < lastImportedSeq)) {
 
@@ -873,10 +1169,9 @@ public class TigerTeamStore {
 					return false;
 				}
 			}
-			conn.rollback();
-			conn.setAutoCommit(true);
-			try {
-				long version = dataVersion(conn);
+			rollbackWriter(conn);
+			try (var observer = openConnection()) {
+				long version = dataVersion(observer);
 				Path copies = dataDirPath.resolve("isolated-backups");
 				Files.createDirectories(copies);
 				restrictDirectoryToOwnerOnly(copies);
@@ -891,7 +1186,7 @@ public class TigerTeamStore {
 					// Acquire SQLite's writer lock before checking for a concurrent commit.
 					st.executeUpdate("UPDATE cluster_meta SET isolated_writes=0 WHERE id=1");
 				}
-				if (version != dataVersion(conn)) {
+				if (version != dataVersion(observer)) {
 					throw new SQLException("Database changed while backing up isolated writes");
 				}
 				backupError = null;
@@ -947,11 +1242,11 @@ public class TigerTeamStore {
 		if (storageInstanceId.equals(storage))
 			return;
 		synchronized (writeLock) {
-			try (Connection conn = openConnection(); PreparedStatement ps = conn.prepareStatement("""
+			try (PreparedStatement ps = writer().prepareStatement("""
 					  UPDATE cluster_voters SET node_id=?,cluster_url=?,updated_at=?
 					  WHERE storage_instance_id=? AND cluster_url=? AND (node_id<>? OR cluster_url<>?)
 					""")) {
-				String current = readVoterUrl(conn, storage, node, System.currentTimeMillis());
+				String current = readVoterUrl(ps.getConnection(), storage, node, System.currentTimeMillis());
 				if (current == null || current.isBlank() || (loopbackUrl(url) && !loopbackUrl(current)))
 					return;
 				ps.setString(1, node);
@@ -987,12 +1282,12 @@ public class TigerTeamStore {
 		}
 	}
 
-	private static void upsertClusterVoterInTx(
+	private static boolean upsertClusterVoterInTx(
 		Connection conn, String voterStorageId, String voterNodeId, String clusterUrl, String updatedAt)
 			throws SQLException {
 		if (voterStorageId == null || voterStorageId.isBlank() || voterNodeId == null || voterNodeId.isBlank()
 				|| clusterUrl == null || clusterUrl.isBlank()) {
-			return;
+			return false;
 		}
 		try (PreparedStatement ps = conn.prepareStatement("""
 				INSERT INTO cluster_voters (storage_instance_id, node_id, cluster_url, updated_at)
@@ -1001,12 +1296,13 @@ public class TigerTeamStore {
 					node_id = excluded.node_id,
 					cluster_url = excluded.cluster_url,
 					updated_at = excluded.updated_at
+					WHERE node_id<>excluded.node_id OR cluster_url<>excluded.cluster_url
 				""")) {
 			ps.setString(1, voterStorageId);
 			ps.setString(2, voterNodeId);
 			ps.setString(3, clusterUrl);
 			ps.setString(4, updatedAt);
-			ps.executeUpdate();
+			return ps.executeUpdate() > 0;
 		}
 	}
 
@@ -1032,8 +1328,8 @@ public class TigerTeamStore {
 			if (lastLocalHintMs != 0L && (nowMs < lastLocalHintMs ? System.currentTimeMillis() >= lastLocalHintMs
 					: nowMs - lastLocalHintMs < cadence && lastHintSessions.equals(membership)))
 				return;
-			try (Connection conn = openConnection()) {
-				conn.setAutoCommit(false);
+			try (var tx = beginWrite()) {
+				var conn = tx.connection;
 				try (PreparedStatement note = conn.prepareStatement("""
 						INSERT INTO local_node_history(node_id, seen_ms) VALUES(?,?)
 						ON CONFLICT(node_id) DO UPDATE SET seen_ms=excluded.seen_ms
@@ -1066,7 +1362,7 @@ public class TigerTeamStore {
 						add.executeBatch();
 					prune.setLong(1, nowMs - java.time.Duration.ofDays(30).toMillis());
 					prune.executeUpdate();
-					conn.commit();
+					tx.finish();
 					lastHintSessions = membership;
 					lastLocalHintMs = nowMs;
 				}
@@ -1314,13 +1610,26 @@ public class TigerTeamStore {
 	}
 
 	Connection openConnection() throws SQLException {
-		Connection conn = JDBC.createConnection(jdbcUrl, new Properties());
+		return openConnection(new Properties());
+	}
+
+	Connection openWriteConnection() throws SQLException {
+		// Take the writer reservation before the first read. Upgrading a deferred
+		// snapshot after another process commits cannot use SQLite's busy timeout.
+		var properties = new Properties();
+		properties.setProperty("transaction_mode", "IMMEDIATE");
+		return openConnection(properties);
+	}
+
+	private Connection openConnection(Properties properties) throws SQLException {
+		Connection conn = JDBC.createConnection(jdbcUrl, properties);
 		try (Statement st = conn.createStatement()) {
-			// Set busy_timeout FIRST before journal_mode=WAL so simultaneous multi-JVM startup waits cleanly on WAL creation!
 			st.execute("PRAGMA busy_timeout = 8000");
-			st.execute("PRAGMA journal_mode = WAL");
 			st.execute("PRAGMA synchronous = NORMAL");
 			st.execute("PRAGMA foreign_keys = ON");
+		} catch (SQLException failure) {
+			conn.close();
+			throw failure;
 		}
 		return conn;
 	}
@@ -1399,10 +1708,67 @@ public class TigerTeamStore {
 		}
 	}
 
-	private void initSchema() throws SQLException {
+	private static final Map<String, List<String>> STALE_OPERATIONS = Map.of("channels", List.of("INSERT", "DELETE"),
+			"channel_locks", List.of("INSERT", "UPDATE", "DELETE"), "processed_requests",
+			List.of("INSERT", "UPDATE", "DELETE"), "cluster_meta", List.of("UPDATE OF task_digest"));
+
+	private static String staleTrigger(String table, String operation) {
+		return "stale_" + table + "_" + operation.replace(' ', '_');
+	}
+
+	private boolean schemaReady(Statement st) throws SQLException {
+		try (var rs = st.executeQuery("PRAGMA user_version")) {
+			if (!rs.next() || rs.getInt(1) != localSchemaVersion)
+				return false;
+		}
+		// Version 2 predates these additive columns and triggers. A version check
+		// alone also cannot identify a partially completed migration.
+		var objects = new LinkedHashSet<String>();
+		try (var rs = st.executeQuery("SELECT name FROM sqlite_master WHERE type IN ('table','index','trigger')")) {
+			while (rs.next())
+				objects.add(rs.getString(1));
+		}
+		if (!objects.containsAll(List.of("cluster_meta", "channels", "channel_members", "channel_events",
+				"channel_documents", "document_agent_permissions", "document_revisions", "channel_locks",
+				"processed_requests", "local_node_history", "local_campaign_sessions", "cluster_voters",
+				"cluster_nodes", "channel_tasks", "channel_task_counters", "channel_task_requests", "task_request_id",
+				"idx_channel_events_channel_cseq", "idx_channel_events_channel_seq", "idx_member_offline_event",
+				"voter_generation_INSERT", "voter_generation_DELETE")))
+			return false;
+		if (!hasColumn(st.getConnection(), "channel_members", "last_tool_call_at")
+				|| !hasColumn(st.getConnection(), "channel_members", "waiting_until_ms")
+				|| !hasColumn(st.getConnection(), "channel_events", "channel_seq"))
+			return false;
+		for (var entry : STALE_OPERATIONS.entrySet())
+			for (String op : entry.getValue())
+				if (!objects.contains(staleTrigger(entry.getKey(), op)))
+					return false;
+		var columns = new LinkedHashSet<String>();
+		try (var rs = st.executeQuery("PRAGMA table_info(cluster_meta)")) {
+			while (rs.next())
+				columns.add(rs.getString("name"));
+		}
+		if (!columns.containsAll(List.of("state_version", "replica_tasks_state", "replica_tasks_epoch",
+				"replica_task_error", "replica_stale", "schema_version", "min_reader_schema_version")))
+			return false;
+		try (var rs = st.executeQuery(
+				"SELECT storage_instance_id, schema_version, min_reader_schema_version FROM cluster_meta WHERE id=1")) {
+			if (!rs.next() || rs.getInt(2) < localSchemaVersion || rs.getInt(3) < localMinReaderSchemaVersion)
+				return false;
+			storageInstanceId = rs.getString(1);
+		}
+		// Protocol 1 writers can leave unnumbered events even on a current schema.
+		try (var rs = st.executeQuery("SELECT 1 FROM channel_events WHERE channel_seq <= 0 LIMIT 1")) {
+			return !rs.next();
+		}
+	}
+
+	private void initSchema(Connection conn) throws SQLException {
 		synchronized (writeLock) {
-			try (Connection conn = openConnection(); Statement st = conn.createStatement()) {
+			try (Statement st = conn.createStatement()) {
 				verifyExistingDatabaseSchemaCompatibility(conn);
+				if (schemaReady(st))
+					return;
 				st.execute("""
 						CREATE TABLE IF NOT EXISTS channels (
 							name TEXT PRIMARY KEY,
@@ -1494,12 +1860,14 @@ public class TigerTeamStore {
 								UPDATE cluster_meta
 								SET schema_version = CASE WHEN schema_version < ? THEN ? ELSE schema_version END,
 								    min_reader_schema_version = CASE WHEN min_reader_schema_version < ? THEN ? ELSE min_reader_schema_version END
-								WHERE id = 1
+								WHERE id = 1 AND (schema_version < ? OR min_reader_schema_version < ?)
 								""")) {
 					schemaUpd.setInt(1, localSchemaVersion);
 					schemaUpd.setInt(2, localSchemaVersion);
 					schemaUpd.setInt(3, localMinReaderSchemaVersion);
 					schemaUpd.setInt(4, localMinReaderSchemaVersion);
+					schemaUpd.setInt(5, localSchemaVersion);
+					schemaUpd.setInt(6, localMinReaderSchemaVersion);
 					schemaUpd.executeUpdate();
 				}
 				int currentUserVer = 0;
@@ -1669,6 +2037,15 @@ public class TigerTeamStore {
 							FOREIGN KEY (channel) REFERENCES channels(name) ON DELETE CASCADE
 						)
 						""");
+				// Persistent guards also run for older binaries sharing this file.
+				for (var entry : STALE_OPERATIONS.entrySet()) {
+					String table = entry.getKey();
+					for (String op : entry.getValue()) {
+						st.execute("CREATE TRIGGER IF NOT EXISTS " + staleTrigger(table, op) + " AFTER " + op + " ON "
+								+ table
+								+ " WHEN (SELECT replica_stale FROM cluster_meta WHERE id=1)=0 BEGIN UPDATE cluster_meta SET replica_stale=1 WHERE id=1; END");
+					}
+				}
 				migrateChannelSequences(conn);
 			}
 		}
@@ -1691,9 +2068,10 @@ public class TigerTeamStore {
 			for (String channel : channels) {
 				backfillChannelSeqInTx(conn, channel);
 			}
-			conn.commit();
+			conn.setAutoCommit(true);
 		} catch (SQLException e) {
-			conn.rollback();
+			if (!conn.getAutoCommit())
+				conn.rollback();
 			throw e;
 		}
 	}
@@ -1769,7 +2147,6 @@ public class TigerTeamStore {
 	}
 
 	private static void migrateClusterMetaColumnsAtomically(Connection conn) throws SQLException {
-		boolean prevAutoCommit = conn.getAutoCommit();
 		conn.setAutoCommit(false);
 		try {
 			boolean hadVerifiedLogEpoch = hasColumn(conn, "cluster_meta", "verified_log_epoch");
@@ -1780,6 +2157,11 @@ public class TigerTeamStore {
 			ensureColumn(conn, "cluster_meta", "pending_sync_epoch", "INTEGER NOT NULL DEFAULT 0");
 			ensureColumn(conn, "cluster_meta", "isolated_writes", "INTEGER NOT NULL DEFAULT 0");
 			ensureColumn(conn, "cluster_meta", "voter_generation", "INTEGER NOT NULL DEFAULT 0");
+			ensureColumn(conn, "cluster_meta", "state_version", "INTEGER NOT NULL DEFAULT 0");
+			ensureColumn(conn, "cluster_meta", "replica_tasks_state", "TEXT NOT NULL DEFAULT 'PENDING'");
+			ensureColumn(conn, "cluster_meta", "replica_tasks_epoch", "INTEGER NOT NULL DEFAULT 0");
+			ensureColumn(conn, "cluster_meta", "replica_task_error", "TEXT NOT NULL DEFAULT ''");
+			ensureColumn(conn, "cluster_meta", "replica_stale", "INTEGER NOT NULL DEFAULT 1");
 			ensureColumn(conn, "cluster_meta", "task_epoch", "INTEGER NOT NULL DEFAULT 0");
 			ensureColumn(conn, "cluster_meta", "task_revision", "INTEGER NOT NULL DEFAULT 0");
 			ensureColumn(conn, "cluster_meta", "task_digest", "TEXT NOT NULL DEFAULT ''");
@@ -1800,12 +2182,11 @@ public class TigerTeamStore {
 							""");
 				}
 			}
-			conn.commit();
+			conn.setAutoCommit(true);
 		} catch (SQLException | RuntimeException e) {
-			conn.rollback();
+			if (!conn.getAutoCommit())
+				conn.rollback();
 			throw e;
-		} finally {
-			conn.setAutoCommit(prevAutoCommit);
 		}
 	}
 
@@ -1941,13 +2322,12 @@ public class TigerTeamStore {
 		ChannelSummary result;
 
 		synchronized (writeLock) {
-			try (Connection conn = openConnection()) {
-				conn.setAutoCommit(false);
-				try {
+			try {
+				var conn = writer();
+				try (var tx = new WriteTransaction(conn)) {
 					ProcessedRequestRecord dup = findProcessedRequestInTx(conn, activeRequestId(), "createChannel");
 					if (dup != null) {
 						ChannelSummary prev = findChannelSummary(conn, channel);
-						conn.rollback();
 						if (prev != null) {
 							return prev;
 						}
@@ -1956,16 +2336,13 @@ public class TigerTeamStore {
 					if (existing != null) {
 						recordProcessedRequestInTx(conn, "createChannel", channel, channel, 0L,
 								System.currentTimeMillis());
-						commitHubChange(conn);
+						tx.commitHubChange();
 						return existing;
 					}
 					createChannelInternal(conn, channel, description, creator, initialPlanContent, emitted);
 					result = findChannelSummary(conn, channel);
 					recordProcessedRequestInTx(conn, "createChannel", channel, channel, 1L, System.currentTimeMillis());
-					commitHubChange(conn);
-				} catch (Exception e) {
-					conn.rollback();
-					throw e;
+					tx.commitHubChange();
 				}
 			} catch (SQLException e) {
 				throw new IllegalStateException("Failed to create channel " + channel, e);
@@ -2094,9 +2471,9 @@ public class TigerTeamStore {
 		String effectiveReconnectToken;
 
 		synchronized (writeLock) {
-			try (Connection conn = openConnection()) {
-				conn.setAutoCommit(false);
-				try {
+			try {
+				var conn = writer();
+				try (var tx = new WriteTransaction(conn)) {
 					ProcessedRequestRecord dup = findProcessedRequestInTx(conn, activeRequestId(), "joinChannel");
 					if (dup != null) {
 						// A recorded join can only be answered again for the session it created or resumed.
@@ -2121,7 +2498,6 @@ public class TigerTeamStore {
 									"Invalid reconnectToken on joinChannel replay for '" + agentId + "'");
 						}
 						ChannelState prevState = buildChannelState(conn, channel, agentId, recentEventLimit);
-						conn.rollback();
 						return new JoinResult(dup.resultVersion() == 1L, prevMember, prevState,
 								normProposedHash != null ? null : reconnectToken);
 					}
@@ -2400,10 +2776,7 @@ public class TigerTeamStore {
 					member = findMember(conn, channel, agentId);
 					state = buildChannelState(conn, channel, agentId, recentEventLimit);
 					recordProcessedRequestInTx(conn, "joinChannel", channel, agentId, createdChannel ? 1L : 0L, nowMs);
-					commitHubChange(conn);
-				} catch (Exception e) {
-					conn.rollback();
-					throw e;
+					tx.commitHubChange();
 				}
 			} catch (SQLException e) {
 				throw new IllegalStateException("Failed to join channel " + channel, e);
@@ -2452,13 +2825,12 @@ public class TigerTeamStore {
 		ChannelSummary updated;
 
 		synchronized (writeLock) {
-			try (Connection conn = openConnection()) {
-				conn.setAutoCommit(false);
-				try {
+			try {
+				var conn = writer();
+				try (var tx = new WriteTransaction(conn)) {
 					ProcessedRequestRecord dup = findProcessedRequestInTx(conn, activeRequestId(), "leaveChannel");
 					if (dup != null) {
 						ChannelSummary prev = requireChannelSummary(conn, channel);
-						conn.rollback();
 						return prev;
 					}
 					ChannelSummary summary = requireChannelSummary(conn, channel);
@@ -2498,10 +2870,7 @@ public class TigerTeamStore {
 					updated = requireChannelSummary(conn, channel);
 					recordProcessedRequestInTx(conn, "leaveChannel", channel, agentId, ev.seq(),
 							System.currentTimeMillis());
-					commitHubChange(conn);
-				} catch (Exception e) {
-					conn.rollback();
-					throw e;
+					tx.commitHubChange();
 				}
 			} catch (SQLException e) {
 				throw new IllegalStateException("Failed to leave channel " + channel, e);
@@ -2524,9 +2893,9 @@ public class TigerTeamStore {
 		List<StoreMutation> emitted = new ArrayList<>();
 		ChannelEvent result;
 		synchronized (writeLock) {
-			try (Connection conn = openConnection()) {
-				conn.setAutoCommit(false);
-				try {
+			try {
+				var conn = writer();
+				try (var tx = new WriteTransaction(conn)) {
 					ChannelSummary summary = requireChannelSummary(conn, channel);
 					String requestTarget = actor + ":" + target;
 					if (!TigerTeamModel.OPERATOR_ACTOR.equals(actor)) {
@@ -2554,7 +2923,6 @@ public class TigerTeamStore {
 								|| !why.equals(previous.details().get("reason"))) {
 							throw new IllegalArgumentException("Request ID already used for another removal");
 						}
-						conn.rollback();
 						return previous;
 					}
 					long now = System.currentTimeMillis();
@@ -2562,10 +2930,7 @@ public class TigerTeamStore {
 							Instant.ofEpochMilli(now).toString(), emitted);
 					recordProcessedRequestInTx(conn, "removeOfflineAgent", channel, requestTarget, result.seq(), now);
 					taskHub.reconcile(conn, channel, emitted);
-					commitHubChange(conn);
-				} catch (Exception e) {
-					conn.rollback();
-					throw e;
+					tx.commitHubChange();
 				}
 			} catch (SQLException e) {
 				throw new IllegalStateException("Failed to remove offline member", e);
@@ -2633,14 +2998,13 @@ public class TigerTeamStore {
 		ChannelMember updated;
 
 		synchronized (writeLock) {
-			try (Connection conn = openConnection()) {
-				conn.setAutoCommit(false);
-				try {
+			try {
+				var conn = writer();
+				try (var tx = new WriteTransaction(conn)) {
 					ProcessedRequestRecord dup = findProcessedRequestInTx(conn, activeRequestId(),
 							"resetMemberSessionToken");
 					if (dup != null) {
 						ChannelMember prev = findMember(conn, channel, targetAgentId);
-						conn.rollback();
 						return prev;
 					}
 					requireChannelSummary(conn, channel);
@@ -2694,10 +3058,7 @@ public class TigerTeamStore {
 					recordProcessedRequestInTx(conn, "resetMemberSessionToken", channel, targetAgentId, ev.seq(),
 							System.currentTimeMillis());
 					taskHub.reconcile(conn, channel, emitted);
-					commitHubChange(conn);
-				} catch (Exception e) {
-					conn.rollback();
-					throw e;
+					tx.commitHubChange();
 				}
 			} catch (SQLException e) {
 				throw new IllegalStateException("Failed to reset session token for " + targetAgentId, e);
@@ -2724,14 +3085,13 @@ public class TigerTeamStore {
 		ChannelState state;
 
 		synchronized (writeLock) {
-			try (Connection conn = openConnection()) {
-				conn.setAutoCommit(false);
-				try {
+			try {
+				var conn = writer();
+				try (var tx = new WriteTransaction(conn)) {
 					ProcessedRequestRecord dup = findProcessedRequestInTx(conn, activeRequestId(), "setCoordinator");
 					if (dup != null) {
 						String viewAs = TigerTeamModel.OPERATOR_ACTOR.equals(actorId) ? newCoordinatorId : actorId;
 						ChannelState prev = buildChannelState(conn, channel, viewAs, 20);
-						conn.rollback();
 						return prev;
 					}
 					ChannelSummary summary = requireChannelSummary(conn, channel);
@@ -2825,10 +3185,7 @@ public class TigerTeamStore {
 					state = buildChannelState(conn, channel, viewAs, 20);
 					recordProcessedRequestInTx(conn, "setCoordinator", channel, newCoordinatorId, ev.seq(),
 							System.currentTimeMillis());
-					commitHubChange(conn);
-				} catch (Exception e) {
-					conn.rollback();
-					throw e;
+					tx.commitHubChange();
 				}
 			} catch (SQLException e) {
 				throw new IllegalStateException("Failed to set coordinator on channel " + channel, e);
@@ -2863,14 +3220,13 @@ public class TigerTeamStore {
 		ChannelMember updated;
 
 		synchronized (writeLock) {
-			try (Connection conn = openConnection()) {
-				conn.setAutoCommit(false);
-				try {
+			try {
+				var conn = writer();
+				try (var tx = new WriteTransaction(conn)) {
 					ProcessedRequestRecord dup = findProcessedRequestInTx(conn, activeRequestId(),
 							"updateMemberStatus");
 					if (dup != null) {
 						ChannelMember prev = findMember(conn, channel, agentId);
-						conn.rollback();
 						return prev;
 					}
 					requireChannelSummary(conn, channel);
@@ -2955,10 +3311,7 @@ public class TigerTeamStore {
 
 					updated = findMember(conn, channel, agentId);
 					recordProcessedRequestInTx(conn, "updateMemberStatus", channel, agentId, ev.seq(), nowMs);
-					commitHubChange(conn);
-				} catch (Exception e) {
-					conn.rollback();
-					throw e;
+					tx.commitHubChange();
 				}
 			} catch (SQLException e) {
 				throw new IllegalStateException("Failed to update status on channel " + channel, e);
@@ -3106,14 +3459,13 @@ public class TigerTeamStore {
 		DocumentSummary summary;
 
 		synchronized (writeLock) {
-			try (Connection conn = openConnection()) {
-				conn.setAutoCommit(false);
-				try {
+			try {
+				var conn = writer();
+				try (var tx = new WriteTransaction(conn)) {
 					ProcessedRequestRecord dup = findProcessedRequestInTx(conn, activeRequestId(), "writeDocument");
 					if (dup != null) {
 						DocumentSummary prev = reconstructDocumentSummaryAtVersionInTx(conn, channel, docName,
 								dup.resultVersion(), actorId);
-						conn.rollback();
 						return prev;
 					}
 					requireChannelSummary(conn, channel);
@@ -3180,10 +3532,7 @@ public class TigerTeamStore {
 					recordProcessedRequestInTx(conn, "writeDocument", channel, docName, summary.version(),
 							System.currentTimeMillis());
 					taskHub.reconcile(conn, channel, emitted);
-					commitHubChange(conn);
-				} catch (Exception e) {
-					conn.rollback();
-					throw e;
+					tx.commitHubChange();
 				}
 			} catch (SQLException e) {
 				throw new IllegalStateException("Failed to write document " + docName + " in " + channel, e);
@@ -3204,15 +3553,14 @@ public class TigerTeamStore {
 		DocumentSummary updated;
 
 		synchronized (writeLock) {
-			try (Connection conn = openConnection()) {
-				conn.setAutoCommit(false);
-				try {
+			try {
+				var conn = writer();
+				try (var tx = new WriteTransaction(conn)) {
 					ProcessedRequestRecord dup = findProcessedRequestInTx(conn, activeRequestId(),
 							"setDocumentPermissions");
 					if (dup != null) {
 						DocumentSummary prev = reconstructDocumentSummaryAtVersionInTx(conn, channel, docName,
 								dup.resultVersion(), actorId);
-						conn.rollback();
 						return prev;
 					}
 					requireChannelSummary(conn, channel);
@@ -3327,10 +3675,7 @@ public class TigerTeamStore {
 					updated = toDocumentSummary(refreshed, finalOverrides, callerAccess);
 					recordProcessedRequestInTx(conn, "setDocumentPermissions", channel, docName, updated.version(),
 							System.currentTimeMillis());
-					commitHubChange(conn);
-				} catch (Exception e) {
-					conn.rollback();
-					throw e;
+					tx.commitHubChange();
 				}
 			} catch (SQLException e) {
 				throw new IllegalStateException("Failed to update permissions on " + docName, e);
@@ -3396,12 +3741,11 @@ public class TigerTeamStore {
 		List<StoreMutation> emitted = new ArrayList<>();
 
 		synchronized (writeLock) {
-			try (Connection conn = openConnection()) {
-				conn.setAutoCommit(false);
-				try {
+			try {
+				var conn = writer();
+				try (var tx = new WriteTransaction(conn)) {
 					ProcessedRequestRecord dup = findProcessedRequestInTx(conn, activeRequestId(), "deleteDocument");
 					if (dup != null) {
-						conn.rollback();
 						return;
 					}
 					requireChannelSummary(conn, channel);
@@ -3433,10 +3777,7 @@ public class TigerTeamStore {
 					recordProcessedRequestInTx(conn, "deleteDocument", channel, docName, ev.seq(),
 							System.currentTimeMillis());
 					taskHub.reconcile(conn, channel, emitted);
-					commitHubChange(conn);
-				} catch (Exception e) {
-					conn.rollback();
-					throw e;
+					tx.commitHubChange();
 				}
 			} catch (SQLException e) {
 				throw new IllegalStateException("Failed to delete document " + docName, e);
@@ -3476,13 +3817,12 @@ public class TigerTeamStore {
 		ChannelEvent event;
 
 		synchronized (writeLock) {
-			try (Connection conn = openConnection()) {
-				conn.setAutoCommit(false);
-				try {
+			try {
+				var conn = writer();
+				try (var tx = new WriteTransaction(conn)) {
 					ProcessedRequestRecord dup = findProcessedRequestInTx(conn, activeRequestId(), "postMessage");
 					if (dup != null) {
 						ChannelEvent prev = findEventBySeqInTx(conn, dup.resultVersion());
-						conn.rollback();
 						if (prev != null) {
 							return prev;
 						}
@@ -3584,10 +3924,7 @@ public class TigerTeamStore {
 					emitted.add(new StoreMutation(event, false, null));
 					recordProcessedRequestInTx(conn, "postMessage", channel, Long.toString(event.seq()), event.seq(),
 							System.currentTimeMillis());
-					commitHubChange(conn);
-				} catch (Exception e) {
-					conn.rollback();
-					throw e;
+					tx.commitHubChange();
 				}
 			} catch (SQLException e) {
 				throw new IllegalStateException("Failed to post message on channel " + channel, e);
@@ -4202,12 +4539,11 @@ public class TigerTeamStore {
 		LockResult result;
 
 		synchronized (writeLock) {
-			try (Connection conn = openConnection()) {
-				conn.setAutoCommit(false);
-				try {
+			try {
+				var conn = writer();
+				try (var tx = new WriteTransaction(conn)) {
 					LockResult replay = replayLockRequestInTx(conn, "acquireLock", channel, lockKey, agentId, nowMs);
 					if (replay != null) {
-						conn.rollback();
 						return replay;
 					}
 					requireChannelSummary(conn, channel);
@@ -4244,10 +4580,7 @@ public class TigerTeamStore {
 								contentionHint(taken, agentId));
 					}
 					touchMemberSeen(conn, channel, agentId, nowIso);
-					commitHubChange(conn);
-				} catch (Exception e) {
-					conn.rollback();
-					throw e;
+					tx.commitHubChange();
 				}
 			} catch (SQLException e) {
 				throw new IllegalStateException("Failed to acquire lock '" + lockKey + "' in channel " + channel, e);
@@ -4274,12 +4607,11 @@ public class TigerTeamStore {
 		LockResult result;
 
 		synchronized (writeLock) {
-			try (Connection conn = openConnection()) {
-				conn.setAutoCommit(false);
-				try {
+			try {
+				var conn = writer();
+				try (var tx = new WriteTransaction(conn)) {
 					LockResult replay = replayLockRequestInTx(conn, "renewLock", channel, lockKey, agentId, nowMs);
 					if (replay != null) {
-						conn.rollback();
 						return replay;
 					}
 					requireChannelSummary(conn, channel);
@@ -4298,10 +4630,7 @@ public class TigerTeamStore {
 								"");
 					}
 					touchMemberSeen(conn, channel, agentId, nowIso);
-					commitHubChange(conn);
-				} catch (Exception e) {
-					conn.rollback();
-					throw e;
+					tx.commitHubChange();
 				}
 			} catch (SQLException e) {
 				throw new IllegalStateException("Failed to renew lock '" + lockKey + "' in channel " + channel, e);
@@ -4326,12 +4655,11 @@ public class TigerTeamStore {
 		LockResult result;
 
 		synchronized (writeLock) {
-			try (Connection conn = openConnection()) {
-				conn.setAutoCommit(false);
-				try {
+			try {
+				var conn = writer();
+				try (var tx = new WriteTransaction(conn)) {
 					LockResult replay = replayLockRequestInTx(conn, "releaseLock", channel, lockKey, agentId, nowMs);
 					if (replay != null) {
-						conn.rollback();
 						return replay;
 					}
 					requireChannelSummary(conn, channel);
@@ -4348,10 +4676,7 @@ public class TigerTeamStore {
 						result = new LockResult(false, false, false, true, false, false, row.view(nowMs), nowIso, "");
 					}
 					touchMemberSeen(conn, channel, agentId, nowIso);
-					commitHubChange(conn);
-				} catch (Exception e) {
-					conn.rollback();
-					throw e;
+					tx.commitHubChange();
 				}
 			} catch (SQLException e) {
 				throw new IllegalStateException("Failed to release lock '" + lockKey + "' in channel " + channel, e);
@@ -4386,13 +4711,12 @@ public class TigerTeamStore {
 		LockResult result;
 
 		synchronized (writeLock) {
-			try (Connection conn = openConnection()) {
-				conn.setAutoCommit(false);
-				try {
+			try {
+				var conn = writer();
+				try (var tx = new WriteTransaction(conn)) {
 					LockResult replay = replayLockRequestInTx(conn, "forceReleaseLock", channel, lockKey, actorId,
 							nowMs);
 					if (replay != null) {
-						conn.rollback();
 						return replay;
 					}
 					requireChannelSummary(conn, channel);
@@ -4413,10 +4737,7 @@ public class TigerTeamStore {
 						recordLockRequestInTx(conn, "forceReleaseLock", channel, actorId, lockKey, ev.seq(), nowMs);
 						result = new LockResult(false, false, false, true, false, false, row.view(nowMs), nowIso, "");
 					}
-					commitHubChange(conn);
-				} catch (Exception e) {
-					conn.rollback();
-					throw e;
+					tx.commitHubChange();
 				}
 			} catch (SQLException e) {
 				throw new IllegalStateException("Failed to force-release lock '" + lockKey + "' in channel " + channel,
@@ -4469,9 +4790,9 @@ public class TigerTeamStore {
 	public int rebaseReplicatedLockLeases(long nowMs) {
 		String nowIso = Instant.ofEpochMilli(nowMs).toString();
 		synchronized (writeLock) {
-			try (Connection conn = openConnection()) {
-				conn.setAutoCommit(false);
-				try {
+			try {
+				var conn = writer();
+				try (var tx = new WriteTransaction(conn)) {
 					int rebased;
 					try (PreparedStatement ps = conn.prepareStatement("""
 							UPDATE channel_locks
@@ -4486,13 +4807,11 @@ public class TigerTeamStore {
 						rebased = ps.executeUpdate();
 					}
 					try (Statement st = conn.createStatement()) {
-						st.executeUpdate("UPDATE channel_locks SET replica_copy = 0 WHERE replica_copy = 1");
+						if (st.executeUpdate("UPDATE channel_locks SET replica_copy = 0 WHERE replica_copy = 1") > 0)
+							bumpState(conn);
 					}
-					conn.commit();
+					tx.finish();
 					return rebased;
-				} catch (Exception e) {
-					conn.rollback();
-					throw e;
 				}
 			} catch (SQLException e) {
 				throw new IllegalStateException("Failed to re-base replicated lock leases", e);
@@ -4837,15 +5156,16 @@ public class TigerTeamStore {
 	 * node. A lock gets back the end its last acquire or renewal gave it and nothing more; a lapsed
 	 * lock is left to the sweep.
 	 */
-	private void restoreLocksOfLiveOwnerInTx(Connection conn, String channel, String agentId, long nowMs)
+	private boolean restoreLocksOfLiveOwnerInTx(Connection conn, String channel, String agentId, long nowMs)
 			throws SQLException {
+		boolean altered = false;
 		List<LockRow> rows = listLockRowsOfOwnerInTx(conn, channel, agentId);
 		if (rows.isEmpty()) {
-			return;
+			return false;
 		}
 		ChannelMember owner = findMember(conn, channel, agentId);
 		if (owner == null || owner.presence() == AgentPresence.OFFLINE) {
-			return;
+			return false;
 		}
 		for (LockRow row : rows) {
 			if (row.expiresMs() <= nowMs) {
@@ -4867,10 +5187,11 @@ public class TigerTeamStore {
 					ps.setString(3, row.channel());
 					ps.setString(4, row.lockKey());
 					ps.setLong(5, row.acquiredSeq());
-					ps.executeUpdate();
+					altered |= ps.executeUpdate() > 0;
 				}
 			}
 		}
+		return altered;
 	}
 
 	private static boolean hasLocksInTx(Connection conn) throws SQLException {
@@ -5490,6 +5811,70 @@ public class TigerTeamStore {
 				mentions != null ? List.copyOf(mentions) : List.of(), now, channelSeq);
 	}
 
+	private record MirrorKey(String channel, String name) {
+	}
+
+	private record MirrorStamp(String sha, long size, java.nio.file.attribute.FileTime modified, Object fileKey) {
+	}
+
+	private final Map<MirrorKey, MirrorStamp> checkedMirrors = new HashMap<>();
+
+	private Map<MirrorKey, String> mirrorHashes(Connection conn) throws SQLException {
+		Map<MirrorKey, String> result = new HashMap<>();
+		if (config.mirrorMarkdown()) {
+			try (var s = conn.createStatement();
+					var rows = s.executeQuery("SELECT channel,name,sha256 FROM channel_documents")) {
+				while (rows.next())
+					result.put(new MirrorKey(rows.getString(1), rows.getString(2)), rows.getString(3));
+			}
+		}
+		return result;
+	}
+
+	// Check the actual file on first use and after replacement. A previous process may
+	// have stopped between committing the rows and updating the Markdown mirrors.
+	private boolean mirrorMatches(MirrorKey key, String sha, int size) {
+		Path file = dataDirPath.resolve("channels").resolve(key.channel()).resolve("docs").resolve(key.name());
+		try {
+			var attr = Files.readAttributes(file, java.nio.file.attribute.BasicFileAttributes.class,
+					java.nio.file.LinkOption.NOFOLLOW_LINKS);
+			if (!attr.isRegularFile() || attr.size() != size)
+				return false;
+			var stamp = new MirrorStamp(sha, attr.size(), attr.lastModifiedTime(), attr.fileKey());
+			if (stamp.equals(checkedMirrors.get(key)))
+				return true;
+			if (!sha.equals(sha256Hex(Files.readAllBytes(file))))
+				return false;
+			checkedMirrors.put(key, stamp);
+			return true;
+		} catch (IOException e) {
+			return false;
+		}
+	}
+
+	private void updateMirrors(Map<MirrorKey, String> previous, ClusterSnapshot snapshot, boolean replaced) {
+		if (!config.mirrorMarkdown())
+			return;
+		try {
+			for (var doc : snapshot.documents()) {
+				var key = new MirrorKey(normalizeChannelName(doc.channel()), normalizeDocName(doc.name()));
+				boolean unchanged = doc.sha256().equals(previous.remove(key));
+				if ((!replaced && !unchanged) || (unchanged && mirrorMatches(key, doc.sha256(), doc.sizeBytes())))
+					continue;
+				checkedMirrors.remove(key);
+				mirrorDocumentToDisk(key.channel(), key.name(), doc.content().getBytes(StandardCharsets.UTF_8));
+			}
+			if (!replaced)
+				return;
+			for (var key : previous.keySet()) {
+				checkedMirrors.remove(key);
+				deleteMirroredDocument(key.channel(), key.name());
+			}
+		} catch (RuntimeException e) {
+			LOG.warn("Replica committed but document mirroring failed", e);
+		}
+	}
+
 	private void mirrorDocumentToDisk(String channel, String docName, byte[] utf8) {
 		if (!config.mirrorMarkdown()) {
 			return;
@@ -6062,17 +6447,14 @@ public class TigerTeamStore {
 		List<StoreMutation> emitted = new ArrayList<>();
 
 		synchronized (writeLock) {
-			try (Connection conn = openConnection()) {
-				conn.setAutoCommit(false);
-				try {
+			try {
+				var conn = writer();
+				try (var tx = new WriteTransaction(conn)) {
 					markMemberOfflineInternal(conn, channel, agentId, expectedOwnerNodeId,
 							nonBlankOr(reason, "MCP session closed"), nowIso, emitted,
 							boundedActivity(lastCall, nowMs));
 					taskHub.reconcile(conn, channel, emitted);
-					commitHubChange(conn);
-				} catch (Exception e) {
-					conn.rollback();
-					throw e;
+					tx.commitHubChange();
 				}
 			} catch (SQLException e) {
 				throw new IllegalStateException("Failed to mark agent " + agentId + " offline", e);
@@ -6100,9 +6482,9 @@ public class TigerTeamStore {
 		List<StoreMutation> emitted = new ArrayList<>();
 
 		synchronized (writeLock) {
-			try (Connection conn = openConnection()) {
-				conn.setAutoCommit(false);
-				try {
+			try {
+				var conn = writer();
+				try (var tx = new WriteTransaction(conn)) {
 					if (req.clusterId() != null && !req.clusterId().isBlank()) {
 						try (Statement st = conn.createStatement();
 								ResultSet rs = st.executeQuery("SELECT cluster_id FROM cluster_meta WHERE id=1")) {
@@ -6110,6 +6492,7 @@ public class TigerTeamStore {
 								throw new IllegalArgumentException("Foreign heartbeat clusterId");
 						}
 					}
+					boolean changed = false;
 					String voterStorageId = req.storageInstanceId() != null ? req.storageInstanceId().trim() : "";
 					String voterUrl = (req.clusterUrl() != null && !req.clusterUrl().isBlank())
 							? req.clusterUrl().trim() : baseUrl;
@@ -6119,7 +6502,7 @@ public class TigerTeamStore {
 							String current = readVoterUrl(conn, voterStorageId, own ? null : nodeId, nowMs);
 							if (current == null
 									|| (!current.isEmpty() && (!loopbackUrl(voterUrl) || loopbackUrl(current)))) {
-								upsertClusterVoterInTx(conn, voterStorageId, nodeId, voterUrl, nowIso);
+								changed = upsertClusterVoterInTx(conn, voterStorageId, nodeId, voterUrl, nowIso);
 							}
 						}
 					}
@@ -6143,6 +6526,10 @@ public class TigerTeamStore {
 										protocol_version = excluded.protocol_version,
 									                              lease_receiver=excluded.lease_receiver,
 									                              lease_storage_id=excluded.lease_storage_id
+									                              WHERE mode<>excluded.mode OR base_url<>excluded.base_url OR online<>1
+									                              OR active_agent_count<>excluded.active_agent_count OR protocol_version<>excluded.protocol_version
+									                              OR (excluded.os<>'' AND os<>excluded.os) OR (excluded.arch<>'' AND arch<>excluded.arch)
+									                              OR (excluded.server_version<>'' AND server_version<>excluded.server_version)
 									""")) {
 						ps.setString(1, nodeId);
 						ps.setString(2, mode.name());
@@ -6156,12 +6543,25 @@ public class TigerTeamStore {
 						ps.setInt(10, nodeProtoVersion);
 						ps.setString(11, leases.receiver());
 						ps.setString(12, voterStorageId);
-						ps.executeUpdate();
+						if (ps.executeUpdate() > 0)
+							changed = true;
+						else
+							try (var timing = conn.prepareStatement(
+									"""
+											UPDATE cluster_nodes SET last_heartbeat_at=?,lease_expires_ms=?,lease_receiver=?,lease_storage_id=? WHERE node_id=?
+											""")) {
+								timing.setString(1, nowIso);
+								timing.setLong(2, expiresAt);
+								timing.setString(3, leases.receiver());
+								timing.setString(4, voterStorageId);
+								timing.setString(5, nodeId);
+								timing.executeUpdate();
+							}
 					}
 
 					for (ChannelAgentRef disc : disconnected) {
 						if (disc != null && disc.channel() != null && disc.agentId() != null) {
-							markMemberOfflineInternal(conn, normalizeChannelName(disc.channel()),
+							changed |= markMemberOfflineInternal(conn, normalizeChannelName(disc.channel()),
 									validateAgentId(disc.agentId(), false), nodeId, "MCP session closed", nowIso,
 									emitted, boundedActivity(disc.lastToolCallAt(), nowMs));
 						}
@@ -6199,24 +6599,33 @@ public class TigerTeamStore {
 								ps.setString(11, normalizeChannelName(ref.channel()));
 								ps.setString(12, validateAgentId(ref.agentId(), false));
 								ps.setString(13, nodeId);
-								ps.executeUpdate();
+								var previous = changed ? null : findMember(conn, normalizeChannelName(ref.channel()),
+										validateAgentId(ref.agentId(), false));
+								if (ps.executeUpdate() > 0 && previous != null) {
+									changed = previous.presence() != AgentPresence.ONLINE
+											|| !nodeId.equals(previous.ownerNodeId())
+											|| !nodeServerVersion.isEmpty()
+													&& !nodeServerVersion.equals(previous.serverVersion())
+											|| nodeProtoVersion != previous.protocolVersion()
+											// A live wait is Hub-local and never restored by an import.
+											|| (req.taskState() != null) != previous.supportsTasks();
+								}
 							}
 						}
 						// A member this node reports live keeps its locks, even if a late heartbeat had it OFFLINE.
 						if (hasLocksInTx(conn)) {
 							for (ChannelAgentRef ref : active) {
 								if (ref != null && ref.channel() != null && ref.agentId() != null) {
-									restoreLocksOfLiveOwnerInTx(conn, normalizeChannelName(ref.channel()),
+									changed |= restoreLocksOfLiveOwnerInTx(conn, normalizeChannelName(ref.channel()),
 											validateAgentId(ref.agentId(), false), nowMs);
 								}
 							}
 						}
 					}
 
-					conn.commit();
-				} catch (Exception e) {
-					conn.rollback();
-					throw e;
+					if (changed)
+						bumpState(conn);
+					tx.finish();
 				}
 			} catch (SQLException e) {
 				throw new IllegalStateException("Failed to record heartbeat for node " + nodeId, e);
@@ -6238,14 +6647,12 @@ public class TigerTeamStore {
 		List<StoreMutation> emitted = new ArrayList<>();
 
 		synchronized (writeLock) {
-			try (Connection conn = openConnection()) {
-				conn.setAutoCommit(false);
-				try {
-					markNodeAndHostedAgentsOfflineInternal(conn, deadNodeId, why, nowIso, emitted);
-					conn.commit();
-				} catch (Exception e) {
-					conn.rollback();
-					throw e;
+			try {
+				var conn = writer();
+				try (var tx = new WriteTransaction(conn)) {
+					if (markNodeAndHostedAgentsOfflineInternal(conn, deadNodeId, why, nowIso, emitted) > 0)
+						bumpState(conn);
+					tx.finish();
 				}
 			} catch (SQLException e) {
 				throw new IllegalStateException("Failed to mark node " + deadNodeId + " offline", e);
@@ -6341,9 +6748,9 @@ public class TigerTeamStore {
 		int transitions = 0;
 
 		synchronized (writeLock) {
-			try (Connection conn = openConnection()) {
-				conn.setAutoCommit(false);
-				try {
+			try {
+				var conn = writer();
+				try (var tx = new WriteTransaction(conn)) {
 					// 1. Reap remote MCP instances whose heartbeat lease has expired.
 					List<String> expiredNodes = new ArrayList<>();
 					try (PreparedStatement ps = conn.prepareStatement("""
@@ -6409,12 +6816,11 @@ public class TigerTeamStore {
 					transitions += sweepLocksInTx(conn, nowMs, nowIso, emitted);
 
 					boolean taskChanges = taskHub.sweep(conn, nowMs, emitted, false);
-					conn.commit();
+					if (transitions > 0 || taskChanges)
+						bumpState(conn);
+					tx.finish();
 					if (taskChanges)
 						taskHub.changed();
-				} catch (Exception e) {
-					conn.rollback();
-					throw e;
 				}
 			} catch (SQLException e) {
 				throw new IllegalStateException("Failed to expire stale leases", e);
@@ -6649,6 +7055,7 @@ public class TigerTeamStore {
 		try (Connection conn = openConnection()) {
 			conn.setAutoCommit(false);
 			try {
+				var replica = replicaHead(conn);
 				String exportedClusterId = "";
 				String exportedStorageId = this.storageInstanceId;
 				try (PreparedStatement ps = conn
@@ -6774,9 +7181,10 @@ public class TigerTeamStore {
 				return new ClusterSnapshot(hubNodeId, hubEpoch, maxSeq, dataDirPath.toString(), exportedClusterId,
 						exportedStorageId, channels, members, memberTokenHashes, documents, events, voters,
 						processedReqs, localProtocolVersion, localMinProtocolVersion, locks, taskData.tasks(),
-						taskData.counters(), taskData.requests(), taskHub.stateName(), taskState.stamp().taskEpoch(),
-						taskState.stamp().taskRevision(), taskState.stamp().taskDigest(), taskState.history(),
-						taskState.ancestors());
+						taskData.counters(), taskData.requests(),
+						"ESTABLISHED".equals(replica.tasks()) ? "ESTABLISHED" : "PENDING",
+						taskState.stamp().taskEpoch(), taskState.stamp().taskRevision(), taskState.stamp().taskDigest(),
+						taskState.history(), taskState.ancestors(), replica.version(), replica.error());
 			} catch (Exception e) {
 				conn.rollback();
 				throw e;
@@ -6832,16 +7240,20 @@ public class TigerTeamStore {
 		}
 
 		synchronized (writeLock) {
-			try (Connection conn = openConnection(); ImportBackup backup = new ImportBackup()) {
-				conn.setAutoCommit(false);
-				try {
+			try (ImportBackup backup = new ImportBackup()) {
+				var conn = writer();
+				try (var tx = new WriteTransaction(conn)) {
+					// Serialize the version test with every installer, including the unlocked timeout path.
+					try (var writer = conn.createStatement()) {
+						writer.executeUpdate("UPDATE cluster_meta SET state_version=state_version WHERE id=1");
+					}
 					ImportHead head = readImportHead(conn, snapshot);
 					if (head == null) {
-						conn.rollback();
 						return SnapshotImportOutcome.REJECTED_STALE;
 					}
 					boolean backedUp = false;
 					boolean tasksChanged = false;
+					boolean incomplete = false;
 					for (int attempt = 0;; attempt++) {
 						if (attempt >= 6)
 							throw new SQLException("Task history changed repeatedly during backup");
@@ -6849,18 +7261,19 @@ public class TigerTeamStore {
 						if (backedUp) {
 							head = readImportHead(conn, snapshot);
 							if (head == null) {
-								conn.rollback();
 								return SnapshotImportOutcome.REJECTED_STALE;
 							}
 						}
+						var previous = replicaHead(conn);
 						var local = TigerTeamTaskReplication.state(conn, mapper);
 						var action = TigerTeamTaskReplication.decide(snapshot, local,
 								TigerTeamTaskReplication.empty(conn));
-						if (action == TigerTeamTaskReplication.Import.KEEP)
+						if (action == TigerTeamTaskReplication.Import.KEEP) {
+							incomplete = previous.incomplete() && !"ESTABLISHED".equals(snapshot.tasksState());
 							break;
+						}
 						if (action == TigerTeamTaskReplication.Import.BACKUP && !backedUp) {
-							conn.rollback();
-							conn.setAutoCommit(true);
+							rollbackWriter(conn);
 							boolean copied = false;
 							String error = "";
 							try {
@@ -6881,20 +7294,19 @@ public class TigerTeamStore {
 							}
 							head = readImportHead(conn, snapshot);
 							if (head == null) {
-								conn.rollback();
 								return SnapshotImportOutcome.REJECTED_STALE;
 							}
 							if (!local.equals(TigerTeamTaskReplication.state(conn, mapper)))
 								continue;
 							if (!error.isEmpty()) {
-								taskHub.importIssue(error);
+								incomplete = true;
 								break;
 							}
 							if (!copied)
 								continue;
 						}
 						tasksChanged = TigerTeamTaskReplication.replace(conn, mapper, snapshot, local);
-						taskHub.importIssue("");
+						incomplete = false;
 						break;
 					}
 					boolean adoptingExistingClusterIntoEmptyStore = head.adopting();
@@ -6918,7 +7330,10 @@ public class TigerTeamStore {
 							localReqCount = rs.getLong(2);
 						}
 					}
-					if (!backedUp && !adoptingExistingClusterIntoEmptyStore && pendingSyncEpoch == 0L
+					var before = replicaHead(conn);
+					if (!before.stale() && !before.incomplete() && !incomplete && before.epoch() == snapshot.hubEpoch()
+							&& (snapshot.stateVersion() == null || snapshot.stateVersion() == before.version())
+							&& !backedUp && !adoptingExistingClusterIntoEmptyStore && pendingSyncEpoch == 0L
 							&& verifiedLogEpoch >= snapshot.hubEpoch() && lastImportedEpoch > 0
 							&& snapshot.hubEpoch() == lastImportedEpoch && snapshot.globalLastSeq() == lastImportedSeq
 							&& localMaxEventSeq == snapshot.globalLastSeq()
@@ -6933,9 +7348,7 @@ public class TigerTeamStore {
 								.equals(lockSignatures(snapshot.locks()));
 						boolean requestsCurrent = processedRequestSignatures(readProcessedRequestsInTx(conn))
 								.equals(processedRequestSignatures(snapshot.processedRequests()));
-						if (locksCurrent && requestsCurrent && !tasksChanged) {
-							conn.rollback();
-						} else {
+						if (!locksCurrent || !requestsCurrent || tasksChanged) {
 							if (tasksChanged && snapshot.members() != null) {
 								try (var p = conn.prepareStatement(
 										"UPDATE channel_members SET active_milestone=?, files_touched=?, last_seen_at=?, status=?,supports_tasks=? WHERE channel=? AND agent_id=?")) {
@@ -6961,12 +7374,16 @@ public class TigerTeamStore {
 								}
 								insertProcessedRequestsInTx(conn, snapshot);
 							}
-							conn.commit();
 						}
-						taskHub.imported(snapshot);
+						var mirrors = mirrorHashes(conn);
+						var installed = finishImport(conn, snapshot, incomplete, true);
+						tx.finish();
+						taskHub.adopt(installed);
+						updateMirrors(mirrors, snapshot, false);
 						return SnapshotImportOutcome.ALREADY_CURRENT;
 					}
 
+					var previousMirrors = mirrorHashes(conn);
 					try (Statement st = conn.createStatement()) {
 						st.execute("DELETE FROM channel_locks");
 						st.execute("DELETE FROM channel_events");
@@ -7158,7 +7575,6 @@ public class TigerTeamStore {
 								}
 							}
 						}
-						mirrorDocumentToDisk(safeCh, safeDoc, doc.content().getBytes(StandardCharsets.UTF_8));
 					}
 
 					// Snapshots carry complete history. Even a protocol 1 snapshot can be numbered
@@ -7259,14 +7675,15 @@ public class TigerTeamStore {
 						}
 					}
 
-					conn.commit();
+					var installed = finishImport(conn, snapshot, incomplete, seqVerified);
+					tx.finish();
+					// Let the keeper copy WAL frames while we update the Markdown mirrors.
+					if (checkpoints != null)
+						checkpoints.execute(this::checkpoint);
 					backup.committed();
-					taskHub.imported(snapshot);
+					taskHub.adopt(installed);
+					updateMirrors(previousMirrors, snapshot, true);
 					return SnapshotImportOutcome.APPLIED;
-				} catch (Exception e) {
-					if (!conn.getAutoCommit())
-						conn.rollback();
-					throw e;
 				}
 			} catch (SQLException e) {
 				throw new IllegalStateException("Failed to import cluster snapshot", e);

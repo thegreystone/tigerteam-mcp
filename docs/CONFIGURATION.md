@@ -51,3 +51,40 @@ Set an identical `TIGERTEAM_AUTH_TOKEN=<strong-random-secret>` in the MCP server
 
 ### C. Cross-Subnet / Tailscale / Firewall-Friendly Fixed Port
 When multicast UDP is not routed across subnets (e.g. Tailscale or a cloud VM), pick an initial Hub machine with `TIGERTEAM_AUTH_TOKEN=<secret>`, `TIGERTEAM_LAN_PORT=8443`, and `TIGERTEAM_LAN_ADVERTISE_HOST=<this-node-tailscale-ip>`, and set `TIGERTEAM_AUTH_TOKEN=<secret>`, `TIGERTEAM_HUB_URL=https://<hub-tailscale-ip>:8443`, and `TIGERTEAM_LAN_ADVERTISE_HOST=<this-node-tailscale-ip>` on remote machines so quorum voting and automatic failover reach peers over their overlay IPs.
+
+## 3. Replication diagnostics
+
+Spokes combine event notifications and normally download one full snapshot per remote data directory
+when the Hub's state changes. Spokes that share the active Hub's database read it directly. The Hub
+shares snapshot exports and uses gzip for larger responses when the requesting Spoke supports it.
+These behaviours need no configuration.
+
+Check `getClusterStatus` on each process. Its `replication` section reports the following measures.
+
+- `stateVersion` changes even for updates such as a lock renewal. Compare versions only within the same
+  Hub epoch. `replicaFresh` reports the local freshness check. It does not establish a voting majority.
+- `full` counts full downloads, `shared` counts local Hub reads, `sibling` counts reuse of another
+  process's work, and `unchanged` counts checks that found the local version current. `delta` is reserved.
+- `lastSyncAt`, `lastFallbackReason` and `bytesReceived` help explain Spoke traffic. The Hub reports
+  `snapshotExports` and `snapshotBytesSent`. Counters restart with the process.
+- `lastError` and `lastErrorAt` identify the last replication failure. Compare its time with
+  `lastSyncAt` to see whether a sync has since succeeded. Repeated warnings are limited to one per minute.
+- `longestHeartbeatMs` measures the slowest Spoke heartbeat request since startup, including timeouts.
+  `heartbeatErrors` counts failed requests. Compare the count before and after the period of interest.
+
+Each process reuses a dedicated SQLite writer. Replaying a stored request releases the writer
+reservation without trying to reacquire it. A second connection runs passive checkpoints every
+two seconds and after each full snapshot replacement. The checkpoint can run while the replica
+updates Markdown mirrors, so the next import can reuse write-ahead log space. Heartbeat requests
+don't have to copy the log into the database. SQLite limits the retained log to 64 MiB on reuse.
+Long reads, large writes or overlapping imports can temporarily grow it beyond that size. After
+a quiet period the checkpoint worker also tries to truncate an oversized log. Leave the `-wal`
+and `-shm` files in place. Replicas update Markdown mirrors after committing a snapshot and check
+existing files for changes on subsequent imports.
+
+During a rolling upgrade, restart **all processes sharing a data directory together**. An older Spoke
+can overwrite replicated data while leaving the version unchanged. A current Spoke checks for this
+even without connected clients and requests a full repair. Until repair finishes, local reads can be
+stale. Repeated older-writer warnings or frequent full downloads are reasons to check for old sessions.
+Leave `replica-sync.lock` and `replica-sync.retry` in place. If a task backup fails, the replica keeps
+its local tasks and retries the backup while other data continues to sync.

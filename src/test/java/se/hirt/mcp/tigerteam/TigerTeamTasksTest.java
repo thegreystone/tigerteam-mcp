@@ -39,6 +39,7 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Set;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
@@ -49,6 +50,14 @@ import static org.junit.jupiter.api.Assertions.*;
 import static se.hirt.mcp.tigerteam.TigerTeamTasks.obj;
 
 class TigerTeamTasksTest {
+	private final java.util.List<TigerTeamStore> stores = new java.util.ArrayList<>();
+
+	@org.junit.jupiter.api.AfterEach
+	void closeStores() {
+		stores.forEach(TigerTeamStore::close);
+		stores.clear();
+	}
+
 	private static final String CH = "ships";
 	@TempDir
 	Path root;
@@ -87,6 +96,7 @@ class TigerTeamTasksTest {
 				}
 				});
 		s.init();
+		stores.add(s);
 		return s;
 	}
 
@@ -367,6 +377,161 @@ class TigerTeamTasksTest {
 	}
 
 	@Test
+	void waitingFlagAloneDoesNotInvalidateTheSnapshot() {
+		long now = System.currentTimeMillis();
+		long version = -1;
+		for (boolean waiting : List.of(false, true, false, true, false)) {
+			var ref = new TigerTeamModel.ChannelAgentRef(CH, "alice", true, waiting, "");
+			var hb = new TigerTeamModel.NodeHeartbeatRequest("hub", TigerTeamModel.ClusterMode.HUB, 5,
+					"http://127.0.0.1:11", "Windows", "AMD64", List.of(ref), List.of(), hub.storageInstanceId(),
+					"http://127.0.0.1:11", "1", 2, hub.clusterId(), hub.taskHub().stamp());
+			hub.recordNodeHeartbeat(hb, now++, 10000);
+			if (version < 0)
+				version = hub.stateVersion();
+			assertEquals(version, hub.stateVersion());
+			assertEquals(waiting, hub.listAgents(CH, null, Set.of()).stream().filter(a -> a.agentId().equals("alice"))
+					.findFirst().orElseThrow().waitingForEvents());
+		}
+	}
+
+	@Test
+	void heartbeatWaitsForConcurrentWriter() throws Exception {
+		var hb = new TigerTeamModel.NodeHeartbeatRequest("remote", TigerTeamModel.ClusterMode.SPOKE, 5,
+				"http://127.0.0.1:32000", "Windows", "AMD64", List.of(), List.of(), "other", "http://127.0.0.1:32000",
+				"test", 2, hub.clusterId());
+		long version = hub.stateVersion();
+		var started = new CountDownLatch(1);
+		try (var pool = Executors.newVirtualThreadPerTaskExecutor(); var db = hub.openWriteConnection()) {
+			db.setAutoCommit(false);
+			try (var st = db.createStatement()) {
+				st.executeUpdate("UPDATE cluster_meta SET cluster_id=cluster_id WHERE id=1");
+			}
+			var result = pool.submit(() -> {
+				started.countDown();
+				hub.recordNodeHeartbeat(hb, System.currentTimeMillis(), 10000);
+			});
+			assertTrue(started.await(3, java.util.concurrent.TimeUnit.SECONDS));
+			Thread.sleep(300);
+			db.setAutoCommit(true);
+			result.get(5, java.util.concurrent.TimeUnit.SECONDS);
+			assertEquals(version + 1, hub.stateVersion());
+		}
+	}
+
+	@Test
+	void heartbeatVersionTracksIdentityAndPresenceButNotTimes() {
+		long time = System.currentTimeMillis();
+		var heartbeat = new TigerTeamModel.NodeHeartbeatRequest("remote", TigerTeamModel.ClusterMode.SPOKE, 5,
+				"http://127.0.0.1:32000", "Windows", "AMD64", List.of(), List.of(), "other", "http://127.0.0.1:32000");
+		long v = hub.stateVersion();
+		hub.recordNodeHeartbeat(heartbeat, time, 10000);
+		assertEquals(v + 1, hub.stateVersion());
+		hub.recordNodeHeartbeat(heartbeat, time + 500, 10000);
+		assertEquals(v + 1, hub.stateVersion());
+		hub.markNodeOffline("remote", "test", time + 1000);
+		assertEquals(v + 2, hub.stateVersion());
+		hub.recordNodeHeartbeat(heartbeat, time + 1500, 10000);
+		assertEquals(v + 3, hub.stateVersion());
+		hub.upsertClusterVoter("other", "remote", "http://127.0.0.1:32001");
+		assertEquals(v + 4, hub.stateVersion());
+		hub.upsertClusterVoter("other", "remote", "http://127.0.0.1:32001");
+		assertEquals(v + 4, hub.stateVersion());
+	}
+
+	@Test
+	void equalTailWriterFencesAndOlderImportRepair() throws Exception {
+		var replica = newIsolatedStore(root.resolve("peer"));
+		var sibling = newIsolatedStore(root.resolve("peer"));
+		var now = System.currentTimeMillis();
+		hub.acquireLock(CH, "alice", "build", 600, "first", now);
+		var first = hub.exportClusterSnapshot("hub", 5);
+		assertTrue(replica.importClusterSnapshot(first));
+		assertTrue(replica.replicaHead().fresh(5));
+		hub.renewLock(CH, "alice", "build", 800, now + 1000);
+		var next = hub.exportClusterSnapshot("hub", 5);
+		assertEquals(first.globalLastSeq(), next.globalLastSeq());
+		assertTrue(next.stateVersion() > first.stateVersion());
+		assertTrue(sibling.importClusterSnapshot(next));
+		assertEquals(TigerTeamStore.SnapshotImportOutcome.REJECTED_STALE,
+				replica.importClusterSnapshotWithOutcome(first));
+		assertTrue(replica.replicaHead().fresh(5));
+		replica.recordPendingSpokeTransition(5, "hub", true);
+		replica.recordVerifiedReplicaSync(5, next.globalLastSeq());
+		assertTrue(replica.replicaHead().fresh(5));
+		try (var c = replica.openConnection(); var s = c.createStatement()) {
+			c.setAutoCommit(false);
+			s.executeUpdate("DELETE FROM channel_locks");
+			c.rollback();
+			assertFalse(replica.replicaHead().marked());
+			s.executeUpdate("DELETE FROM channels");
+			s.executeUpdate("UPDATE cluster_meta SET local_hub_epoch=last_imported_epoch");
+			c.commit();
+		}
+		assertTrue(sibling.replicaHead().marked());
+		assertTrue(sibling.importClusterSnapshot(next));
+		assertEquals(1, replica.listLocks(CH, null, null, now).size());
+		assertTrue(replica.replicaHead().fresh(5));
+		try (var c = replica.openConnection(); var s = c.createStatement()) {
+			s.executeUpdate("UPDATE cluster_meta SET task_digest=task_digest");
+			assertTrue(replica.replicaHead().marked());
+			assertTrue(replica.importClusterSnapshot(next));
+			s.executeUpdate(
+					"INSERT INTO processed_requests(request_id,op,channel,target_id,result_version,created_ms) VALUES ('a','x','ships','b',0,10)");
+			assertTrue(sibling.replicaHead().marked());
+			assertTrue(sibling.importClusterSnapshot(next));
+			s.executeUpdate(
+					"UPDATE cluster_meta SET last_imported_epoch=6,local_hub_epoch=6,state_version=1000,replica_stale=1");
+		}
+		var epochSix = hub.exportClusterSnapshot("hub", 6);
+		assertTrue(epochSix.stateVersion() < 1000);
+		assertTrue(replica.importClusterSnapshot(epochSix));
+		assertTrue(sibling.replicaHead().fresh(6));
+		assertEquals(epochSix.stateVersion(), sibling.stateVersion());
+		assertEquals(TigerTeamStore.SnapshotImportOutcome.REJECTED_STALE,
+				sibling.importClusterSnapshotWithOutcome(next));
+	}
+
+	@Test
+	void exportIsSharedOnlyAboveArrivalVersion() throws Exception {
+		hub.writeDocument(CH, "long.md", "lead", "Hello".repeat(1000), 0L, "seed", null, null, Map.of());
+		var snapshot = hub.exportClusterSnapshot("hub", 5);
+		try (var publisher = new SnapshotPublisher()) {
+			var started = new CountDownLatch(1);
+			var resume = new CountDownLatch(1);
+			var first = publisher.request("hub", 5, snapshot.stateVersion(), true, mapper, () -> {
+				started.countDown();
+				try {
+					resume.await(5, java.util.concurrent.TimeUnit.SECONDS);
+				} catch (InterruptedException e) {
+					throw new IllegalStateException(e);
+				}
+				return snapshot;
+			});
+			assertTrue(started.await(3, java.util.concurrent.TimeUnit.SECONDS));
+			var followers = new ArrayList<java.util.concurrent.CompletableFuture<SnapshotPublisher.Payload>>();
+			for (int i = 0; i < 19; i++)
+				followers.add(publisher.request("hub", 5, snapshot.stateVersion(), false, mapper, () -> snapshot));
+			hub.upsertClusterVoter("x", "other", "http://127.0.0.1:32123");
+			var later = hub.exportClusterSnapshot("hub", 5);
+			var last = publisher.request("hub", 5, later.stateVersion(), true, mapper, () -> later);
+			resume.countDown();
+			assertTrue(first.get().gzip());
+			byte[] plain = mapper.writeValueAsBytes(snapshot);
+			try (var input = SnapshotPublisher.decoded(new java.io.ByteArrayInputStream(first.get().bytes()), true,
+					plain.length)) {
+				assertArrayEquals(plain, input.readAllBytes());
+			}
+			for (var f : followers) {
+				assertFalse(f.get().gzip());
+				assertArrayEquals(plain, f.get().bytes());
+				assertEquals(snapshot.stateVersion(), f.get().version());
+			}
+			assertEquals(later.stateVersion(), last.get().version());
+			assertEquals(2, publisher.exports.get());
+		}
+	}
+
+	@Test
 	void majorityConflictAndForkBackup() throws Exception {
 		var old = make("one");
 		var peer = newIsolatedStore(root.resolve("peer"));
@@ -385,6 +550,7 @@ class TigerTeamTasksTest {
 				obj("requestId", "resolve", "action", "USE_HUB_TASKS", "taskHistoryId", old.get("taskHistoryId"),
 						"expectedRevision", behind.taskRevision()));
 		assertEquals(true, result.get("accepted"));
+		var lower = peer.exportClusterSnapshot("peer", 6L);
 		peer.postMessage(CH, "lead", "CHAT", "branch", "event after resolution", List.of());
 		var newHub = peer.exportClusterSnapshot("peer", 6L);
 		assertEquals(1, newHub.tasks().size());
@@ -395,12 +561,30 @@ class TigerTeamTasksTest {
 		assertEquals(newHub.globalLastSeq(), hub.globalLastEventSeq());
 		assertEquals(advanced, hub.taskHub().stamp());
 		assertNotNull(hub.backupError());
+		assertTrue(hub.replicaHead().incomplete());
+		assertTrue(hub.replicaHead().fresh(6));
+		var sibling = newIsolatedStore(hub.dataDirPath());
+		assertEquals("Task backup failed. Local tasks preserved.", sibling.taskHub().issue());
+		assertFalse(sibling.retryTaskBackup());
+		assertEquals(TigerTeamStore.SnapshotImportOutcome.REJECTED_STALE,
+				sibling.importClusterSnapshotWithOutcome(lower));
+		try (var c = sibling.openConnection(); var stmt = c.createStatement()) {
+			stmt.executeUpdate("UPDATE cluster_meta SET task_digest=task_digest");
+		}
+		assertTrue(hub.replicaHead().marked());
+		assertTrue(sibling.importClusterSnapshot(newHub));
+		assertFalse(hub.replicaHead().marked());
+		assertTrue(sibling.replicaHead().incomplete());
 		Files.move(backups, backups.resolveSibling("obstruction"));
 		Files.createDirectories(backups);
 		Files.writeString(
 				backups.resolve(saved.taskHistoryId() + "-" + saved.taskRevision() + "-" + saved.taskDigest() + ".db"),
 				"damaged copy");
-		hub.importClusterSnapshot(newHub);
+		assertTrue(sibling.retryTaskBackup());
+		assertTrue(sibling.importClusterSnapshot(newHub));
+		assertFalse(hub.replicaHead().incomplete());
+		assertEquals(newHub.stateVersion(), hub.stateVersion());
+		hub.taskHub().adopt(hub.replicaHead());
 		assertNull(hub.backupError());
 		Path backup;
 		try (var list = Files.list(backups)) {

@@ -84,6 +84,13 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 @QuarkusTest
 @TestProfile(TigerTeamAgentGuidTest.OwnServer.class)
 class TigerTeamAgentGuidTest {
+	private final java.util.List<TigerTeamStore> stores = new java.util.ArrayList<>();
+
+	@org.junit.jupiter.api.AfterEach
+	void closeStores() {
+		stores.forEach(TigerTeamStore::close);
+		stores.clear();
+	}
 
 	/**
 	 * Gives this class a server and a data directory of its own: one test resets a session through
@@ -1203,6 +1210,7 @@ class TigerTeamAgentGuidTest {
 				}
 				});
 		s.init();
+		stores.add(s);
 		return s;
 	}
 

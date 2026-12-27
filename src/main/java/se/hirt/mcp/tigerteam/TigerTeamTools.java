@@ -1178,13 +1178,18 @@ public class TigerTeamTools {
 		int timeout = timeoutSeconds != null ? timeoutSeconds : 30;
 		int max = limit != null ? limit : 50;
 
-		Uni<Void> preSync = (cluster.mode() == TigerTeamModel.ClusterMode.SPOKE) ? Uni.createFrom().<Void> item(() -> {
-			cluster.syncSnapshotFromActiveHub();
-			return null;
-		}).runSubscriptionOn(Infrastructure.getDefaultWorkerPool()) : Uni.createFrom().voidItem();
-
-		return preSync.chain(() -> eventHub.waitForEvents(normChannel, afterSeq, max, timeout, types, audience.target(),
-				cancellation, progress, audience.activity())).map(poll -> {
+		// Both the immediate poll and the post-registration poll touch SQLite, even
+		// on the Hub. Keep registration synchronous for callers already on a worker.
+		var wait = Uni.createFrom().deferred(() -> {
+			if (cluster.mode() == TigerTeamModel.ClusterMode.SPOKE)
+				cluster.syncBeforeWait(timeout);
+			return eventHub.waitForEvents(normChannel, afterSeq, max, timeout, types, audience.target(), cancellation,
+					progress, audience.activity());
+		});
+		return Uni.createFrom().deferred(
+				() -> io.vertx.core.Context.isOnEventLoopThread() || cluster.mode() == TigerTeamModel.ClusterMode.SPOKE
+						? wait.runSubscriptionOn(Infrastructure.getDefaultWorkerPool()) : wait)
+				.map(poll -> {
 					List<ChannelEvent> events = view.apply(poll.events());
 					Map<String, Object> payload = new LinkedHashMap<>();
 					payload.put("channel", normChannel);

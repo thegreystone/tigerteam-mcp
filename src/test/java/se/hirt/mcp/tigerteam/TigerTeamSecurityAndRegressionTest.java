@@ -105,6 +105,13 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  */
 @QuarkusTest
 class TigerTeamSecurityAndRegressionTest {
+	private final java.util.List<TigerTeamStore> stores = new java.util.ArrayList<>();
+
+	@org.junit.jupiter.api.AfterEach
+	void closeStores() {
+		stores.forEach(TigerTeamStore::close);
+		stores.clear();
+	}
 
 	@Inject
 	TigerTeamClusterService cluster;
@@ -120,6 +127,41 @@ class TigerTeamSecurityAndRegressionTest {
 
 	@Inject
 	ObjectMapper mapper;
+
+	@Inject
+	TigerTeamConfig waitConfig;
+
+	@Inject
+	io.vertx.core.Vertx waitVertx;
+
+	@Test
+	void hubWaitPollsRunOffTheEventLoop() throws Exception {
+		assertEquals(TigerTeamModel.ClusterMode.HUB, cluster.mode());
+		var polls = new CopyOnWriteArrayList<Boolean>();
+		var local = new TigerTeamTools();
+		local.cluster = cluster;
+		local.mapper = mapper;
+		local.eventHub = new TigerTeamEventHub();
+		local.eventHub.config = waitConfig;
+		local.eventHub.store = new TigerTeamStore() {
+			@Override
+			public TigerTeamModel.PollResult pollEventsWithCursor(
+				String channel, long after, int limit, Set<EventType> filter, String target) {
+				polls.add(io.vertx.core.Context.isOnEventLoopThread());
+				if (polls.size() == 1)
+					return new TigerTeamModel.PollResult(List.of(), 0);
+				var event = new ChannelEvent(1, channel, EventType.MESSAGE_POSTED, "alice", null, "hello",
+						Map.of("body", "hello"), List.of(), Instant.now().toString());
+				return new TigerTeamModel.PollResult(List.of(event), 1);
+			}
+		};
+		var result = new CompletableFuture<ToolResponse>();
+		waitVertx.runOnContext(
+				ignored -> local.waitForEvents("worker-wait", 0, 2, 10, null, false, null, null, null, null, null)
+						.subscribe().with(result::complete, result::completeExceptionally));
+		result.get(5, java.util.concurrent.TimeUnit.SECONDS);
+		assertEquals(List.of(false, false), polls);
+	}
 
 	@Test
 	void snapshotImportWakesRegisteredWaiterAndDeliversAllPaginatedSseDeltas() throws Exception {
@@ -1513,6 +1555,48 @@ class TigerTeamSecurityAndRegressionTest {
 		assertFalse(coordDoc.acl().agentOverrides().containsKey("coord"));
 	}
 
+	@Test
+	void replicaMirrorsOnlyCommittedChangesAndRepairsStaleFiles(
+		@TempDir
+		Path dir) throws Exception {
+		var hub = newIsolatedStore(dir.resolve("hub"));
+		hub.allocateNextHubEpoch(5L);
+		hub.joinChannel("docs", "coord", "Coordinator", "agy", null, null, "COORDINATOR", false, null);
+		hub.writeDocument("docs", "notes.md", "coord", "first", 0L, "seed", null, null, null);
+		var root = dir.resolve("copy");
+		var file = root.resolve("channels/docs/docs/notes.md");
+		var replica = newIsolatedStore(root, true);
+		var original = hub.exportClusterSnapshot("hub", 5);
+		replica.importClusterSnapshot(original);
+		assertEquals("first", Files.readString(file));
+		Files.setLastModifiedTime(file, java.nio.file.attribute.FileTime.fromMillis(100000));
+		var stamp = Files.getLastModifiedTime(file);
+		hub.writeDocument("docs", "other.md", "coord", "other", 0L, "another", null, null, null);
+		var next = hub.exportClusterSnapshot("hub", 5);
+		replica.importClusterSnapshot(next);
+		assertEquals(stamp, Files.getLastModifiedTime(file));
+		replica.close();
+		Files.writeString(file, "wrong");
+		Files.setLastModifiedTime(file, stamp);
+		var reopened = newIsolatedStore(root, true);
+		reopened.importClusterSnapshot(next);
+		assertEquals("first", Files.readString(file));
+		hub.writeDocument("docs", "notes.md", "coord", "second", 1L, "changed", null, null, null);
+		var changed = hub.exportClusterSnapshot("hub", 5);
+		try (var db = reopened.openConnection(); var st = db.createStatement()) {
+			st.execute(
+					"CREATE TRIGGER reject_import BEFORE INSERT ON channel_events BEGIN SELECT RAISE(ABORT,'rollback'); END");
+			assertThrows(IllegalStateException.class, () -> reopened.importClusterSnapshot(changed));
+			assertEquals("first", Files.readString(file));
+			st.execute("DROP TRIGGER reject_import");
+		}
+		reopened.importClusterSnapshot(changed);
+		assertEquals("second", Files.readString(file));
+		hub.deleteDocument("docs", "notes.md", "coord");
+		reopened.importClusterSnapshot(hub.exportClusterSnapshot("hub", 5));
+		assertFalse(Files.exists(file));
+	}
+
 	private TigerTeamStore newIsolatedStore(Path dir) {
 		return newIsolatedStore(dir, false);
 	}
@@ -1659,6 +1743,7 @@ class TigerTeamSecurityAndRegressionTest {
 			}
 		};
 		s.init();
+		stores.add(s);
 		return s;
 	}
 

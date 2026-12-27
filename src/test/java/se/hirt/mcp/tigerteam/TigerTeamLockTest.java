@@ -93,6 +93,13 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 @QuarkusTest
 @TestProfile(TigerTeamLockTest.OwnServer.class)
 class TigerTeamLockTest {
+	private final java.util.List<TigerTeamStore> stores = new java.util.ArrayList<>();
+
+	@org.junit.jupiter.api.AfterEach
+	void closeStores() {
+		stores.forEach(TigerTeamStore::close);
+		stores.clear();
+	}
 
 	/**
 	 * Gives this class a server and a data directory of its own. The old-Hub test raises the
@@ -796,7 +803,8 @@ class TigerTeamLockTest {
 		hub.acquireLock(ch, "bob", "build", null, null, t0 + 1_000);
 		ClusterSnapshot second = overTheWire(hub.exportClusterSnapshot("hub-1", 5L));
 		assertEquals(first.globalLastSeq(), second.globalLastSeq());
-		assertEquals(SnapshotImportOutcome.ALREADY_CURRENT, standby.importClusterSnapshotWithOutcome(second));
+		assertTrue(second.stateVersion() > first.stateVersion());
+		assertEquals(SnapshotImportOutcome.APPLIED, standby.importClusterSnapshotWithOutcome(second));
 		ChannelLock replicated = lock(standby, ch, "build", t0 + 1_000);
 		assertEquals(500L, replicated.ttlSeconds());
 		assertEquals(List.of("bob"), replicated.waiters());
@@ -887,7 +895,8 @@ class TigerTeamLockTest {
 		assertEquals(List.of("req-b"), requestIds(second));
 		assertEquals(first.globalLastSeq(), second.globalLastSeq());
 		assertEquals(first.locks(), second.locks());
-		assertEquals(SnapshotImportOutcome.ALREADY_CURRENT, standby.importClusterSnapshotWithOutcome(second));
+		assertTrue(second.stateVersion() > first.stateVersion());
+		assertEquals(SnapshotImportOutcome.APPLIED, standby.importClusterSnapshotWithOutcome(second));
 		assertEquals(List.of("req-b"), requestIds(overTheWire(standby.exportClusterSnapshot("standby", 5L))));
 		assertEquals(SnapshotImportOutcome.ALREADY_CURRENT, standby.importClusterSnapshotWithOutcome(second));
 
@@ -1248,6 +1257,7 @@ class TigerTeamLockTest {
 				}
 				});
 		s.init();
+		stores.add(s);
 		return s;
 	}
 

@@ -221,6 +221,13 @@ auth). On a Spoke the console is read-only: make changes in the console of the a
    `_tigerteam-voter._tcp.local.` on the same multicast network. Each voter verifies the new address before
    using it. A Spoke's Console labels the node list **Local view** if it cannot confirm the current Hub's view.
 
+   Processes sharing a data directory share replication work. A Spoke on the Hub's database reads locally.
+   Each process reuses a SQLite writer. After a full snapshot import, a background checkpoint helps
+   SQLite reuse space in the write-ahead log before the next import.
+   On another machine, one Spoke normally downloads a compressed snapshot for the others. During an upgrade,
+   restart all sessions sharing a directory together. Older processes can keep downloading full snapshots
+   and trigger repairs. See [replication diagnostics](docs/CONFIGURATION.md#3-replication-diagnostics).
+
 4. **Change who is Coordinator at any time:**
    Click **Make Coord** on an agent's card in `http://127.0.0.1:8089/`, or tell an agent in its shell:
    > Take over as `COORDINATOR` on `#diskspace` and update `PLAN.md` with the Wave 2 milestones.

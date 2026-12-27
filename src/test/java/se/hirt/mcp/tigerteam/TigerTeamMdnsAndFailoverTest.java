@@ -307,6 +307,40 @@ class TigerTeamMdnsAndFailoverTest {
 	}
 
 	@Test
+	void staleSpokesStillElectAfterLosingTheirHub() throws Exception {
+		var root = voterTestRoot();
+		String secret = "stale-election";
+		try (var hub = startTestClusterNode(root.resolve("hub"), null, secret, true, 0, 0);
+				var a = startTestClusterNode(root.resolve("a"), hub.baseUrl, secret, true, 0, 0);
+				var b = startTestClusterNode(root.resolve("b"), hub.baseUrl, secret, true, 0, 0)) {
+			a.nodeCluster.syncSnapshotFromActiveHub();
+			b.nodeCluster.syncSnapshotFromActiveHub();
+			assertEquals(3, a.nodeStore.listClusterVoters().size());
+			assertEquals(3, b.nodeStore.listClusterVoters().size());
+			// Closing the Hub breaks SSE immediately and can start a campaign on a clean
+			// copy. Make both replicas stale first and exclude repairs until the Hub is down.
+			var started = new java.util.concurrent.atomic.AtomicLong();
+			awaitConditionMs(5000, () -> ReplicaSync.withLock(a.nodeStore.dataDirPath(),
+					ignored -> ReplicaSync.withLock(b.nodeStore.dataDirPath(), other -> {
+						for (var node : List.of(a, b)) {
+							try (var c = node.nodeStore.openConnection(); var st = c.createStatement()) {
+								st.executeUpdate("UPDATE cluster_meta SET replica_stale=1");
+							}
+							assertTrue(node.nodeStore.replicaHead().stale());
+						}
+						started.set(System.nanoTime());
+						hub.close();
+						return true;
+					})));
+			a.nodeCluster.triggerFailoverElection();
+			b.nodeCluster.triggerFailoverElection();
+			awaitConditionMs(16000, () -> a.nodeCluster.mode() != b.nodeCluster.mode()
+					&& a.nodeCluster.activeHubUrl().equals(b.nodeCluster.activeHubUrl()));
+			assertTrue(System.nanoTime() - started.get() >= TimeUnit.SECONDS.toNanos(1));
+		}
+	}
+
+	@Test
 	void simultaneousCampaignsConvergeWhenTheOldHubNeverReplies() throws Exception {
 		for (int run = 0; run < 3; run++) {
 			Path root = voterTestRoot();
@@ -320,7 +354,15 @@ class TigerTeamMdnsAndFailoverTest {
 					store.upsertClusterVoter(store.storageInstanceId(), "a", "http://127.0.0.1:1");
 					store.upsertClusterVoter(second.nodeStore.storageInstanceId(), "b", "http://127.0.0.1:2");
 					second.nodeStore.importClusterSnapshot(store.exportClusterSnapshot("dead-hub", 4));
+					if (run == 2) {
+						for (var node : List.of(first, second)) {
+							try (var c = node.nodeStore.openConnection(); var st = c.createStatement()) {
+								st.executeUpdate("UPDATE cluster_meta SET replica_stale=1");
+							}
+						}
+					}
 				}
+				long coldStart = System.nanoTime();
 				try (var gateA = FileChannel.open(a.resolve("election.lock"), StandardOpenOption.CREATE,
 						StandardOpenOption.WRITE);
 						var gateB = FileChannel.open(b.resolve("election.lock"), StandardOpenOption.CREATE,
@@ -347,6 +389,11 @@ class TigerTeamMdnsAndFailoverTest {
 					awaitConditionMs(16000, () -> first.nodeCluster.mode() != second.nodeCluster.mode()
 							&& first.nodeCluster.activeHubUrl().equals(second.nodeCluster.activeHubUrl()));
 					assertTrue(dead.clients.size() > before, "Former Hub was probed during failover");
+					if (run == 2) {
+						long millis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - coldStart);
+						assertTrue(millis >= 1000, "All-stale cold start took " + millis + " ms");
+						System.out.println("All-stale cold election ms " + millis);
+					}
 					assertTrue(Math.max(first.nodeStore.currentPersistedEpoch(),
 							second.nodeStore.currentPersistedEpoch()) <= 8, "Repeated split votes");
 				}
@@ -1755,6 +1802,12 @@ class TigerTeamMdnsAndFailoverTest {
 			assertTrue(st.readSucceeded());
 			assertTrue(st.isFreshUninitializedStore());
 			assertFalse(st.hasDurableVerifiedState());
+			fresh.nodeStore.joinChannel("during-boot", "lead", "Lead", "agy", null, null, "COORDINATOR", false, null);
+			var local = fresh.nodeStore.readPersistedReplicaState();
+			assertFalse(local.isFreshUninitializedStore());
+			assertTrue(local.hasNoReplicationHistory());
+			fresh.nodeStore.recordPendingSpokeTransition(2L, "other", true);
+			assertFalse(fresh.nodeStore.readPersistedReplicaState().hasNoReplicationHistory());
 		}
 
 		Path brokenMetaDir = tempDir.resolve("broken-meta/.tigerteam-mcp");
@@ -1766,6 +1819,7 @@ class TigerTeamMdnsAndFailoverTest {
 			}
 			TigerTeamStore.PersistedReplicaState unavailable = broken.nodeStore.readPersistedReplicaState();
 			assertFalse(unavailable.readSucceeded(), "Missing cluster_meta row must mark replica state unavailable");
+			assertFalse(unavailable.hasNoReplicationHistory());
 			assertFalse(unavailable.isFreshUninitializedStore(),
 					"Unavailable metadata read must NEVER masquerade as a fresh uninitialized store");
 			assertFalse(unavailable.hasDurableVerifiedState());
@@ -2051,6 +2105,45 @@ class TigerTeamMdnsAndFailoverTest {
 					assertTrue(joined.nodeStore.readPersistedReplicaState().hasDurableVerifiedState());
 					assertFalse(joined.nodeStore.acceptsCluster("unrelated"));
 				}
+			}
+		}
+	}
+
+	@Test
+	void formerHubWithLocksWaitsOnlyForOtherVotersAndOnlyOnce() throws Exception {
+		for (boolean multiple : List.of(false, true)) {
+			var dir = voterTestRoot();
+			try (var seed = openStoreOnly(dir)) {
+				var store = seed.nodeStore;
+				store.allocateNextHubEpoch(5);
+				store.upsertClusterVoter(store.storageInstanceId(), "local", "http://127.0.0.1:1");
+				if (multiple)
+					store.upsertClusterVoter("missing", "peer", "http://127.0.0.1:2");
+				store.joinChannel("lease", "alice", "Alice", "codex", null, null, "COORDINATOR", false, "seed");
+				store.acquireLock("lease", "alice", "build", 600, "build", System.currentTimeMillis());
+				assertTrue(store.replicaHead().stale());
+			}
+			try (var node = startTestClusterNode(dir, null, "former-hub", true, 0, 0)) {
+				var deadline = TigerTeamClusterService.class.getDeclaredField("staleCampaignAt");
+				deadline.setAccessible(true);
+				if (!multiple) {
+					assertEquals(ClusterMode.HUB, node.nodeCluster.mode());
+					assertEquals(0, deadline.getLong(node.nodeCluster));
+					continue;
+				}
+				awaitConditionMs(3000, () -> deadline.getLong(node.nodeCluster) > 0);
+				var retry = TigerTeamClusterService.class.getDeclaredField("campaignRetry");
+				retry.setAccessible(true);
+				var timer = (java.util.concurrent.ScheduledFuture<?>) retry.get(node.nodeCluster);
+				assertTrue(timer.cancel(false));
+				long original = deadline.getLong(node.nodeCluster);
+				var defer = TigerTeamClusterService.class.getDeclaredMethod("deferStaleCampaign");
+				defer.setAccessible(true);
+				assertEquals(true, defer.invoke(node.nodeCluster));
+				assertEquals(original, deadline.getLong(node.nodeCluster));
+				awaitConditionMs(3000, () -> deadline.getLong(node.nodeCluster) < 0);
+				assertEquals(false, defer.invoke(node.nodeCluster));
+				assertEquals(ClusterMode.SPOKE, node.nodeCluster.mode());
 			}
 		}
 	}
@@ -2365,6 +2458,58 @@ class TigerTeamMdnsAndFailoverTest {
 		}
 	}
 
+	private long fullCopies(TestClusterNode ... nodes) {
+		long count = 0;
+		for (var node : nodes)
+			count += node.nodeCluster.getLocalClusterStatus().replication().full();
+		return count;
+	}
+
+	@Test
+	void quietRepairAndSharedSpokes(
+		@org.junit.jupiter.api.io.TempDir
+		Path dir) throws Exception {
+		String secret = "quiet-repair-cluster";
+		var shared = dir.resolve("shared");
+		var remote = dir.resolve("remote");
+		try (var hub = startTestClusterNode(shared, null, secret, false, 0, 6)) {
+			hub.nodeStore.joinChannel("repair", "alice", "Alice", "codex", null, null, "COORDINATOR", false, "seed");
+			hub.nodeStore.acquireLock("repair", "alice", "build", 600, "build", System.currentTimeMillis());
+			try (var local = startTestClusterNode(shared, hub.baseUrl, secret, false, 0, 0);
+					var one = startTestClusterNode(remote, hub.baseUrl, secret, false, 0, 0);
+					var two = startTestClusterNode(remote, hub.baseUrl, secret, false, 0, 0);
+					var three = startTestClusterNode(remote, hub.baseUrl, secret, false, 0, 0)) {
+				assertEquals(0, fullCopies(local));
+				assertTrue(local.nodeCluster.getLocalClusterStatus().replication().shared() > 0);
+				assertEquals("ESTABLISHED", local.nodeStore.replicaHead().tasks());
+				awaitConditionMs(6000, () -> one.nodeStore.stateVersion() == hub.nodeStore.stateVersion());
+				Thread.sleep(1500);
+				long copies = fullCopies(one, two, three);
+				hub.nodeStore.renewLock("repair", "alice", "build", 800, System.currentTimeMillis());
+				awaitConditionMs(6000, () -> one.nodeStore.stateVersion() == hub.nodeStore.stateVersion());
+				assertEquals(800L, one.nodeStore.listLocks("repair", null, null, System.currentTimeMillis()).getFirst()
+						.ttlSeconds());
+				assertEquals(copies + 1, fullCopies(one, two, three));
+				long epoch = hub.nodeCluster.currentHealth().epoch();
+				long version = hub.nodeStore.stateVersion();
+				try (var c = two.nodeStore.openConnection(); var st = c.createStatement()) {
+					st.executeUpdate("DELETE FROM channel_locks");
+					st.executeUpdate("UPDATE cluster_meta SET local_hub_epoch=last_imported_epoch");
+				}
+				awaitConditionMs(7500, () -> one.nodeStore.replicaHead().fresh(epoch)
+						&& !one.nodeStore.listLocks("repair", null, null, System.currentTimeMillis()).isEmpty());
+				Thread.sleep(4200);
+				assertEquals(version, one.nodeStore.stateVersion());
+				assertEquals(copies + 2, fullCopies(one, two, three));
+				assertEquals(0, fullCopies(local));
+				for (var node : List.of(one, two, three)) {
+					assertTrue(node.nodeCluster.getLocalClusterStatus().replication().replicaFresh());
+					assertEquals("ESTABLISHED", node.nodeStore.replicaHead().tasks());
+				}
+			}
+		}
+	}
+
 	@Test
 	void sharedDatabaseAttachmentWithoutLeaseFileKeepsDurableReadinessAndPreservesNewerPendingEpoch() throws Exception {
 		Path tempBase = Path.of("target", "test-data");
@@ -2398,6 +2543,12 @@ class TigerTeamMdnsAndFailoverTest {
 				// Re-align Hub to hubEpoch + 1L and run shared-storage sync -> clears pending_sync_epoch <= hubEpoch + 1L!
 				localHub.nodeStore.recordLocalHubLeadership(hubEpoch + 1L);
 				localHub.nodeStore.recordPendingSpokeTransition(hubEpoch + 1L, localHub.nodeCluster.nodeId(), true);
+				assertEquals(0L, localHub.nodeStore.readPersistedReplicaState().pendingSyncEpoch(),
+						"Late attachment must not undo existing proof");
+// Simulate the prior binary's unconditional mark to exercise the cleanup independently.
+				try (var c = localHub.nodeStore.openConnection(); var st = c.createStatement()) {
+					st.executeUpdate("UPDATE cluster_meta SET pending_sync_epoch=verified_log_epoch WHERE id=1");
+				}
 				assertEquals(hubEpoch + 1L, localHub.nodeStore.readPersistedReplicaState().pendingSyncEpoch());
 				ClusterSnapshot sharedSnap = localHub.nodeStore.exportClusterSnapshot(localHub.nodeCluster.nodeId(),
 						hubEpoch + 1L);
@@ -2454,6 +2605,11 @@ class TigerTeamMdnsAndFailoverTest {
 		try (TestClusterNode spoke = startTestClusterNode(spokeDir, hub.baseUrl, secret, false, 0, 0L)) {
 			assertEquals(ClusterMode.HUB, hub.nodeCluster.mode());
 			assertEquals(ClusterMode.SPOKE, spoke.nodeCluster.mode());
+
+			assertTrue(
+					spoke.nodeStore.listClusterVoters().stream()
+							.anyMatch(v -> spoke.nodeStore.storageInstanceId().equals(v.storageInstanceId())),
+					"The newly registered voter must be present before startup returns");
 
 			// 1. Two agents join #leave-spoke-ch via the Spoke's TigerTeamTools (minting & caching session reconnectTokens)
 			ToolResponse joinA = spoke.nodeTools.joinChannel("leave-spoke-ch", "collab-a", "Collab A", "agy",
@@ -2782,6 +2938,7 @@ class TigerTeamMdnsAndFailoverTest {
 				} catch (Exception ignored) {
 				}
 			}
+			nodeStore.close();
 		}
 	}
 

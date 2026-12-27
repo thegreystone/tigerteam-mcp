@@ -700,7 +700,15 @@ public final class TigerTeamModel {
 	@RegisterForReflection
 	public record HubHealth(String nodeId, ClusterMode mode, long epoch, long globalLastSeq, String localUrl,
 			String activeHubUrl, String os, String arch, String dataDir, String startedAt, String clusterId,
-			String storageInstanceId, int protocolVersion, int minProtocolVersion, TaskStamp taskState) {
+			String storageInstanceId, int protocolVersion, int minProtocolVersion, TaskStamp taskState,
+			Long stateVersion) {
+		public HubHealth(String nodeId, ClusterMode mode, long epoch, long globalLastSeq, String localUrl,
+				String activeHubUrl, String os, String arch, String dataDir, String startedAt, String clusterId,
+				String storageInstanceId, int protocolVersion, int minProtocolVersion, TaskStamp taskState) {
+			this(nodeId, mode, epoch, globalLastSeq, localUrl, activeHubUrl, os, arch, dataDir, startedAt, clusterId,
+					storageInstanceId, protocolVersion, minProtocolVersion, taskState, null);
+		}
+
 		public HubHealth(String nodeId, ClusterMode mode, long epoch, long globalLastSeq, String localUrl,
 				String activeHubUrl, String os, String arch, String dataDir, String startedAt, String clusterId,
 				String storageInstanceId, int protocolVersion, int minProtocolVersion) {
@@ -728,11 +736,27 @@ public final class TigerTeamModel {
 	}
 
 	@RegisterForReflection
+	public record ReplicationMetrics(long stateVersion, boolean replicaFresh, long full, long unchanged, long delta,
+			long shared, long sibling, long bytesReceived, String lastFallbackReason, String lastSyncAt,
+			long snapshotExports, long snapshotBytesSent, long longestHeartbeatMs, long heartbeatErrors,
+			String lastError, String lastErrorAt) {
+	}
+
+	@RegisterForReflection
 	public record ClusterStatus(String nodeId, ClusterMode mode, long epoch, long globalLastSeq, String localUrl,
 			String lanTlsUrl, boolean lanEnabled, String activeHubNodeId, String activeHubUrl,
 			int heartbeatIntervalSeconds, int leaseTimeoutSeconds, List<NodeLeaseInfo> nodes, boolean mdnsEnabled,
 			List<TigerTeamMdnsService.DiscoveredPeer> mdnsPeers, int protocolVersion, int minProtocolVersion,
-			Boolean hasMajority, String backupError, String nodesSource) {
+			Boolean hasMajority, String backupError, String nodesSource, ReplicationMetrics replication) {
+		public ClusterStatus(String nodeId, ClusterMode mode, long epoch, long globalLastSeq, String localUrl,
+				String lanTlsUrl, boolean lanEnabled, String activeHubNodeId, String activeHubUrl,
+				int heartbeatIntervalSeconds, int leaseTimeoutSeconds, List<NodeLeaseInfo> nodes, boolean mdnsEnabled,
+				List<TigerTeamMdnsService.DiscoveredPeer> mdnsPeers, int protocolVersion, int minProtocolVersion,
+				Boolean hasMajority, String backupError, String nodesSource) {
+			this(nodeId, mode, epoch, globalLastSeq, localUrl, lanTlsUrl, lanEnabled, activeHubNodeId, activeHubUrl,
+					heartbeatIntervalSeconds, leaseTimeoutSeconds, nodes, mdnsEnabled, mdnsPeers, protocolVersion,
+					minProtocolVersion, hasMajority, backupError, nodesSource, null);
+		}
 
 		public ClusterStatus(String nodeId, ClusterMode mode, long epoch, long globalLastSeq, String localUrl,
 				String lanTlsUrl, boolean lanEnabled, String activeHubNodeId, String activeHubUrl,
@@ -800,7 +824,21 @@ public final class TigerTeamModel {
 			List<ChannelEvent> events, List<ClusterVoter> voters, List<ProcessedRequestRecord> processedRequests,
 			int protocolVersion, int minProtocolVersion, List<ChannelLock> locks, List<TaskRow> tasks,
 			List<TaskRow> taskCounters, List<TaskRow> taskRequests, String tasksState, Long taskEpoch,
-			Long taskRevision, String taskDigest, String taskHistoryId, List<TaskAncestor> taskAncestors) {
+			Long taskRevision, String taskDigest, String taskHistoryId, List<TaskAncestor> taskAncestors,
+			Long stateVersion, String taskError) {
+		public ClusterSnapshot(String hubNodeId, long hubEpoch, long globalLastSeq, String hubDataDir, String clusterId,
+				String hubStorageInstanceId, List<ReplicatedChannelDump> channels, List<ChannelMember> members,
+				Map<String, String> memberTokenHashes, List<ReplicatedDocumentDump> documents,
+				List<ChannelEvent> events, List<ClusterVoter> voters, List<ProcessedRequestRecord> processedRequests,
+				int protocolVersion, int minProtocolVersion, List<ChannelLock> locks, List<TaskRow> tasks,
+				List<TaskRow> taskCounters, List<TaskRow> taskRequests, String tasksState, Long taskEpoch,
+				Long taskRevision, String taskDigest, String taskHistoryId, List<TaskAncestor> taskAncestors) {
+			this(hubNodeId, hubEpoch, globalLastSeq, hubDataDir, clusterId, hubStorageInstanceId, channels, members,
+					memberTokenHashes, documents, events, voters, processedRequests, protocolVersion,
+					minProtocolVersion, locks, tasks, taskCounters, taskRequests, tasksState, taskEpoch, taskRevision,
+					taskDigest, taskHistoryId, taskAncestors, null, null);
+		}
+
 		public ClusterSnapshot(String hubNodeId, long hubEpoch, long globalLastSeq, String hubDataDir, String clusterId,
 				String hubStorageInstanceId, List<ReplicatedChannelDump> channels, List<ChannelMember> members,
 				Map<String, String> memberTokenHashes, List<ReplicatedDocumentDump> documents,
