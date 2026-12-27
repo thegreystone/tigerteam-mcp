@@ -1031,6 +1031,7 @@ class TigerTeamMdnsAndFailoverTest {
 		assertEquals(3, config.heartbeatIntervalSeconds());
 		assertEquals(10, config.leaseTimeoutSeconds());
 		assertEquals(86400, config.offlineMemberTtlSeconds());
+		assertEquals(2592000, config.reservedMemberTtlSeconds());
 		assertEquals(900, config.offlineMemberStartupGraceSeconds());
 		assertEquals(5353, config.mdns().port());
 		assertEquals("224.0.0.251", config.mdns().group());
@@ -2490,6 +2491,12 @@ class TigerTeamMdnsAndFailoverTest {
 				assertEquals(800L, one.nodeStore.listLocks("repair", null, null, System.currentTimeMillis()).getFirst()
 						.ttlSeconds());
 				assertEquals(copies + 1, fullCopies(one, two, three));
+				// Alice's lease lapses about now. That changes the state without an event, so let it pass first.
+				awaitConditionMs(9000,
+						() -> hub.nodeStore.getChannelState("repair", null, 0).members().getFirst()
+								.presence() == TigerTeamModel.AgentPresence.IDLE
+								&& one.nodeStore.stateVersion() == hub.nodeStore.stateVersion());
+				copies = fullCopies(one, two, three);
 				long epoch = hub.nodeCluster.currentHealth().epoch();
 				long version = hub.nodeStore.stateVersion();
 				try (var c = two.nodeStore.openConnection(); var st = c.createStatement()) {
@@ -2500,7 +2507,7 @@ class TigerTeamMdnsAndFailoverTest {
 						&& !one.nodeStore.listLocks("repair", null, null, System.currentTimeMillis()).isEmpty());
 				Thread.sleep(4200);
 				assertEquals(version, one.nodeStore.stateVersion());
-				assertEquals(copies + 2, fullCopies(one, two, three));
+				assertEquals(copies + 1, fullCopies(one, two, three));
 				assertEquals(0, fullCopies(local));
 				for (var node : List.of(one, two, three)) {
 					assertTrue(node.nodeCluster.getLocalClusterStatus().replication().replicaFresh());
@@ -2652,6 +2659,42 @@ class TigerTeamMdnsAndFailoverTest {
 			if (hub != null) {
 				hub.close();
 			}
+		}
+	}
+
+	@Test
+	void aSpokeKeepsAReclaimedSessionWhenTheRemovalArrivesLater(
+		@org.junit.jupiter.api.io.TempDir
+		Path dir) throws Exception {
+		String secret = "spoke-reclaim-secret";
+		String ch = "spoke-reclaim";
+		var open = new AtomicReference<>(McpConnection.Status.IN_OPERATION);
+		McpConnection before = stubMcpConnection("reclaim-before", false, open);
+		McpConnection after = stubMcpConnection("reclaim-after", false, open);
+		try (var hub = startTestClusterNode(dir.resolve("hub"), null, secret, true, 0, 0L);
+				var spoke = startTestClusterNode(dir.resolve("spoke"), hub.baseUrl, secret, false, 0, 0L)) {
+			hub.nodeStore.joinChannel(ch, "lead", "Lead", "agy", null, null, "COORDINATOR", false, null);
+			var joined = spoke.nodeTools.joinChannel(ch, "worker", "Worker", "codex", null, null, null, null, null,
+					false, null, null, null, null, null, 10, before, null);
+			String token = mapper.readTree(((TextContent) joined.firstContent()).text()).path("reconnectToken")
+					.asString();
+			hub.nodeStore.markAgentOffline(ch, "worker", null, "stopped", System.currentTimeMillis());
+			var removal = hub.nodeStore.removeOfflineAgent(ch, "worker", "operator", null, null, null);
+			assertFalse(spoke.nodeTools.joinChannel(ch, "worker", "Worker", "codex", null, null, null, null, null,
+					false, null, null, null, token, null, 10, after, null).isError());
+			awaitConditionMs(6000, () -> spoke.nodeStore.latestEventSeq(ch) >= hub.nodeStore.latestEventSeq(ch));
+			spoke.nodeEventHub.onReplicatedSnapshotApplied();
+			// Whichever way the events came, this is the late one.
+			spoke.nodeEventHub.unbindDepartedSession(removal);
+			assertEquals(token, spoke.nodeEventHub.boundReconnectToken(after, ch, "worker"));
+			assertTrue(spoke.nodeTools
+					.updateStatus(ch, "BUSY", null, null, null, null, null, null, null, null, null, after, null)
+					.contains("BUSY"));
+
+			hub.nodeStore.markAgentOffline(ch, "worker", null, "stopped", System.currentTimeMillis());
+			hub.nodeStore.removeOfflineAgent(ch, "worker", "operator", null, null, null);
+			awaitConditionMs(6000, () -> spoke.nodeEventHub.knownReconnectToken(ch, "worker") == null);
+			assertNull(spoke.nodeEventHub.boundReconnectToken(after, ch, "worker"));
 		}
 	}
 
@@ -2866,6 +2909,11 @@ class TigerTeamMdnsAndFailoverTest {
 			@Override
 			public int offlineMemberTtlSeconds() {
 				return 86400;
+			}
+
+			@Override
+			public int reservedMemberTtlSeconds() {
+				return 2592000;
 			}
 
 			@Override

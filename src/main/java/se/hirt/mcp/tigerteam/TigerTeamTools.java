@@ -292,7 +292,7 @@ public class TigerTeamTools {
 		String os,
 		@ToolArg(description = "Agent CPU architecture (e.g. 'x86_64', 'aarch64'); auto-detected from this MCP instance when omitted", required = false)
 		String arch,
-		@ToolArg(description = "Secret reconnectToken returned on initial join (required when resuming an existing agentId from a new MCP session; auto-supplied when re-calling on the same session)", required = false)
+		@ToolArg(description = "Secret reconnectToken returned on initial join (required when resuming an existing agentId from a new MCP session, and to return under the reserved name of a removed member; auto-supplied when re-calling on the same session)", required = false)
 		String reconnectToken,
 		@ToolArg(description = "Agent/harness version (e.g. '1.19.0', '0.118.0'); auto-detected from MCP initialize clientInfo.version or environment when omitted", required = false)
 		String agentVersion,
@@ -317,7 +317,7 @@ public class TigerTeamTools {
 					persistentSession, effectiveToken, effectiveAgentVersion, effectiveMcpProtocol,
 					recentEventLimit == null ? 20 : recentEventLimit);
 			eventHub.bindSession(connection, mcpLog, res.member().channel(), res.member().agentId(),
-					res.reconnectToken());
+					res.reconnectToken(), TigerTeamEventHub.joinedAtSeq(res));
 			eventHub.recordToolCall(connection, channel, res.member().agentId());
 
 			List<Content> contents = new ArrayList<>();
@@ -343,15 +343,16 @@ public class TigerTeamTools {
 		String reason, McpConnection connection) {
 		String actor = requireActor(agentId, connection, channel, "leaveChannel");
 		try {
+			var leaving = eventHub.sessionGuids(channel, actor);
 			ChannelSummary summary = cluster.leaveChannel(channel, actor, reason);
-			eventHub.unbindAgentSession(channel, actor);
+			eventHub.unbindSessions(channel, actor, leaving);
 			return toJson(summary);
 		} catch (Exception e) {
 			throw failure("leaveChannel failed", e);
 		}
 	}
 
-	@Tool(description = "Remove an OFFLINE collaborator immediately as the current channel COORDINATOR. Releases their advisory locks, preserves documents and broadcasts MEMBER_LEFT. Call joinChannel first.", annotations = @Tool.Annotations(readOnlyHint = false, destructiveHint = true, idempotentHint = false))
+	@Tool(description = "Remove an OFFLINE collaborator immediately as the current channel COORDINATOR. Releases their advisory locks, preserves documents and broadcasts MEMBER_LEFT. The name stays reserved: only the holder of its reconnectToken can join with it again, until the reservation expires or resetAgentSession releases it. Call joinChannel first.", annotations = @Tool.Annotations(readOnlyHint = false, destructiveHint = true, idempotentHint = false))
 	public String removeOfflineAgent(
 		@ToolArg(description = "Channel name")
 		String channel,
@@ -372,11 +373,11 @@ public class TigerTeamTools {
 		}
 	}
 
-	@Tool(description = "Resets the stored reconnectToken for an OFFLINE channel member so a restarted harness that lost its reconnectToken can rejoin under that agentId. Permitted only for the active channel COORDINATOR (target member must be OFFLINE).", annotations = @Tool.Annotations(readOnlyHint = false, destructiveHint = false, idempotentHint = true))
+	@Tool(description = "Resets the stored reconnectToken for an OFFLINE channel member so a restarted harness that lost its reconnectToken can rejoin under that agentId. For a removed member it releases the reserved name (status RESERVATION_RELEASED). Either way the next session under that name starts without the document permissions granted to the old one. Permitted only for the active channel COORDINATOR (target member must be OFFLINE).", annotations = @Tool.Annotations(readOnlyHint = false, destructiveHint = false, idempotentHint = true))
 	public String resetAgentSession(
 		@ToolArg(description = "Channel name")
 		String channel,
-		@ToolArg(description = "Target OFFLINE member agentId whose reconnectToken should be cleared")
+		@ToolArg(description = "Target OFFLINE member agentId whose reconnectToken should be cleared, or the reserved name of a removed member")
 		String targetAgentId,
 		@ToolArg(description = "Optional audit reason (e.g. 'Claude shell restarted and lost reconnectToken')", required = false)
 		String reason,
@@ -384,8 +385,9 @@ public class TigerTeamTools {
 		String agentId, McpConnection connection) {
 		String actor = requireActor(agentId, connection, channel, "resetAgentSession");
 		try {
+			var ending = eventHub.sessionGuids(channel, targetAgentId);
 			ChannelMember updated = cluster.resetMemberSessionToken(channel, targetAgentId, actor, reason);
-			eventHub.unbindAgentSession(channel, targetAgentId);
+			eventHub.unbindSessions(channel, targetAgentId, ending);
 			return toJson(updated);
 		} catch (Exception e) {
 			throw failure("resetAgentSession failed", e);

@@ -487,6 +487,12 @@
           <div id="agentsLivenessBanner" class="banner"></div>
           <div id="memberRemovalBanner" class="banner" role="alert"></div>
           <div id="memberList" style="display:flex;flex-direction:column;gap:8px"></div>
+          <div id="reservedPane" style="display:none;flex-direction:column;gap:8px">
+            <strong>Reserved names</strong>
+            <div class="muted">Removed agents. Only the holder of the reconnect token can join with the name again.</div>
+            <div id="reservedErr" class="inline-err" role="alert"></div>
+            <div id="reservedList" style="display:flex;flex-direction:column;gap:8px"></div>
+          </div>
         </div>
       </div>
 
@@ -615,6 +621,11 @@
     removalErrorAgent = null;
     setBannerText('memberRemovalBanner', null);
   }
+  // Names kept for removed agents. The roster poll reads them again after an event that can change them.
+  let reservedMembers = [];
+  let reservedStale = true;
+  let reservedLoadSeq = 0;
+  let reservedBusy = false;
   let channelsCache = [];
   let globalAgentsByChannel = new Map();
 
@@ -1912,11 +1923,12 @@
     }
   }
 
-  async function requestConfirmModal(title, message) {
+  async function requestConfirmModal(title, message, okLabel = 'Discard & Continue') {
     const dlg = byId('confirmActionDialog');
     if (!dlg || typeof dlg.showModal !== 'function') return true;
     byId('confirmDialogTitle').textContent = title;
     byId('confirmDialogText').textContent = message;
+    byId('confirmDialogOkBtn').textContent = okLabel;
     return new Promise(resolve => {
       confirmDialogResolver = resolve;
       dlg.showModal();
@@ -1987,6 +1999,11 @@
     agentsPollSeq++;
     memberEventSeq = 0;
     clearRemovalError();
+    reservedMembers = [];
+    reservedStale = true;
+    reservedLoadSeq++;
+    showInlineError('reservedErr', null);
+    renderReservedMembers();
     currentDocuments = [];
     knownMembersLower = new Map();
     knownDocNames = new Set();
@@ -2204,6 +2221,7 @@
     setConnectionIndicator('SSE Live', 'live');
     if (snapshotLoaded && currentChannel) {
       const selGen = currentSelectionGen;
+      reservedStale = true;
       reconcileCatchUp(selGen, sGen);
       loadChannels();
       triggerImmediateRosterRefresh();
@@ -2276,6 +2294,9 @@
         if (ev.type === 'COORDINATOR_CHANGED' && ev.targetId && byId('coordHeaderPill')) {
           byId('coordHeaderPill').textContent = 'Coordinator: ' + ev.targetId;
         }
+        const d = ev.details || {};
+        if (ev.type === 'MEMBER_LEFT' || ev.type === 'MEMBER_JOINED'
+            || d.reservationReleased === true || d.reservationExpired === true) reservedStale = true;
         applyMembershipEvent(ev);
         triggerImmediateRosterRefresh();
       } else if (ev.type === 'LOCK_ACQUIRED' || ev.type === 'LOCK_RELEASED' || isLockMessagePosted(ev)) {
@@ -3221,6 +3242,7 @@
         const mergedIds = new Set(staticMembersById.keys());
         bumpRenderContextIfChanged(mergedIds, knownDocNames);
         renderQuickMentionChips();
+        if (reservedStale) refreshReservedMembers();
       }
       setBannerText('agentsLivenessBanner', null);
       reconcileMemberCardsDom();
@@ -3418,11 +3440,82 @@
       refs.removeBtn.style.display = removable ? 'inline-block' : 'none';
       refs.removeBtn.disabled = !removable || !canMutateCh || !live || refs.removing;
       refs.removeBtn.title = spoke ? SPOKE_READONLY_TOOLTIP : !live ? 'Waiting for the live roster'
-        : 'Remove this offline collaborator and release their locks. Documents are kept.';
+        : 'Remove this offline collaborator and release their locks. Documents are kept, and the name stays reserved.';
       refs.makeCoordBtn.title = spoke ? SPOKE_READONLY_TOOLTIP : 'Promote to channel COORDINATOR';
-      refs.resetBtn.title = spoke ? SPOKE_READONLY_TOOLTIP : 'Reset stored reconnectToken for offline agent';
+      refs.resetBtn.title = spoke ? SPOKE_READONLY_TOOLTIP
+        : 'Reset stored reconnectToken for offline agent. The next session starts without its document permissions.';
     }
     if(work.bound)syncMemberTasks();
+  }
+
+  async function refreshReservedMembers() {
+    const seq = ++reservedLoadSeq;
+    reservedStale = false;
+    try {
+      const data = await api('/api/channels/' + encodeURIComponent(currentChannel) + '/reserved-members');
+      if (seq !== reservedLoadSeq) return;
+      reservedMembers = Array.isArray(data.reservedMembers) ? data.reservedMembers : [];
+      renderReservedMembers();
+    } catch (_err) {
+      if (seq === reservedLoadSeq) reservedStale = true;
+    }
+  }
+
+  function renderReservedMembers() {
+    const list = byId('reservedList');
+    if (!list) return;
+    byId('reservedPane').style.display = reservedMembers.length ? 'flex' : 'none';
+    const day = iso => {
+      const time = new Date(iso);
+      return iso && !Number.isNaN(time.getTime()) ? time.toLocaleString() : '';
+    };
+    list.replaceChildren(...reservedMembers.map(r => {
+      const root = makeEl('div', 'card');
+      root.dataset.agentId = r.agentId;
+      const top = makeEl('div', 'row-wrap');
+      const name = makeEl('strong', null, r.agentId);
+      name.title = 'Session GUID ' + r.agentGuid;
+      const button = makeEl('button', 'danger-btn', 'Release');
+      button.type = 'button';
+      button.disabled = !canMutateActiveChannel() || reservedBusy;
+      button.title = isSpokeMode() ? SPOKE_READONLY_TOOLTIP
+        : 'Free this name for a new session.';
+      button.addEventListener('click', () => releaseReservedMember(r));
+      top.append(name, button);
+      const removed = 'Removed ' + day(r.removedAt) + ' by ' + r.removedBy + (r.reason ? ' (' + r.reason + ')' : '');
+      const until = day(r.expiresAt);
+      root.append(top, makeEl('div', 'muted', removed),
+        makeEl('div', 'muted', until ? 'Reserved until ' + until : 'Reserved until released'));
+      return root;
+    }));
+  }
+
+  async function releaseReservedMember(reserved) {
+    if (!canMutateActiveChannel() || reservedBusy) return;
+    const selGen = currentSelectionGen;
+    const ok = await requestConfirmModal('Release ' + reserved.agentId + '?',
+      'Anyone can join with this name afterwards. The removed agent can no longer return, and its document permissions end.',
+      'Release');
+    if (!ok || selGen !== currentSelectionGen || !canMutateActiveChannel() || reservedBusy) return;
+    reservedBusy = true;
+    showInlineError('reservedErr', null);
+    renderReservedMembers();
+    try {
+      await api('/api/channels/' + encodeURIComponent(currentChannel) + '/members/'
+        + encodeURIComponent(reserved.agentId) + '/release', {
+        method: 'POST',
+        body: JSON.stringify({ reason: 'Released by operator via web console', expectedAgentGuid: reserved.agentGuid })
+      });
+    } catch (err) {
+      if (selGen === currentSelectionGen) {
+        showInlineError('reservedErr', 'Could not release ' + reserved.agentId + ' \u2014 '
+          + (err && err.message ? err.message : 'request failed'));
+      }
+    } finally {
+      reservedBusy = false;
+      renderReservedMembers();
+      if (selGen === currentSelectionGen) refreshReservedMembers();
+    }
   }
 
   function createMemberCardShell(agentId) {
@@ -5447,6 +5540,7 @@ function bindTasks(){
       }
     }
     reconcileMemberCardsDom();
+    renderReservedMembers();
     for (const refs of lockCards.values()) {
       refs.forceBtn.disabled = !canMutateCh;
       refs.forceBtn.title = spoke ? SPOKE_READONLY_TOOLTIP : 'Force-release lock with recorded reason';

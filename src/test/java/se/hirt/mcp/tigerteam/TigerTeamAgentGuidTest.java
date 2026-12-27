@@ -30,6 +30,7 @@ package se.hirt.mcp.tigerteam;
 
 import io.quarkiverse.mcp.server.McpConnection;
 import io.quarkiverse.mcp.server.TextContent;
+import io.quarkiverse.mcp.server.ToolCallException;
 import io.quarkiverse.mcp.server.ToolResponse;
 import io.quarkus.test.junit.QuarkusTest;
 import io.quarkus.test.junit.QuarkusTestProfile;
@@ -58,6 +59,7 @@ import tools.jackson.databind.node.ObjectNode;
 import java.lang.reflect.Proxy;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
@@ -674,7 +676,9 @@ class TigerTeamAgentGuidTest {
 		assertEquals(List.of("all", "coordinator"), left.mentions());
 		s.expireStaleLeases(t + 5001, "hub");
 		assertEquals(1, s.pollEvents(ch, 0, 50, Set.of(EventType.MEMBER_LEFT), null).size());
-		assertNotEquals(old.member().agentGuid(), join(s, ch, "old", null).member().agentGuid());
+		// The removed member can return. Nobody else can take the name.
+		assertThrows(SecurityException.class, () -> join(s, ch, "old", null));
+		assertEquals(old.member().agentGuid(), join(s, ch, "old", old.reconnectToken()).member().agentGuid());
 	}
 
 	@Test
@@ -986,6 +990,7 @@ class TigerTeamAgentGuidTest {
 		assertEquals(false, ev.details().get("autoPruned"));
 		assertEquals("finished", ev.details().get("reason"));
 		assertEquals(worker.member().agentGuid(), ev.details().get("agentGuid"));
+		s.resetMemberSessionToken(ch, "worker", OPERATOR, null);
 		JoinResult fresh = join(s, ch, "worker", null);
 		s.markAgentOffline(ch, "worker", null, "stopped", System.currentTimeMillis());
 		long before = s.latestEventSeq(ch);
@@ -1034,6 +1039,7 @@ class TigerTeamAgentGuidTest {
 			assertNotNull(spoke.localActivity(ch, agent));
 			assertTrue(replica.importClusterSnapshot(overTheWire(hub.exportClusterSnapshot("hub", 1L))));
 			spoke.onReplicatedSnapshotApplied();
+			hub.resetMemberSessionToken(ch, agent, OPERATOR, "release");
 			String next = join(hub, ch, agent, null).reconnectToken();
 			McpConnection fresh = stubConnection("new-session");
 			for (TigerTeamEventHub events : List.of(local, spoke)) {
@@ -1094,6 +1100,153 @@ class TigerTeamAgentGuidTest {
 		assertNull(member(store, ch, "worker"));
 		assertNull(eventHub.localActivity(ch, "worker"));
 		assertNull(eventHub.knownReconnectToken(ch, "worker"));
+	}
+
+	@Test
+	void reservedNamesThroughToolsAndOperatorConsole() throws Exception {
+		String ch = "reserved-names";
+		String path = "/api/channels/" + ch;
+		McpConnection leader = stubConnection("reserved-lead");
+		McpConnection first = stubConnection("reserved-first");
+		toolJson(tools.joinChannel(ch, "lead", "Lead", "agy", null, null, null, null, "COORDINATOR", false, null, null,
+				null, null, leader, null));
+		JsonNode joined = toolJson(joinWorker(ch, null, first));
+		String token = joined.path("reconnectToken").asString();
+		String guid = joined.path("member").path("agentGuid").asString();
+		store.markAgentOffline(ch, "worker", null, "stopped", System.currentTimeMillis());
+		ChannelEvent removal = mapper.readValue(tools.removeOfflineAgent(ch, "worker", "done", null, leader),
+				ChannelEvent.class);
+
+		// The connection lost its session with the removal, so it needs the token like everybody else.
+		String refusal = assertThrows(ToolCallException.class, () -> joinWorker(ch, null, first)).getMessage();
+		assertTrue(refusal.contains("resetAgentSession"), refusal);
+		String listed = RestAssured.get(path + "/reserved-members").then().statusCode(200).extract().asString();
+		JsonNode row = mapper.readTree(listed).path("reservedMembers").path(0);
+		assertEquals("worker", row.path("agentId").asString());
+		assertEquals(guid, row.path("agentGuid").asString());
+		assertEquals("lead", row.path("removedBy").asString());
+		assertFalse(listed.contains(hash(token)) || listed.contains(token));
+		assertEquals(guid, toolJson(joinWorker(ch, token, first)).path("member").path("agentGuid").asString());
+		eventHub.unbindDepartedSession(removal);
+		assertEquals("worker", eventHub.requireSessionActor(null, first, ch));
+		RestAssured.given().contentType(ContentType.JSON).body(Map.of("expectedAgentGuid", guid))
+				.post(path + "/members/worker/release").then().statusCode(400);
+		assertEquals(token, eventHub.boundReconnectToken(first, ch, "worker"));
+
+		store.markAgentOffline(ch, "worker", null, "stopped", System.currentTimeMillis());
+		tools.removeOfflineAgent(ch, "worker", "done", null, leader);
+		JsonNode released = mapper.readTree(tools.resetAgentSession(ch, "worker", "token lost", null, leader));
+		assertEquals("RESERVATION_RELEASED", released.path("status").asString());
+		assertEquals("", released.path("agentGuid").asString());
+		McpConnection second = stubConnection("reserved-second");
+		String next = toolJson(joinWorker(ch, null, second)).path("member").path("agentGuid").asString();
+		assertNotEquals(guid, next);
+
+		store.markAgentOffline(ch, "worker", null, "stopped", System.currentTimeMillis());
+		tools.removeOfflineAgent(ch, "worker", "done", null, leader);
+		for (Map<String, String> stale : List.of(Map.<String, String> of(), Map.of("expectedAgentGuid", guid))) {
+			RestAssured.given().contentType(ContentType.JSON).body(stale).post(path + "/members/worker/release").then()
+					.statusCode(400);
+		}
+		RestAssured.given().contentType(ContentType.JSON).header("Origin", "https://evil.example")
+				.body(Map.of("expectedAgentGuid", next)).post(path + "/members/worker/release").then().statusCode(403);
+		RestAssured.given().contentType(ContentType.JSON).body(Map.of("expectedAgentGuid", next, "reason", "free"))
+				.post(path + "/members/worker/release").then().statusCode(200);
+		assertTrue(store.listReservedMembers(ch).isEmpty());
+		assertNotEquals(next, toolJson(joinWorker(ch, null, second)).path("member").path("agentGuid").asString());
+	}
+
+	@Test
+	void aLateAnswerDropsOnlyTheSessionsThatEnded() {
+		String ch = "late-answer";
+		McpConnection old = stubConnection("late-old");
+		McpConnection fresh = stubConnection("late-new");
+		eventHub.bindSession(old, null, ch, "worker", "old-token");
+		var ending = eventHub.sessionGuids(ch, "worker");
+		assertEquals(Set.of(TigerTeamTlsAndAuth.agentGuidForToken("old-token")), ending);
+		eventHub.bindSession(fresh, null, ch, "worker", "new-token");
+		eventHub.unbindSessions(ch, "worker", ending);
+		assertThrows(SecurityException.class, () -> eventHub.requireSessionActor("worker", old, ch));
+		assertEquals("new-token", eventHub.boundReconnectToken(fresh, ch, "worker"));
+		assertEquals("new-token", eventHub.knownReconnectToken(ch, "worker"));
+		eventHub.unbindSessions(ch, "worker", eventHub.sessionGuids(ch, "worker"));
+		assertNull(eventHub.knownReconnectToken(ch, "worker"));
+	}
+
+	/**
+	 * A reclaim keeps the GUID, so only the order of the events tells an earlier removal from a
+	 * later one.
+	 */
+	@Test
+	void aRemovalBeforeAReclaimDoesNotUnbindIt(
+		@TempDir
+		Path root) throws Exception {
+		String ch = "late-removal";
+		String agent = "worker";
+		TigerTeamStore hub = newIsolatedStore(root.resolve("hub"));
+		TigerTeamStore replica = newIsolatedStore(root.resolve("replica"));
+		join(hub, ch, "lead", null);
+		JoinResult first = join(hub, ch, agent, null);
+		String token = first.reconnectToken();
+		assertTrue(replica.importClusterSnapshot(overTheWire(hub.exportClusterSnapshot("hub", 1L))));
+		TigerTeamEventHub spoke = new TigerTeamEventHub();
+		// Holds the token without a connection. A bound session would hide the loss of a remembered token.
+		TigerTeamEventHub tokenOnly = new TigerTeamEventHub();
+		for (TigerTeamEventHub events : List.of(spoke, tokenOnly)) {
+			events.store = replica;
+			events.mapper = mapper;
+			events.onReplicatedSnapshotApplied();
+		}
+		List<ChannelEvent> delivered = new ArrayList<>();
+		spoke.subscribeSse(delivered::add);
+		McpConnection old = stubConnection("before-removal");
+		McpConnection fresh = stubConnection("after-reclaim");
+		spoke.bindSession(old, null, ch, agent, token, TigerTeamEventHub.joinedAtSeq(first));
+
+		hub.markAgentOffline(ch, agent, null, "stopped", System.currentTimeMillis());
+		ChannelEvent removal = hub.removeOfflineAgent(ch, agent, OPERATOR, null, null, null);
+		JoinResult back = join(hub, ch, agent, token);
+		assertEquals(first.member().agentGuid(), back.member().agentGuid());
+		long joinedAt = TigerTeamEventHub.joinedAtSeq(back);
+		assertTrue(joinedAt >= last(hub, ch, EventType.MEMBER_JOINED).seq());
+		spoke.bindSession(fresh, null, ch, agent, token, joinedAt);
+		tokenOnly.rememberAgentToken(ch, agent, token, joinedAt);
+		// Tool activity binds again without a join. A late answer to an older join must not undo the order either.
+		spoke.bindSession(fresh, null, ch, agent);
+		spoke.bindSession(fresh, null, ch, agent, token, TigerTeamEventHub.joinedAtSeq(first));
+		tokenOnly.rememberAgentToken(ch, agent, token, TigerTeamEventHub.joinedAtSeq(first));
+
+		Runnable stillBound = () -> {
+			assertEquals(agent, spoke.requireSessionActor(agent, fresh, ch));
+			assertEquals(token, spoke.boundReconnectToken(fresh, ch, agent));
+			assertEquals(token, spoke.knownReconnectToken(ch, agent));
+			assertEquals(token, tokenOnly.knownReconnectToken(ch, agent));
+		};
+		assertTrue(replica.importClusterSnapshot(overTheWire(hub.exportClusterSnapshot("hub", 1L))));
+		spoke.onReplicatedSnapshotApplied();
+		tokenOnly.onReplicatedSnapshotApplied();
+		stillBound.run();
+		assertThrows(SecurityException.class, () -> spoke.requireSessionActor(agent, old, ch));
+		assertEquals(List.of(EventType.MEMBER_LEFT, EventType.MEMBER_JOINED), delivered.stream().map(ChannelEvent::type)
+				.filter(t -> t == EventType.MEMBER_LEFT || t == EventType.MEMBER_JOINED).toList());
+		// The answer to removeOfflineAgent can be later still.
+		spoke.unbindDepartedSession(removal);
+		tokenOnly.unbindDepartedSession(removal);
+		stillBound.run();
+
+		hub.markAgentOffline(ch, agent, null, "stopped", System.currentTimeMillis());
+		hub.removeOfflineAgent(ch, agent, OPERATOR, null, null, null);
+		assertTrue(replica.importClusterSnapshot(overTheWire(hub.exportClusterSnapshot("hub", 1L))));
+		spoke.onReplicatedSnapshotApplied();
+		tokenOnly.onReplicatedSnapshotApplied();
+		assertThrows(SecurityException.class, () -> spoke.requireSessionActor(agent, fresh, ch));
+		assertNull(spoke.knownReconnectToken(ch, agent));
+		assertNull(tokenOnly.knownReconnectToken(ch, agent));
+	}
+
+	private ToolResponse joinWorker(String channel, String token, McpConnection connection) {
+		return tools.joinChannel(channel, "worker", "Worker", "codex", null, null, null, null, null, false, null, null,
+				null, token, null, connection, null);
 	}
 
 	private static String hash(String token) {

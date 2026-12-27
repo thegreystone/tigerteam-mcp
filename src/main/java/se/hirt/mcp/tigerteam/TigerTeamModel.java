@@ -191,6 +191,8 @@ public final class TigerTeamModel {
 	 * it.
 	 */
 	public static final String LOCK_EVENT_KIND = "LOCK";
+	/** {@code status} of the member entry that answers the release of a reserved name. */
+	public static final String RESERVATION_RELEASED = "RESERVATION_RELEASED";
 	/** {@code details} key that names the real type of a lock event. */
 	public static final String LOCK_EVENT_TYPE_KEY = "eventType";
 
@@ -795,6 +797,31 @@ public final class TigerTeamModel {
 			Map<String, AccessLevel> agentOverrides, List<ReplicatedRevisionDump> revisions) {
 	}
 
+	/**
+	 * The name of a removed member. The token hash travels only on the cluster wire, never in
+	 * events.
+	 */
+	@RegisterForReflection
+	public record ReplicatedReservedMember(String channel, String agentId, String displayName, String sessionTokenHash,
+			String removedAt, String removedBy, String reason) {
+		public ReplicatedReservedMember {
+			displayName = displayName == null ? "" : displayName;
+			sessionTokenHash = sessionTokenHash == null ? "" : sessionTokenHash.trim();
+			removedAt = removedAt == null ? "" : removedAt;
+			removedBy = removedBy == null ? "" : removedBy;
+			reason = reason == null ? "" : reason;
+		}
+	}
+
+	/**
+	 * A reservation as the Operator Console shows it. {@code expiresAt} is empty when it never
+	 * expires.
+	 */
+	@RegisterForReflection
+	public record ReservedMember(String channel, String agentId, String displayName, String agentGuid, String removedAt,
+			String removedBy, String reason, String expiresAt) {
+	}
+
 	@RegisterForReflection
 	public record ReplicatedChannelDump(String name, String description, String coordinatorId, String createdAt,
 			String updatedAt) {
@@ -825,7 +852,7 @@ public final class TigerTeamModel {
 			int protocolVersion, int minProtocolVersion, List<ChannelLock> locks, List<TaskRow> tasks,
 			List<TaskRow> taskCounters, List<TaskRow> taskRequests, String tasksState, Long taskEpoch,
 			Long taskRevision, String taskDigest, String taskHistoryId, List<TaskAncestor> taskAncestors,
-			Long stateVersion, String taskError) {
+			Long stateVersion, String taskError, List<ReplicatedReservedMember> reservedMembers) {
 		public ClusterSnapshot(String hubNodeId, long hubEpoch, long globalLastSeq, String hubDataDir, String clusterId,
 				String hubStorageInstanceId, List<ReplicatedChannelDump> channels, List<ChannelMember> members,
 				Map<String, String> memberTokenHashes, List<ReplicatedDocumentDump> documents,
@@ -836,7 +863,7 @@ public final class TigerTeamModel {
 			this(hubNodeId, hubEpoch, globalLastSeq, hubDataDir, clusterId, hubStorageInstanceId, channels, members,
 					memberTokenHashes, documents, events, voters, processedRequests, protocolVersion,
 					minProtocolVersion, locks, tasks, taskCounters, taskRequests, tasksState, taskEpoch, taskRevision,
-					taskDigest, taskHistoryId, taskAncestors, null, null);
+					taskDigest, taskHistoryId, taskAncestors, null, null, null);
 		}
 
 		public ClusterSnapshot(String hubNodeId, long hubEpoch, long globalLastSeq, String hubDataDir, String clusterId,

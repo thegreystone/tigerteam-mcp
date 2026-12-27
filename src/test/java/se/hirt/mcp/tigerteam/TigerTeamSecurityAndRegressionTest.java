@@ -1698,6 +1698,11 @@ class TigerTeamSecurityAndRegressionTest {
 			}
 
 			@Override
+			public int reservedMemberTtlSeconds() {
+				return 2592000;
+			}
+
+			@Override
 			public int offlineMemberStartupGraceSeconds() {
 				return 900;
 			}

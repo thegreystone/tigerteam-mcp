@@ -2449,6 +2449,110 @@ console.log('[PASS] TT-9: copy feedback stays with the copied GUID (late answer,
 }
 console.log('[PASS] TT-9b: offline removal, Hub and role guards, retry and system notifications');
 
+// TT-9d. Reserved names follow events, and a release needs confirmation and names the session shown.
+{
+  const reserve = (agentId, expiresAt = '2027-01-26T18:00:00Z') => ({
+    channel: 'g', agentId, displayName: agentId, agentGuid: agentId + '-guid', removedAt: '2026-12-27T18:00:00Z',
+    removedBy: 'operator', reason: 'offline timeout', expiresAt
+  });
+  let reserved = [reserve('old'), reserve('kept', '')];
+  let reads = 0;
+  let failReads = false;
+  let release = () => jsonResp(200, {});
+  const releases = [];
+  const h = createHarness(async (url, init) => {
+    if (url.endsWith('/threads')) return jsonResp(200, { threads: [] });
+    if (url.endsWith('/reserved-members')) {
+      reads++;
+      if (failReads) return jsonResp(500, { error: 'busy' });
+      return jsonResp(200, { reservedMembers: url.includes('/g/') ? reserved : [] });
+    }
+    if (url.endsWith('/release')) {
+      releases.push({ url, body: JSON.parse(init.body) });
+      return release();
+    }
+    if (url.includes('/api/channels/')) return jsonResp(200, {
+      channel: { name: url.split('/')[3].split('?')[0], coordinatorId: 'lead', lastEventSeq: 0 }, members: [], documents: [], recentEvents: []
+    });
+    if (url.includes('/api/agents')) return jsonResp(200, { agents: [] });
+    return jsonResp(200, {});
+  });
+  const el = id => h.elementsById.get(id);
+  const names = () => el('reservedList').querySelectorAll('strong').map(e => e.textContent);
+  const btn = i => el('reservedList').querySelectorAll('button')[i];
+  const event = (seq, type, targetId, details = {}) => ({
+    seq, channelSeq: seq, channel: 'g', type, actorId: 'operator', targetId, summary: type, details, mentions: []
+  });
+  const poll = async () => { await h.api.runAgentsPollTick(); await flushMicrotasks(12); };
+  h.api.bindUiEvents();
+  await h.api.selectChannel('g', true);
+  await poll();
+  assert.deepEqual(names(), ['old', 'kept']);
+  assert.equal(el('reservedPane').style.display, 'flex');
+  assert.match(el('reservedList').textContent, /offline timeout/);
+  assert.match(el('reservedList').textContent, /Reserved until released/);
+  await poll();
+  assert.equal(reads, 1, 'a routine roster poll does not read reservations again');
+
+  h.api.setClusterModeForTest('SPOKE');
+  assert.equal(btn(0).disabled, true);
+  h.api.setClusterModeForTest('HUB');
+  const answer = async id => { el(id).click(); await flushMicrotasks(40); };
+  btn(0).click();
+  assert.match(el('confirmDialogTitle').textContent, /old/);
+  assert.equal(el('confirmDialogOkBtn').textContent, 'Release');
+  await answer('confirmDialogCancelBtn');
+  assert.equal(el('confirmActionDialog').open, false);
+  assert.equal(releases.length, 0, 'nothing happens without confirmation');
+  release = () => jsonResp(400, { error: 'The reservation has changed' });
+  btn(0).click();
+  await answer('confirmDialogOkBtn');
+  assert.deepEqual(releases, [{ url: '/api/channels/g/members/old/release',
+    body: { reason: 'Released by operator via web console', expectedAgentGuid: 'old-guid' } }]);
+  assert.match(el('reservedErr').textContent, /has changed/);
+  assert.equal(reads, 2, 'a refusal reads the list again');
+
+  release = () => { reserved = [reserve('kept', '')]; return jsonResp(200, {}); };
+  btn(0).click();
+  await answer('confirmDialogOkBtn');
+  assert.deepEqual(names(), ['kept']);
+  assert.equal(el('reservedErr').textContent, '');
+
+  // Any event that can change the list refreshes it. A failed read is repeated by the next poll.
+  let seq = 0;
+  for (const [type, details] of [['MEMBER_LEFT', {}], ['MEMBER_JOINED', {}],
+    ['MEMBER_STATUS_UPDATED', { reservationExpired: true }], ['MEMBER_STATUS_UPDATED', { reservationReleased: true }]]) {
+    const before = reads;
+    h.api.handleLiveEvent(event(++seq, type, 'x', details));
+    await poll();
+    assert.equal(reads, before + 1, type);
+  }
+  const before = reads;
+  h.api.handleLiveEvent(event(++seq, 'MEMBER_STATUS_UPDATED', 'x', { status: 'BUSY' }));
+  await poll();
+  assert.equal(reads, before);
+  failReads = true;
+  h.api.handleLiveEvent(event(++seq, 'MEMBER_LEFT', 'x'));
+  await poll();
+  assert.deepEqual(names(), ['kept'], 'a failed read keeps the last list');
+  failReads = false;
+  reserved = [];
+  await poll();
+  assert.equal(el('reservedPane').style.display, 'none');
+
+  reserved = [reserve('old')];
+  h.api.handleLiveEvent(event(++seq, 'MEMBER_LEFT', 'old'));
+  await poll();
+  assert.deepEqual(names(), ['old']);
+  const sent = releases.length;
+  btn(0).click();
+  await h.api.selectChannel('h', true);
+  assert.deepEqual(names(), [], 'another channel does not show these names');
+  await answer('confirmDialogOkBtn');
+  assert.equal(releases.length, sent, 'a confirmation does not carry over to another channel');
+}
+console.log('[PASS] TT-9d: reserved names, confirmed release, refresh after events and after failures');
+
 // TT-10b console. Exercise the same script and controls used by the browser.
 {
     const member={agentId:'ada',role:'COORDINATOR',presence:'ONLINE',os:'Linux',agentGuid:'session-one'};

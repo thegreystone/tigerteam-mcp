@@ -1416,7 +1416,7 @@ public class TigerTeamClusterService {
 					createStatusDoc, channelDescription, effectiveNodeId, persistentSession, reconnectToken, null,
 					resolvedAgentVersion, resolvedMcpProto, myServerVersion, myProtoVersion, recentEventLimit);
 			eventHub.rememberAgentToken(localJoin.member().channel(), localJoin.member().agentId(),
-					localJoin.reconnectToken());
+					localJoin.reconnectToken(), TigerTeamEventHub.joinedAtSeq(localJoin));
 			return new JoinResult(localJoin.createdChannel(), localJoin.member(), localJoin.state(),
 					localJoin.reconnectToken(), workerLoopHint());
 		}
@@ -1469,7 +1469,8 @@ public class TigerTeamClusterService {
 				: (hasProvidedToken ? reconnectToken.trim() : spokeMintedToken);
 		JoinResult finalRes = withCallerGuidFromToken(new JoinResult(res.createdChannel(), res.member(),
 				TigerTeamEventView.FULL.apply(res.state(), recentEventLimit), finalToken, workerLoopHint()));
-		eventHub.rememberAgentToken(finalRes.member().channel(), finalRes.member().agentId(), finalToken);
+		eventHub.rememberAgentToken(finalRes.member().channel(), finalRes.member().agentId(), finalToken,
+				TigerTeamEventHub.joinedAtSeq(finalRes));
 
 		return finalRes;
 	}

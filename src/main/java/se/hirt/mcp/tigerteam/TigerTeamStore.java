@@ -66,7 +66,9 @@ import se.hirt.mcp.tigerteam.TigerTeamModel.PollResult;
 import se.hirt.mcp.tigerteam.TigerTeamModel.ProcessedRequestRecord;
 import se.hirt.mcp.tigerteam.TigerTeamModel.ReplicatedChannelDump;
 import se.hirt.mcp.tigerteam.TigerTeamModel.ReplicatedDocumentDump;
+import se.hirt.mcp.tigerteam.TigerTeamModel.ReplicatedReservedMember;
 import se.hirt.mcp.tigerteam.TigerTeamModel.ReplicatedRevisionDump;
+import se.hirt.mcp.tigerteam.TigerTeamModel.ReservedMember;
 import se.hirt.mcp.tigerteam.TigerTeamModel.ThreadSummary;
 import se.hirt.mcp.tigerteam.TigerTeamModel.ThreadView;
 
@@ -1710,7 +1712,8 @@ public class TigerTeamStore implements AutoCloseable {
 
 	private static final Map<String, List<String>> STALE_OPERATIONS = Map.of("channels", List.of("INSERT", "DELETE"),
 			"channel_locks", List.of("INSERT", "UPDATE", "DELETE"), "processed_requests",
-			List.of("INSERT", "UPDATE", "DELETE"), "cluster_meta", List.of("UPDATE OF task_digest"));
+			List.of("INSERT", "UPDATE", "DELETE"), ReservedMembers.TABLE, List.of("INSERT", "UPDATE", "DELETE"),
+			"cluster_meta", List.of("UPDATE OF task_digest"));
 
 	private static String staleTrigger(String table, String operation) {
 		return "stale_" + table + "_" + operation.replace(' ', '_');
@@ -1733,7 +1736,7 @@ public class TigerTeamStore implements AutoCloseable {
 				"processed_requests", "local_node_history", "local_campaign_sessions", "cluster_voters",
 				"cluster_nodes", "channel_tasks", "channel_task_counters", "channel_task_requests", "task_request_id",
 				"idx_channel_events_channel_cseq", "idx_channel_events_channel_seq", "idx_member_offline_event",
-				"voter_generation_INSERT", "voter_generation_DELETE")))
+				"voter_generation_INSERT", "voter_generation_DELETE", ReservedMembers.TABLE)))
 			return false;
 		if (!hasColumn(st.getConnection(), "channel_members", "last_tool_call_at")
 				|| !hasColumn(st.getConnection(), "channel_members", "waiting_until_ms")
@@ -2037,6 +2040,7 @@ public class TigerTeamStore implements AutoCloseable {
 							FOREIGN KEY (channel) REFERENCES channels(name) ON DELETE CASCADE
 						)
 						""");
+				ReservedMembers.init(conn);
 				// Persistent guards also run for older binaries sharing this file.
 				for (var entry : STALE_OPERATIONS.entrySet()) {
 					String table = entry.getKey();
@@ -2515,11 +2519,27 @@ public class TigerTeamStore implements AutoCloseable {
 					ChannelMember existing = findMember(conn, channel, agentId);
 					String existingTokenHash = existing != null ? findMemberSessionTokenHash(conn, channel, agentId)
 							: "";
+					ReplicatedReservedMember reserved = existing == null ? ReservedMembers.find(conn, channel, agentId)
+							: null;
 					String effectiveTokenHash;
 					// True when this join installs a token hash: a first join, or the join after a reset.
-					boolean newSession = !(existing != null && existingTokenHash != null
-							&& !existingTokenHash.isEmpty());
-					if (!newSession) {
+					// A removed member that returns with its token continues the session it had.
+					boolean newSession = reserved == null
+							&& !(existing != null && existingTokenHash != null && !existingTokenHash.isEmpty());
+					if (reserved != null) {
+						// Only the token proves who this is. A proposed hash does not.
+						String candidate = reconnectToken == null ? "" : reconnectToken.trim();
+						if (candidate.isEmpty() || !TigerTeamTlsAndAuth.constantTimeEquals(reserved.sessionTokenHash(),
+								sha256Hex(candidate.getBytes(StandardCharsets.UTF_8)))) {
+							throw new SecurityException("Agent ID '" + agentId + "' in #" + channel
+									+ " is reserved for the member that was removed. Join with its reconnectToken to"
+									+ " continue that session. If the token is lost, the channel COORDINATOR"
+									+ " (resetAgentSession) or the operator (Release in the Operator Console) can"
+									+ " free the name for a new session");
+						}
+						effectiveReconnectToken = normProposedHash != null ? null : candidate;
+						effectiveTokenHash = reserved.sessionTokenHash();
+					} else if (!newSession) {
 						if (normProposedHash != null
 								&& TigerTeamTlsAndAuth.constantTimeEquals(existingTokenHash, normProposedHash)) {
 							effectiveReconnectToken = null;
@@ -2553,6 +2573,8 @@ public class TigerTeamStore implements AutoCloseable {
 						effectiveTokenHash = sha256Hex(effectiveReconnectToken.getBytes(StandardCharsets.UTF_8));
 					}
 
+					// Also drops a leftover: an older Hub admits a new member without looking at reservations.
+					ReservedMembers.delete(conn, channel, agentId);
 					String currentCoordinator = summary.coordinatorId();
 
 					ChannelRole assignedRole;
@@ -2671,7 +2693,8 @@ public class TigerTeamStore implements AutoCloseable {
 										""")) {
 							ps.setString(1, channel);
 							ps.setString(2, agentId);
-							ps.setString(3, nonBlankOr(displayName, agentId));
+							ps.setString(3, nonBlankOr(displayName,
+									reserved != null ? nonBlankOr(reserved.displayName(), agentId) : agentId));
 							ps.setString(4, assignedRole.name());
 							ps.setString(5, normOwnerNode);
 							ps.setInt(6, persistentSession ? 1 : 0);
@@ -2734,6 +2757,9 @@ public class TigerTeamStore implements AutoCloseable {
 					details.put("reconnected", existing != null);
 					// "reconnected" only says the member row existed. A join after a reset has a row and a new session.
 					details.put("newSession", newSession);
+					if (reserved != null) {
+						details.put("reclaimed", true);
+					}
 					details.put("agentGuid", TigerTeamTlsAndAuth.agentGuidForTokenHash(effectiveTokenHash));
 					if (!effectiveWorktree.isEmpty()) {
 						details.put("worktree", effectiveWorktree);
@@ -2769,6 +2795,8 @@ public class TigerTeamStore implements AutoCloseable {
 							upsertDocumentInternal(conn, channel, statusDocName, "text/markdown", seed, 0L,
 									AccessLevel.READ, AccessLevel.READ, Map.of(agentId, AccessLevel.READ_WRITE),
 									agentId, "Initial personal status document for " + agentId, now, emitted);
+						} else if (newSession) {
+							grantStatusDocInTx(conn, channel, statusDocName, agentId, now, emitted);
 						}
 					}
 
@@ -2790,7 +2818,9 @@ public class TigerTeamStore implements AutoCloseable {
 	private static boolean sessionTokenHashHeldByAnotherMemberInTx(
 		Connection conn, String tokenHash, String channel, String agentId) throws SQLException {
 		try (PreparedStatement ps = conn.prepareStatement("""
-				SELECT 1 FROM channel_members
+				SELECT 1 FROM (
+					SELECT channel, agent_id, session_token_hash FROM channel_members
+					UNION ALL SELECT channel, agent_id, session_token_hash FROM channel_reserved_members)
 				WHERE session_token_hash = ? AND NOT (channel = ? AND agent_id = ?)
 				LIMIT 1
 				""")) {
@@ -2865,6 +2895,8 @@ public class TigerTeamStore implements AutoCloseable {
 							agentId + " left #" + channel + (wasCoordinator ? " (coordinator seat now vacant)" : ""),
 							details, List.of(), now);
 					emitted.add(new StoreMutation(ev, false, null));
+					ReservedMembers.delete(conn, channel, agentId);
+					endIdentityInTx(conn, channel, agentId, "left", agentId, now, emitted);
 					releaseLocksOfOwnerInTx(conn, channel, agentId, "owner-left", now, emitted);
 					taskHub.reconcile(conn, channel, emitted);
 					updated = requireChannelSummary(conn, channel);
@@ -2954,6 +2986,7 @@ public class TigerTeamStore implements AutoCloseable {
 		if (expectedGuid != null && !expectedGuid.equals(member.agentGuid())) {
 			throw new IllegalArgumentException("Member session changed. Refresh the roster and try again.");
 		}
+		String tokenHash = findMemberSessionTokenHash(conn, channel, target);
 		try (PreparedStatement ps = conn.prepareStatement("""
 				DELETE FROM channel_members
 				WHERE channel = ? AND agent_id = ? AND presence = 'OFFLINE' AND role = 'COLLABORATOR'
@@ -2964,10 +2997,18 @@ public class TigerTeamStore implements AutoCloseable {
 				throw new IllegalArgumentException("Only OFFLINE collaborators can be removed");
 			}
 		}
+		// Without a session there is nobody to keep the name for.
+		if (tokenHash.isEmpty()) {
+			ReservedMembers.delete(conn, channel, target);
+		} else {
+			ReservedMembers.put(conn,
+					new ReplicatedReservedMember(channel, target, member.displayName(), tokenHash, now, actor, reason));
+		}
 		touchChannel(conn, channel, now);
 		Map<String, Object> details = new LinkedHashMap<>();
 		details.put("previousRole", member.role().name());
 		details.put("leftCoordinatorVacant", false);
+		details.put("nameReserved", !tokenHash.isEmpty());
 		details.put("autoPruned", automatic);
 		details.put("removedBy", actor);
 		details.put("reason", reason);
@@ -2984,10 +3025,241 @@ public class TigerTeamStore implements AutoCloseable {
 	}
 
 	/**
+	 * The holder of {@code agentId} has lost the name for good. Whoever takes it next must not
+	 * inherit document access that was granted to the previous holder.
+	 */
+	private void endIdentityInTx(
+		Connection conn, String channel, String agentId, String cause, String actor, String now,
+		List<StoreMutation> emitted) throws SQLException {
+		record Grant(String document, String coordinatorAccess, String collaboratorAccess) {
+		}
+		List<Grant> grants = new ArrayList<>();
+		try (PreparedStatement ps = conn.prepareStatement("""
+				SELECT d.name, d.coordinator_access, d.collaborator_access
+				FROM document_agent_permissions p
+				JOIN channel_documents d ON d.channel = p.channel AND d.name = p.doc_name
+				WHERE p.channel = ? AND p.agent_id = ?
+				ORDER BY d.name ASC
+				""")) {
+			ps.setString(1, channel);
+			ps.setString(2, agentId);
+			try (ResultSet rs = ps.executeQuery()) {
+				while (rs.next()) {
+					grants.add(new Grant(rs.getString(1), rs.getString(2), rs.getString(3)));
+				}
+			}
+		}
+		try (PreparedStatement ps = conn
+				.prepareStatement("DELETE FROM document_agent_permissions WHERE channel = ? AND agent_id = ?")) {
+			ps.setString(1, channel);
+			ps.setString(2, agentId);
+			ps.executeUpdate();
+		}
+		for (Grant grant : grants) {
+			Map<String, Object> details = permissionDetails(grant.document(), grant.coordinatorAccess(),
+					grant.collaboratorAccess(), loadAgentOverrides(conn, channel, grant.document()));
+			details.put("identityEnded", agentId);
+			details.put("cause", cause);
+			ChannelEvent ev = insertEvent(conn, channel, EventType.PERMISSIONS_UPDATED, actor, grant.document(),
+					"Access of " + agentId + " to " + grant.document() + " ended (" + cause + ")", details, List.of(),
+					now);
+			emitted.add(new StoreMutation(ev, false, grant.document()));
+		}
+	}
+
+	/**
+	 * Lets the new holder of a name write the status document that an earlier holder left behind.
+	 */
+	private void grantStatusDocInTx(
+		Connection conn, String channel, String docName, String agentId, String now, List<StoreMutation> emitted)
+			throws SQLException {
+		RawDocRow doc = findRawDoc(conn, channel, docName);
+		if (doc.collaboratorAccess == AccessLevel.NONE
+				|| loadAgentOverrides(conn, channel, docName).containsKey(agentId)) {
+			return;
+		}
+		try (PreparedStatement ps = conn.prepareStatement("""
+				INSERT INTO document_agent_permissions (channel, doc_name, agent_id, access_level)
+				VALUES (?, ?, ?, ?)
+				""")) {
+			ps.setString(1, channel);
+			ps.setString(2, docName);
+			ps.setString(3, agentId);
+			ps.setString(4, AccessLevel.READ_WRITE.name());
+			ps.executeUpdate();
+		}
+		ChannelEvent ev = insertEvent(conn, channel, EventType.PERMISSIONS_UPDATED, agentId, docName,
+				agentId + " can write " + docName + " after joining with a new session",
+				permissionDetails(docName, doc.coordinatorAccess.name(), doc.collaboratorAccess.name(),
+						loadAgentOverrides(conn, channel, docName)),
+				List.of(), now);
+		emitted.add(new StoreMutation(ev, false, docName));
+	}
+
+	private static Map<String, Object> permissionDetails(
+		String docName, String coordinatorAccess, String collaboratorAccess, Map<String, AccessLevel> overrides) {
+		Map<String, Object> details = new LinkedHashMap<>();
+		details.put("document", docName);
+		details.put("coordinatorAccess", coordinatorAccess);
+		details.put("collaboratorAccess", collaboratorAccess);
+		details.put("agentOverrides", stringifyOverrides(overrides));
+		return details;
+	}
+
+	/**
+	 * A name can change hands, so {@code created_by} alone does not prove that the caller created
+	 * the document. The log does: every end of a session is an event. The first one after the
+	 * document's creation belongs to its creator, and only that same session keeps the right.
+	 */
+	private static boolean createdBySameSessionInTx(
+		Connection conn, String channel, String docName, String agentId, String agentGuid) throws SQLException {
+		long created;
+		try (PreparedStatement ps = conn.prepareStatement("""
+				SELECT COALESCE(MAX(seq), 0) FROM channel_events
+				WHERE channel = ? AND target_id = ? AND event_type = 'DOCUMENT_CREATED'
+				""")) {
+			ps.setString(1, channel);
+			ps.setString(2, docName);
+			try (ResultSet rs = ps.executeQuery()) {
+				created = rs.next() ? rs.getLong(1) : 0L;
+			}
+		}
+		if (created == 0L) {
+			return false;
+		}
+		// Compare the JSON booleans. Agents write part of the text in these events.
+		try (PreparedStatement ps = conn.prepareStatement("""
+				SELECT COALESCE(json_extract(details_json, '$.agentGuid'),
+				                json_extract(details_json, '$.previousAgentGuid'), '')
+				FROM channel_events
+				WHERE channel = ? AND target_id = ? AND seq > ?
+				  AND (event_type = 'MEMBER_LEFT' OR (event_type = 'MEMBER_STATUS_UPDATED'
+				    AND (json_type(details_json, '$.sessionTokenReset') = 'true'
+				      OR json_type(details_json, '$.reservationReleased') = 'true'
+				      OR json_type(details_json, '$.reservationExpired') = 'true')))
+				ORDER BY seq ASC LIMIT 1
+				""")) {
+			ps.setString(1, channel);
+			ps.setString(2, agentId);
+			ps.setLong(3, created);
+			try (ResultSet rs = ps.executeQuery()) {
+				return !rs.next() || !agentGuid.isEmpty() && agentGuid.equals(rs.getString(1));
+			}
+		}
+	}
+
+	/** Frees a reserved name. Its former holder can no longer reclaim it. */
+	private ChannelEvent releaseReservationInTx(
+		Connection conn, ReplicatedReservedMember reserved, String actor, String reason, String now,
+		List<StoreMutation> emitted) throws SQLException {
+		Map<String, Object> details = new LinkedHashMap<>();
+		details.put("reservationReleased", true);
+		details.put("releasedBy", actor);
+		details.put("displayName", reserved.displayName());
+		if (reason != null && !reason.isBlank()) {
+			details.put("reason", reason.trim());
+		}
+		return endReservationInTx(conn, reserved, "released", actor,
+				actor + " released the reserved name " + reserved.agentId() + " in #" + reserved.channel(), details,
+				now, emitted);
+	}
+
+	private ChannelEvent endReservationInTx(
+		Connection conn, ReplicatedReservedMember reserved, String cause, String actor, String summary,
+		Map<String, Object> details, String now, List<StoreMutation> emitted) throws SQLException {
+		String channel = reserved.channel();
+		String agentId = reserved.agentId();
+		ReservedMembers.delete(conn, channel, agentId);
+		touchChannel(conn, channel, now);
+		details.put("previousAgentGuid", TigerTeamTlsAndAuth.agentGuidForTokenHash(reserved.sessionTokenHash()));
+		ChannelEvent ev = insertEvent(conn, channel, EventType.MEMBER_STATUS_UPDATED, actor, agentId, summary, details,
+				List.of(), now);
+		emitted.add(new StoreMutation(ev, false, null));
+		endIdentityInTx(conn, channel, agentId, cause, actor, now, emitted);
+		return ev;
+	}
+
+	/**
+	 * The answer to a release. There is no member any more, and older Spokes expect a member entry.
+	 */
+	private static ChannelMember releasedMember(ChannelEvent released) {
+		String displayName = Objects.toString(released.details().get("displayName"), "");
+		return new ChannelMember(released.channel(), released.targetId(),
+				displayName.isEmpty() ? released.targetId() : displayName, ChannelRole.COLLABORATOR,
+				AgentPresence.OFFLINE, "", "unknown", "", "", "", "", "", "", TigerTeamModel.RESERVATION_RELEASED, "",
+				"", "", released.createdAt(), "", "", "", 1);
+	}
+
+	/**
+	 * Reserved names in a channel. One that a member holds again, through an older Hub, is left
+	 * out.
+	 */
+	public List<ReservedMember> listReservedMembers(String rawChannel) {
+		String channel = normalizeChannelName(rawChannel);
+		long ttlMs = config.reservedMemberTtlSeconds() * 1000L;
+		List<ReservedMember> out = new ArrayList<>();
+		try (Connection conn = openConnection()) {
+			requireChannelSummary(conn, channel);
+			for (ReplicatedReservedMember r : ReservedMembers.list(conn)) {
+				if (!channel.equals(r.channel()) || findMember(conn, channel, r.agentId()) != null) {
+					continue;
+				}
+				String expires = "";
+				try {
+					if (ttlMs > 0)
+						expires = Instant.parse(r.removedAt()).plusMillis(ttlMs).toString();
+				} catch (DateTimeParseException ignored) {
+					// The sweep does not expire it either.
+				}
+				out.add(new ReservedMember(channel, r.agentId(), r.displayName(),
+						TigerTeamTlsAndAuth.agentGuidForTokenHash(r.sessionTokenHash()), r.removedAt(), r.removedBy(),
+						r.reason(), expires));
+			}
+			return out;
+		} catch (SQLException e) {
+			throw new IllegalStateException("Failed to list reserved names in " + channel, e);
+		}
+	}
+
+	/**
+	 * The operator's release from the Console. Unlike a reset it never touches a member: the page
+	 * may be older than a reclaim. {@code expectedGuid} names the session the page showed.
+	 */
+	public ChannelMember releaseReservedMember(
+		String rawChannel, String rawTarget, String reason, String expectedGuid) {
+		String channel = normalizeChannelName(rawChannel);
+		String target = validateAgentId(rawTarget, false);
+		List<StoreMutation> emitted = new ArrayList<>();
+		ChannelMember result;
+		synchronized (writeLock) {
+			try {
+				var conn = writer();
+				try (var tx = new WriteTransaction(conn)) {
+					requireChannelSummary(conn, channel);
+					ReplicatedReservedMember reserved = ReservedMembers.find(conn, channel, target);
+					if (reserved == null || findMember(conn, channel, target) != null || !TigerTeamTlsAndAuth
+							.agentGuidForTokenHash(reserved.sessionTokenHash()).equals(expectedGuid)) {
+						throw new IllegalArgumentException(
+								"The reservation of '" + target + "' has changed. Refresh and try again.");
+					}
+					result = releasedMember(releaseReservationInTx(conn, reserved, TigerTeamModel.OPERATOR_ACTOR,
+							reason, Instant.now().toString(), emitted));
+					tx.commitHubChange();
+				}
+			} catch (SQLException e) {
+				throw new IllegalStateException("Failed to release the reserved name " + target, e);
+			}
+		}
+		fireMutations(emitted);
+		return result;
+	}
+
+	/**
 	 * Clears the stored {@code session_token_hash} for {@code targetAgentId} so a restarted harness
 	 * that lost its {@code reconnectToken} can rejoin under that {@code agentId} and receive a
 	 * fresh token. Permitted for the localhost {@code operator} (any member) or the channel's
-	 * active {@code COORDINATOR} (only when the target member is currently {@code OFFLINE}).
+	 * active {@code COORDINATOR} (only when the target member is currently {@code OFFLINE}). For a
+	 * removed member it releases the reserved name instead.
 	 */
 	public ChannelMember resetMemberSessionToken(
 		String rawChannel, String rawTargetAgentId, String rawActorId, String reason) {
@@ -3004,12 +3276,23 @@ public class TigerTeamStore implements AutoCloseable {
 					ProcessedRequestRecord dup = findProcessedRequestInTx(conn, activeRequestId(),
 							"resetMemberSessionToken");
 					if (dup != null) {
+						if (!channel.equals(dup.channel()) || !targetAgentId.equals(dup.targetId())) {
+							throw new IllegalArgumentException(
+									"Request ID '" + dup.requestId() + "' already used for a different reset target");
+						}
+						// The name may have a new holder by now. Answer a release from what it recorded.
+						ChannelEvent done = findEventBySeqInTx(conn, dup.resultVersion());
+						if (done != null && Boolean.TRUE.equals(done.details().get("reservationReleased"))) {
+							return releasedMember(done);
+						}
 						ChannelMember prev = findMember(conn, channel, targetAgentId);
 						return prev;
 					}
 					requireChannelSummary(conn, channel);
 					ChannelMember target = findMember(conn, channel, targetAgentId);
-					if (target == null) {
+					ReplicatedReservedMember reserved = target == null
+							? ReservedMembers.find(conn, channel, targetAgentId) : null;
+					if (target == null && reserved == null) {
 						throw new IllegalArgumentException(
 								"Agent '" + targetAgentId + "' is not a member of channel '" + channel + "'");
 					}
@@ -3019,46 +3302,56 @@ public class TigerTeamStore implements AutoCloseable {
 							throw new SecurityException(
 									"Only the active channel COORDINATOR or localhost Operator Console can reset an agent session");
 						}
-						if (target.presence() == AgentPresence.ONLINE) {
+						if (target != null && target.presence() == AgentPresence.ONLINE) {
 							throw new IllegalStateException("Cannot reset session token while '" + targetAgentId
 									+ "' is actively ONLINE (wait for disconnect/lease expiry or use localhost Operator Console)");
 						}
 					}
 
 					String now = Instant.now().toString();
-					try (PreparedStatement ps = conn.prepareStatement("""
-							UPDATE channel_members
-							SET session_token_hash = '', presence = 'OFFLINE', persistent_session = 0,
-							    lease_expires_ms = 0, waiting_until_ms = 0, last_seen_at = ?
-							WHERE channel = ? AND agent_id = ?
-							""")) {
-						ps.setString(1, now);
-						ps.setString(2, channel);
-						ps.setString(3, targetAgentId);
-						ps.executeUpdate();
-					}
-					touchChannel(conn, channel, now);
+					if (reserved != null) {
+						ChannelEvent released = releaseReservationInTx(conn, reserved, actorId, reason, now, emitted);
+						updated = releasedMember(released);
+						recordProcessedRequestInTx(conn, "resetMemberSessionToken", channel, targetAgentId,
+								released.seq(), System.currentTimeMillis());
+						tx.commitHubChange();
+					} else {
+						try (PreparedStatement ps = conn.prepareStatement("""
+								UPDATE channel_members
+								SET session_token_hash = '', presence = 'OFFLINE', persistent_session = 0,
+								    lease_expires_ms = 0, waiting_until_ms = 0, last_seen_at = ?
+								WHERE channel = ? AND agent_id = ?
+								""")) {
+							ps.setString(1, now);
+							ps.setString(2, channel);
+							ps.setString(3, targetAgentId);
+							ps.executeUpdate();
+						}
+						touchChannel(conn, channel, now);
 
-					Map<String, Object> details = new LinkedHashMap<>();
-					details.put("sessionTokenReset", true);
-					details.put("resetBy", actorId);
-					if (!target.agentGuid().isEmpty()) {
-						details.put("previousAgentGuid", target.agentGuid());
+						Map<String, Object> details = new LinkedHashMap<>();
+						details.put("sessionTokenReset", true);
+						details.put("resetBy", actorId);
+						if (!target.agentGuid().isEmpty()) {
+							details.put("previousAgentGuid", target.agentGuid());
+						}
+						if (reason != null && !reason.isBlank()) {
+							details.put("reason", reason.trim());
+						}
+						ChannelEvent ev = insertEvent(conn, channel, EventType.MEMBER_STATUS_UPDATED, actorId,
+								targetAgentId,
+								actorId + " reset session reconnect token for " + targetAgentId + " in #" + channel,
+								details, List.of(targetAgentId), now);
+						emitted.add(new StoreMutation(ev, false, null));
+						ReservedMembers.delete(conn, channel, targetAgentId);
+						endIdentityInTx(conn, channel, targetAgentId, "reset", actorId, now, emitted);
+						clampLocksOfOfflineOwnerInTx(conn, channel, targetAgentId, now, emitted);
+						updated = findMember(conn, channel, targetAgentId);
+						recordProcessedRequestInTx(conn, "resetMemberSessionToken", channel, targetAgentId, ev.seq(),
+								System.currentTimeMillis());
+						taskHub.reconcile(conn, channel, emitted);
+						tx.commitHubChange();
 					}
-					if (reason != null && !reason.isBlank()) {
-						details.put("reason", reason.trim());
-					}
-					ChannelEvent ev = insertEvent(conn, channel, EventType.MEMBER_STATUS_UPDATED, actorId,
-							targetAgentId,
-							actorId + " reset session reconnect token for " + targetAgentId + " in #" + channel,
-							details, List.of(targetAgentId), now);
-					emitted.add(new StoreMutation(ev, false, null));
-					clampLocksOfOfflineOwnerInTx(conn, channel, targetAgentId, now, emitted);
-					updated = findMember(conn, channel, targetAgentId);
-					recordProcessedRequestInTx(conn, "resetMemberSessionToken", channel, targetAgentId, ev.seq(),
-							System.currentTimeMillis());
-					taskHub.reconcile(conn, channel, emitted);
-					tx.commitHubChange();
 				}
 			} catch (SQLException e) {
 				throw new IllegalStateException("Failed to reset session token for " + targetAgentId, e);
@@ -3118,6 +3411,11 @@ public class TigerTeamStore implements AutoCloseable {
 						if (!TigerTeamModel.OPERATOR_ACTOR.equals(actorId)) {
 							throw new IllegalArgumentException("Target coordinator '" + newCoordinatorId
 									+ "' has not joined channel '" + channel + "' yet");
+						}
+						if (ReservedMembers.find(conn, channel, newCoordinatorId) != null) {
+							throw new IllegalArgumentException("'" + newCoordinatorId + "' in #" + channel
+									+ " is reserved for the member that was removed. Release the name first, or wait"
+									+ " until that member has joined again");
 						}
 						// Operator pre-assigning coordinator before the agent joins: register seat now (OFFLINE until agent connects).
 						try (PreparedStatement ps = conn.prepareStatement(
@@ -3582,7 +3880,8 @@ public class TigerTeamStore implements AutoCloseable {
 						boolean isCreatorWithWrite = !TigerTeamModel.PLAN_DOC.equals(docName)
 								&& actorId.equals(doc.createdBy)
 								&& computeEffectiveAccess(doc, existingOverrides, actorId, actorMember).canWrite();
-						if (!isCoordinator && !isCreatorWithWrite) {
+						if (!isCoordinator && !(isCreatorWithWrite && createdBySameSessionInTx(conn, channel, docName,
+								actorId, actorMember.agentGuid()))) {
 							throw new SecurityException(
 									"Only the channel COORDINATOR (or the document's creator) may change permissions on '"
 											+ docName + "'");
@@ -3660,11 +3959,8 @@ public class TigerTeamStore implements AutoCloseable {
 					Map<String, AccessLevel> finalOverrides = loadAgentOverrides(conn, channel, docName);
 					RawDocRow refreshed = findRawDoc(conn, channel, docName);
 
-					Map<String, Object> details = new LinkedHashMap<>();
-					details.put("document", docName);
-					details.put("coordinatorAccess", nextCoord.name());
-					details.put("collaboratorAccess", nextCollab.name());
-					details.put("agentOverrides", stringifyOverrides(finalOverrides));
+					Map<String, Object> details = permissionDetails(docName, nextCoord.name(), nextCollab.name(),
+							finalOverrides);
 					ChannelEvent ev = insertEvent(
 							conn, channel, EventType.PERMISSIONS_UPDATED, actorId, docName, "Permissions updated on "
 									+ docName + " (COORDINATOR=" + nextCoord + ", COLLABORATOR=" + nextCollab + ")",
@@ -6696,9 +6992,15 @@ public class TigerTeamStore implements AutoCloseable {
 			lastSweepMs = nowMs;
 		long since = hubSinceMs;
 		long ttl = config.offlineMemberTtlSeconds() * 1000L;
-		if (ttl <= 0 || nowMs < since || nowMs - since < Math.max(0, config.offlineMemberStartupGraceSeconds()) * 1000L
+		long reservedTtl = config.reservedMemberTtlSeconds() * 1000L;
+		if (ttl <= 0 && reservedTtl <= 0 || nowMs < since
+				|| nowMs - since < Math.max(0, config.offlineMemberStartupGraceSeconds()) * 1000L
 				|| !hasLiveVoterMajority(conn, nowMs)) {
 			return 0;
+		}
+		int changes = reservedTtl > 0 ? expireReservationsInTx(conn, nowMs - reservedTtl, nowIso, emitted) : 0;
+		if (ttl <= 0) {
+			return changes;
 		}
 		// last_seen_at is the last contact, possibly long before lease expiry. The transition event
 		// travels with existing snapshots. A later reset or a preassigned seat has its own last_seen_at.
@@ -6738,7 +7040,34 @@ public class TigerTeamStore implements AutoCloseable {
 			removeOfflineInTx(conn, candidate.channel(), candidate.agent(), TigerTeamModel.OPERATOR_ACTOR,
 					"offline timeout", true, null, nowIso, emitted);
 		}
-		return expired.size();
+		return changes + expired.size();
+	}
+
+	private int expireReservationsInTx(Connection conn, long removedBefore, String nowIso, List<StoreMutation> emitted)
+			throws SQLException {
+		int changes = 0;
+		for (ReplicatedReservedMember reserved : ReservedMembers.list(conn)) {
+			try {
+				if (Instant.parse(reserved.removedAt()).toEpochMilli() > removedBefore) {
+					continue;
+				}
+			} catch (DateTimeParseException | ArithmeticException invalidTimestamp) {
+				continue;
+			}
+			changes++;
+			if (findMember(conn, reserved.channel(), reserved.agentId()) != null) {
+				// An older Hub admitted a new member under this name. Its access is not ours to end.
+				ReservedMembers.delete(conn, reserved.channel(), reserved.agentId());
+				continue;
+			}
+			Map<String, Object> details = new LinkedHashMap<>();
+			details.put("reservationExpired", true);
+			endReservationInTx(
+					conn, reserved, "expired", TigerTeamModel.OPERATOR_ACTOR, "The reserved name " + reserved.agentId()
+							+ " in #" + reserved.channel() + " is free again (reservation expired)",
+					details, nowIso, emitted);
+		}
+		return changes;
 	}
 
 	public int expireStaleLeases(long nowMs, String localHubNodeId) {
@@ -7174,6 +7503,7 @@ public class TigerTeamStore implements AutoCloseable {
 				}
 
 				List<ChannelLock> locks = exportLocksInTx(conn, System.currentTimeMillis());
+				List<ReplicatedReservedMember> reserved = ReservedMembers.list(conn);
 
 				var taskData = TigerTeamTaskReplication.export(conn, mapper);
 				var taskState = taskData.state();
@@ -7184,7 +7514,7 @@ public class TigerTeamStore implements AutoCloseable {
 						taskData.counters(), taskData.requests(),
 						"ESTABLISHED".equals(replica.tasks()) ? "ESTABLISHED" : "PENDING",
 						taskState.stamp().taskEpoch(), taskState.stamp().taskRevision(), taskState.stamp().taskDigest(),
-						taskState.history(), taskState.ancestors(), replica.version(), replica.error());
+						taskState.history(), taskState.ancestors(), replica.version(), replica.error(), reserved);
 			} catch (Exception e) {
 				conn.rollback();
 				throw e;
@@ -7375,6 +7705,7 @@ public class TigerTeamStore implements AutoCloseable {
 								insertProcessedRequestsInTx(conn, snapshot);
 							}
 						}
+						ReservedMembers.replace(conn, snapshot.reservedMembers());
 						var mirrors = mirrorHashes(conn);
 						var installed = finishImport(conn, snapshot, incomplete, true);
 						tx.finish();
@@ -7607,6 +7938,7 @@ public class TigerTeamStore implements AutoCloseable {
 					}
 
 					importLocksInTx(conn, snapshot);
+					ReservedMembers.replace(conn, snapshot.reservedMembers());
 
 					if (snapshot.voters() != null) {
 						for (ClusterVoter v : snapshot.voters()) {

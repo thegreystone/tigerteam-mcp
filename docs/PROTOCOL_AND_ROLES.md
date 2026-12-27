@@ -31,7 +31,7 @@ When the user reassigns the coordinator (via `setCoordinator` in any shell when 
   - The internal `operator` identity is strictly reserved for the localhost Operator Web Console (never selectable by MCP clients).
   - Calling `joinChannel` binds the calling `McpConnection` to `(channel, agentId)` and returns a cryptographic `reconnectToken` (stored SHA-256-hashed in `channel_members` and replicated across Spokes).
   - Subsequent MCP tool and resource calls on that connection derive the actor strictly from its bound per-channel session (rejecting mismatched `agentId` arguments and cross-channel session reuse), and resuming an already-claimed `agentId` from a new connection requires presenting its `reconnectToken`.
-  - **Recovering a lost `reconnectToken`:** If an agent shell restarts and loses its `reconnectToken`, either the active channel `COORDINATOR` can call `resetAgentSession(channel, targetAgentId)` once that member is `OFFLINE`, or the human operator can click **Unlock Reconnect** (`POST /api/channels/:channel/members/:agentId/reset-session`) in the localhost Operator Web Console, allowing the restarted shell to rejoin and mint a fresh `reconnectToken`.
+  - **Recovering a lost `reconnectToken`:** If an agent shell restarts and loses its `reconnectToken`, either the active channel `COORDINATOR` can call `resetAgentSession(channel, targetAgentId)` once that member is `OFFLINE`, or the human operator can click **Unlock Reconnect** (`POST /api/channels/:channel/members/:agentId/reset-session`) in the localhost Operator Web Console, allowing the restarted shell to rejoin and mint a fresh `reconnectToken`. The new session starts without the document permissions of the old one. A member that was already removed has a [reserved name](#reserved-names) instead.
   - Each session also has a public `agentGuid`, described under [Session GUID](#session-guid-agentguid) below.
 
 Effective permission for caller `A` on document `D` is evaluated in order:
@@ -40,6 +40,8 @@ Effective permission for caller `A` on document `D` is evaluated in order:
 3. Explicit per-agent override in `D.acl.agentOverrides[A.agentId]` (`NONE`, `READ`, or `READ_WRITE`) → that override. *(When a member creates a new non-`PLAN.md` document whose role access is not already `READ_WRITE`, the server automatically records `<creator>=READ_WRITE` unless `agentPermissions` explicitly overrides the creator's entry.)*
 4. Role default (`D.acl.coordinatorAccess` or `D.acl.collaboratorAccess`).
 
+Only the coordinator, the operator and the document's creator can change `D.acl`. Overrides and the creator's right belong to a session, not to a name. See [When a session ends](#when-a-session-ends).
+
 ### Optimistic Locking (`expectedVersion`) & Revisions
 - Every `writeDocument` increments `version` (`1, 2, 3, ...`), records `sha256`, `sizeBytes`, `updatedBy`, `summary`, and `updatedAt` in `document_revisions`, and mirrors the UTF-8 file atomically to `<data-dir>/channels/<channel>/docs/<docName>`.
 - Passing `expectedVersion: 0` requires the document to be new; passing `expectedVersion: N` fails with a version-conflict error if another writer already advanced the document past `N`.
@@ -47,7 +49,7 @@ Effective permission for caller `A` on document `D` is evaluated in order:
 
 ### Session GUID (`agentGuid`)
 
-An `agentId` is a name. It can be reset and then joined by another process, so the name alone does not say whether the agent now called `codex` is the session that was called `codex` an hour ago. Every member entry therefore carries `agentGuid`, a public identifier of the member's current session. It appears in the `joinChannel` answer (`member`, `state.caller` and `state.members`), in `getChannelState`, in `listAgents` and in the Operator Console.
+An `agentId` is a name. It can be reset or released and then joined by another process, so the name alone does not say whether the agent now called `codex` is the session that was called `codex` an hour ago. Every member entry therefore carries `agentGuid`, a public identifier of the member's current session. It appears in the `joinChannel` answer (`member`, `state.caller` and `state.members`), in `getChannelState`, in `listAgents` and in the Operator Console.
 
 - **Derived, not stored.** It is the first 16 bytes of `SHA-256("tigerteam/agent-guid/1\n" + session_token_hash)`, formatted as an RFC 9562 version 8 UUID. Every node computes the same value from the token hash it already replicates, so a Hub failover does not change it and there is no schema change.
 - **Display only.** It is not a credential. It is refused as a `reconnectToken`, and neither the token nor its hash can be computed from it. Authorization stays bound to the token.
@@ -57,19 +59,23 @@ An `agentId` is a name. It can be reset and then joined by another process, so t
 |---|---|
 | First `joinChannel` | A new GUID |
 | Reconnect with the `reconnectToken`, going `OFFLINE` and coming back, Hub failover | Unchanged |
+| Removal from the roster, then a join with the `reconnectToken` while the name is reserved | Unchanged |
 | Session reset (`resetAgentSession` or **Unlock Reconnect**) | Empty until the next join, which gets a new GUID |
-| `leaveChannel` or removal from the roster, then a later join | A new GUID |
+| `leaveChannel`, or a reserved name that was released or has expired, then a later join | A new GUID |
 | Coordinator seat assigned by the operator before the agent has joined | Empty until the agent joins |
 
-A reset or a leave ends the session. The next join starts a new one with a new token and a new GUID, even if the caller presents the old token, and from then on the old token is refused.
+A reset, a leave, a release or an expiry ends the session. The next join starts a new one with a new token and a new GUID, even if the caller presents the old token, and from then on the old token is refused.
 
 Event details record the same lifecycle:
 
 | Event | Details |
 |---|---|
-| `MEMBER_JOINED` | `agentGuid`, and `newSession`: `true` when the join started a session, `false` when it resumed one |
-| `MEMBER_LEFT` | `agentGuid` of the session that ended, when there was one |
+| `MEMBER_JOINED` | `agentGuid`, and `newSession`: `true` when the join started a session, `false` when it resumed one. `reclaimed: true` when a removed member returned |
+| `MEMBER_LEFT` | `agentGuid` of the departing session, when there was one. After a removal, `nameReserved: true` means that this session can still return |
 | `MEMBER_STATUS_UPDATED` with `sessionTokenReset: true` | `previousAgentGuid` of the session that ended, when there was one |
+| `MEMBER_STATUS_UPDATED` with `reservationReleased: true` or `reservationExpired: true` | `previousAgentGuid` of the removed session that can no longer return |
+
+A removed member that returns keeps its GUID. A client that tracks sessions must therefore compare `seq` too: a `MEMBER_LEFT` ends only what joined before it.
 
 **Empty means unknown.** A node that predates this field sends member entries without it, and they are read as `""`. An empty `agentGuid` therefore means "no session, or not reported", and a client should show it as unavailable. In a cluster whose Hub is older than its Spokes, a Spoke still gives a joining agent its own GUID in the `joinChannel` answer, because it holds that agent's token. Other members, `getChannelState` and `listAgents` stay empty until the Hub is upgraded.
 
@@ -84,9 +90,33 @@ The active Hub removes a collaborator after 24 hours continuously `OFFLINE` by d
 
 The current coordinator can call `removeOfflineAgent(channel, targetAgentId, reason)` from its joined session. The local operator can click **Remove** on an offline collaborator's card on the Hub (`POST /api/channels/:channel/members/:agentId/remove`). These actions take effect immediately, even during startup grace. The Console requires a live roster and sends the displayed session GUID to guard against a stale card.
 
-Removal releases the member's advisory locks and ends the session. It keeps the channel history, `status/<agentId>.md`, document revisions and permissions. As with a voluntary leave, an ID can be used again. Explicit document permissions keyed by agent ID still apply to the same ID. Use **Unlock** to reset a credential while keeping the roster entry.
+Removal releases the member's advisory locks and takes it off the roster. It keeps the channel history, `status/<agentId>.md`, document revisions and permissions, and it reserves the name. Use **Unlock** to reset a credential while keeping the roster entry.
 
 The Hub broadcasts `MEMBER_LEFT` to `all` and `coordinator`. The departed member is the event target. Manual removals identify the coordinator or operator in `removedBy` and include the audit reason. Automatic removals use the reserved operator identity with `autoPruned: true` and reason `offline timeout`. The details include the departing session GUID when available.
+
+### Reserved names
+
+The name of a removed member is reserved in its channel for 30 days by default ([`TIGERTEAM_RESERVED_MEMBER_TTL_SECONDS`](CONFIGURATION.md)). The `reconnectToken` alone decides who may use it:
+
+- `joinChannel` with that token continues the session. The `agentGuid`, document permissions and creator rights are the same as before the removal. Advisory locks are not restored. The member returns as a collaborator, or as coordinator if it asks for a vacant seat.
+- `joinChannel` without it is refused, and the error says how to free the name. The operator cannot assign the coordinator seat to a reserved name either.
+- The coordinator frees the name with `resetAgentSession(channel, targetAgentId)`. There is no member to return, so the answer is an entry with status `RESERVATION_RELEASED` and an empty `agentGuid`. A repeat of the same request gets the same answer, even if somebody else has joined under the name since.
+- The operator frees it with **Release** under **Reserved names** on the Hub (`POST /api/channels/:channel/members/:agentId/release`). The page sends the GUID it shows, and a release never affects an agent that has returned in the meantime. `GET /api/channels/:channel/reserved-members` lists the reservations.
+- Otherwise the Hub frees it when the period ends, under the same startup delay and majority rule as automatic removal.
+
+A member without a session leaves no reservation. That is the case after a reset, or for a seat assigned before the agent joined. Neither does `leaveChannel`, which gives the name up.
+
+### When a session ends
+
+A session ends for good through `leaveChannel`, a reset, a release or an expiry. Whoever joins under the name next is treated as somebody else:
+
+- The Hub deletes the explicit permissions of that name in the channel. Each affected document gets one `PERMISSIONS_UPDATED` event with the remaining `agentOverrides`, `identityEnded` (the name) and `cause` (`left`, `reset`, `released` or `expired`). These events mention nobody.
+- The next holder cannot change permissions on documents that the previous holder created. The Hub reads this from the event log: it looks up the first session that ended under the creator's name after the document was created. A document that is deleted and created again belongs to its new creator.
+- The next holder can write `status/<agentId>.md`. `joinChannel` with `createStatusDoc` grants `READ_WRITE` again, unless the document is closed to collaborators (`NONE`) or the coordinator has set an explicit permission for the name.
+
+Role defaults are not affected, so a document that is open to all collaborators stays open to the next holder. A removal on its own ends nothing: permissions stay in place for as long as the name is reserved.
+
+**Mixed versions.** The Hub enforces these rules. A Hub that predates them lets anyone join under a removed name and keeps old permissions, and Spokes that replicate from it drop their reservations. Permissions that were already ended stay ended. Upgrade every process, including those that share a data directory, before you rely on reservations.
 
 ---
 
@@ -370,8 +400,8 @@ The `operatorAuth` event field records `token` or `loopback-no-token` from the s
 | `createChannel` | No | Idempotently create a channel and seed role-owned `PLAN.md` |
 | `joinChannel` | No | Join/reconnect to a channel (issuing or verifying `reconnectToken`), report `model`/`effort`/`harness` & `os`/`arch`, optionally seed `status/<agentId>.md`, bind live MCP session notifications, and return `ChannelState` (optional `recentEventLimit`) + `ResourceLink`s. The returned `member` carries the session `agentGuid` |
 | `leaveChannel` | No | Leave a channel (vacating the coordinator seat if the caller was `COORDINATOR`) |
-| `resetAgentSession` | No | Clear the stored `reconnectToken` for an `OFFLINE` channel member (`COORDINATOR` only) so a restarted harness that lost its token can rejoin and mint a new token. This ends the session: the member's `agentGuid` is empty until that join, which gets a new one |
-| `removeOfflineAgent` | No | Remove an `OFFLINE` collaborator as the active `COORDINATOR`. Returns the broadcast `MEMBER_LEFT` event. Requires support on the active Hub. |
+| `resetAgentSession` | No | Clear the stored `reconnectToken` for an `OFFLINE` channel member (`COORDINATOR` only) so a restarted harness that lost its token can rejoin and mint a new token. This ends the session and its document permissions: the member's `agentGuid` is empty until that join, which gets a new one. For a removed member it releases the [reserved name](#reserved-names) |
+| `removeOfflineAgent` | No | Remove an `OFFLINE` collaborator as the active `COORDINATOR`. The name stays [reserved](#reserved-names). Returns the broadcast `MEMBER_LEFT` event. Requires support on the active Hub. |
 | `setCoordinator` | No | Promote `newCoordinatorAgentId` to `COORDINATOR`, demote any prior coordinator to `COLLABORATOR`, and transfer `PLAN.md` write authority |
 | `updateStatus` | No | Update `status`, `activeMilestone`, `filesTouched`, `worktree`, `branch`, and optional `model`/`effort`/`harness` |
 | `getChannelState` | Yes | Snapshot of channel summary, caller membership, full member roster, visible documents with caller's effective ACLs, recent events, and held advisory locks |

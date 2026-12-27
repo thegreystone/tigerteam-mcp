@@ -137,6 +137,13 @@ public interface TigerTeamConfig {
 	@WithDefault("86400")
 	int offlineMemberTtlSeconds();
 
+	/**
+	 * Seconds the name of a removed member stays reserved for the holder of its reconnect token.
+	 * Non-positive keeps it until somebody releases it.
+	 */
+	@WithDefault("2592000")
+	int reservedMemberTtlSeconds();
+
 	/** Time to allow reconnects after each Hub startup or promotion, in seconds. */
 	@WithDefault("900")
 	int offlineMemberStartupGraceSeconds();

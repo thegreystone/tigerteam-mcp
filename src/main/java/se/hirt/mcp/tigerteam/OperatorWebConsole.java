@@ -230,10 +230,31 @@ public class OperatorWebConsole {
 				String channel = ctx.pathParam("channel");
 				String targetAgentId = ctx.pathParam("agentId");
 				Map<String, Object> body = parseBody(ctx);
-				eventHub.unbindAgentSession(channel, targetAgentId);
+				var ending = eventHub.sessionGuids(channel, targetAgentId);
 				var reset = store.resetMemberSessionToken(channel, targetAgentId, TigerTeamModel.OPERATOR_ACTOR,
 						str(body.get("reason")));
+				eventHub.unbindSessions(channel, targetAgentId, ending);
 				writeJson(ctx, 200, reset);
+			});
+		});
+
+		router.get("/api/channels/:channel/reserved-members").handler(ctx -> {
+			if (!authorizeOperator(ctx, false)) {
+				return;
+			}
+			runBlocking(ctx, () -> writeJson(ctx, 200,
+					Map.of("reservedMembers", store.listReservedMembers(ctx.pathParam("channel")))));
+		});
+
+		router.post("/api/channels/:channel/members/:agentId/release").handler(bodyHandler).handler(ctx -> {
+			if (!authorizeOperator(ctx, true)) {
+				return;
+			}
+			runBlocking(ctx, () -> {
+				requireLocalHubForOperatorWrite();
+				Map<String, Object> body = parseBody(ctx);
+				writeJson(ctx, 200, store.releaseReservedMember(ctx.pathParam("channel"), ctx.pathParam("agentId"),
+						str(body.get("reason")), str(body.get("expectedAgentGuid"))));
 			});
 		});
 

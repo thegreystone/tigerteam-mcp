@@ -56,10 +56,12 @@ import se.hirt.mcp.tigerteam.TigerTeamModel.ChannelSummary;
 import se.hirt.mcp.tigerteam.TigerTeamModel.DocumentSnapshot;
 import se.hirt.mcp.tigerteam.TigerTeamModel.DocumentSummary;
 import se.hirt.mcp.tigerteam.TigerTeamModel.EventType;
+import se.hirt.mcp.tigerteam.TigerTeamModel.JoinResult;
 import se.hirt.mcp.tigerteam.TigerTeamModel.PollResult;
 import se.hirt.mcp.tigerteam.TigerTeamStore.StoreMutation;
 
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -107,7 +109,7 @@ public class TigerTeamEventHub {
 	ObjectMapper mapper;
 
 	private final Map<String, BoundSession> sessionsByKey = new ConcurrentHashMap<>();
-	private final Map<String, String> knownAgentTokens = new ConcurrentHashMap<>();
+	private final Map<String, KnownToken> knownAgentTokens = new ConcurrentHashMap<>();
 	private final Map<String, ResourceInfo> registeredResources = new ConcurrentHashMap<>();
 	private final Map<String, CopyOnWriteArrayList<EventWaiter>> waitersByChannel = new ConcurrentHashMap<>();
 	private final CopyOnWriteArrayList<Consumer<ChannelEvent>> sseSubscribers = new CopyOnWriteArrayList<>();
@@ -150,11 +152,18 @@ public class TigerTeamEventHub {
 
 	public void bindSession(
 		McpConnection connection, McpLog log, String channel, String agentId, String reconnectToken) {
+		bindSession(connection, log, channel, agentId, reconnectToken, 0L);
+	}
+
+	/**
+	 * @param joinedAtSeq
+	 *            the last event that the join answer includes, see {@link #joinedAtSeq}
+	 */
+	void bindSession(
+		McpConnection connection, McpLog log, String channel, String agentId, String reconnectToken, long joinedAtSeq) {
 		String normChannel = TigerTeamStore.normalizeChannelName(channel);
 		String validAgent = TigerTeamStore.validateAgentId(agentId, false);
-		if (reconnectToken != null && !reconnectToken.isBlank()) {
-			knownAgentTokens.put(normChannel + "::" + validAgent, reconnectToken.trim());
-		}
+		rememberAgentToken(normChannel, validAgent, reconnectToken, joinedAtSeq);
 		if (connection == null || connection.id() == null) {
 			return;
 		}
@@ -165,19 +174,33 @@ public class TigerTeamEventHub {
 					: (prev != null && validAgent.equals(prev.agentId()) ? prev.reconnectToken() : null);
 			McpLog effectiveLog = log != null ? log : (prev != null ? prev.log() : null);
 			Activity activity = prev != null && validAgent.equals(prev.agentId()) ? prev.activity() : new Activity();
+			// Tool activity refreshes the binding without a join.
+			long seq = prev != null && validAgent.equals(prev.agentId())
+					&& Objects.equals(effectiveToken, prev.reconnectToken()) ? Math.max(joinedAtSeq, prev.joinedAtSeq())
+							: joinedAtSeq;
 			return new BoundSession(connection, effectiveLog, normChannel, validAgent, persistent, effectiveToken,
-					activity);
+					activity, seq);
 		});
 	}
 
-	public void rememberAgentToken(String rawChannel, String rawAgentId, String reconnectToken) {
+	/**
+	 * The Hub builds a join answer in the transaction of the join. Every departure up to this event
+	 * is older than the membership that the answer describes.
+	 */
+	static long joinedAtSeq(JoinResult joined) {
+		return joined.state() == null || joined.state().channel() == null ? 0L
+				: joined.state().channel().lastEventSeq();
+	}
+
+	void rememberAgentToken(String rawChannel, String rawAgentId, String reconnectToken, long joinedAtSeq) {
 		if (rawChannel == null || rawChannel.isBlank() || rawAgentId == null || rawAgentId.isBlank()
 				|| reconnectToken == null || reconnectToken.isBlank()) {
 			return;
 		}
 		String normChannel = TigerTeamStore.normalizeChannelName(rawChannel);
 		String validAgent = TigerTeamStore.validateAgentId(rawAgentId, false);
-		knownAgentTokens.put(normChannel + "::" + validAgent, reconnectToken.trim());
+		knownAgentTokens.merge(normChannel + "::" + validAgent, new KnownToken(reconnectToken.trim(), joinedAtSeq),
+				(old, next) -> old.token().equals(next.token()) && old.joinedAtSeq() > next.joinedAtSeq() ? old : next);
 	}
 
 	public String knownReconnectToken(String rawChannel, String rawAgentId) {
@@ -187,9 +210,9 @@ public class TigerTeamEventHub {
 		try {
 			String normChannel = TigerTeamStore.normalizeChannelName(rawChannel);
 			String validAgent = TigerTeamStore.validateAgentId(rawAgentId, false);
-			String direct = knownAgentTokens.get(normChannel + "::" + validAgent);
+			KnownToken direct = knownAgentTokens.get(normChannel + "::" + validAgent);
 			if (direct != null) {
-				return direct;
+				return direct.token();
 			}
 			for (BoundSession s : sessionsByKey.values()) {
 				if (normChannel.equals(s.channel()) && validAgent.equals(s.agentId()) && s.reconnectToken() != null) {
@@ -217,7 +240,8 @@ public class TigerTeamEventHub {
 
 	/**
 	 * A removal can arrive twice, or after a new session has claimed the same name. Drop only
-	 * bindings of the departed session. No comparison here authorizes a tool call.
+	 * bindings of the departed session. A removed member that returns keeps its GUID, so the event
+	 * must also be newer than the join. No comparison here authorizes a tool call.
 	 */
 	void unbindDepartedSession(ChannelEvent event) {
 		if (event.targetId() == null || event.details() == null) {
@@ -233,26 +257,55 @@ public class TigerTeamEventHub {
 		} else {
 			return;
 		}
-		String key = event.channel() + "::" + event.targetId();
-		knownAgentTokens.computeIfPresent(key,
-				(k, token) -> guid.equals(TigerTeamTlsAndAuth.agentGuidForToken(token)) ? null : token);
-		sessionsByKey.forEach((sessionKey, session) -> {
-			if (event.channel().equals(session.channel()) && event.targetId().equals(session.agentId())
-					&& guid.equals(TigerTeamTlsAndAuth.agentGuidForToken(session.reconnectToken()))) {
-				sessionsByKey.remove(sessionKey, session);
-			}
-		});
+		unbindSessions(event.channel(), event.targetId(), Set.of(guid), event.seq());
 	}
 
-	public void unbindAgentSession(String channel, String agentId) {
+	/**
+	 * The sessions of a name that this process holds now, by GUID. Empty text stands for one
+	 * without a token.
+	 */
+	Set<String> sessionGuids(String channel, String agentId) {
 		if (channel == null || channel.isBlank() || agentId == null || agentId.isBlank()) {
+			return Set.of();
+		}
+		String normChannel = TigerTeamStore.normalizeChannelName(channel);
+		String name = agentId.trim();
+		Set<String> guids = new HashSet<>();
+		KnownToken known = knownAgentTokens.get(normChannel + "::" + name);
+		if (known != null) {
+			guids.add(TigerTeamTlsAndAuth.agentGuidForToken(known.token()));
+		}
+		for (BoundSession session : sessionsByKey.values()) {
+			if (normChannel.equals(session.channel()) && name.equals(session.agentId())) {
+				guids.add(TigerTeamTlsAndAuth.agentGuidForToken(session.reconnectToken()));
+			}
+		}
+		return guids;
+	}
+
+	/**
+	 * Drops exactly these sessions of a name, after a call that ended them for good. It can be
+	 * answered late, when a new holder of the name is already bound here.
+	 */
+	void unbindSessions(String channel, String agentId, Set<String> guids) {
+		unbindSessions(channel, agentId, guids, Long.MAX_VALUE);
+	}
+
+	private void unbindSessions(String channel, String agentId, Set<String> guids, long endedAtSeq) {
+		if (guids.isEmpty()) {
 			return;
 		}
 		String normChannel = TigerTeamStore.normalizeChannelName(channel);
-		String trimmedAgent = agentId.trim();
-		knownAgentTokens.remove(normChannel + "::" + trimmedAgent);
-		sessionsByKey.entrySet().removeIf(
-				e -> normChannel.equals(e.getValue().channel()) && trimmedAgent.equals(e.getValue().agentId()));
+		String name = agentId.trim();
+		knownAgentTokens.computeIfPresent(normChannel + "::" + name, (k, known) -> known.joinedAtSeq() < endedAtSeq
+				&& guids.contains(TigerTeamTlsAndAuth.agentGuidForToken(known.token())) ? null : known);
+		sessionsByKey.forEach((sessionKey, session) -> {
+			if (normChannel.equals(session.channel()) && name.equals(session.agentId())
+					&& session.joinedAtSeq() < endedAtSeq
+					&& guids.contains(TigerTeamTlsAndAuth.agentGuidForToken(session.reconnectToken()))) {
+				sessionsByKey.remove(sessionKey, session);
+			}
+		});
 	}
 
 	/**
@@ -846,7 +899,10 @@ public class TigerTeamEventHub {
 	}
 
 	private record BoundSession(McpConnection connection, McpLog log, String channel, String agentId,
-			boolean persistent, String reconnectToken, Activity activity) {
+			boolean persistent, String reconnectToken, Activity activity, long joinedAtSeq) {
+	}
+
+	private record KnownToken(String token, long joinedAtSeq) {
 	}
 
 	// A refresh of the same binding retains its counters. Rebinding another identity must never inherit them.
