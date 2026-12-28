@@ -227,8 +227,10 @@ auth). On a Spoke the console is read-only: make changes in the console of the a
    Processes sharing a data directory share replication work. A Spoke on the Hub's database reads locally.
    Each process reuses a SQLite writer. After a full snapshot import, a background checkpoint helps
    SQLite reuse space in the write-ahead log before the next import.
-   On another machine, one Spoke normally downloads a compressed snapshot for the others. During an upgrade,
-   restart all sessions sharing a directory together. Older processes can keep downloading full snapshots
+   On another machine, one Spoke normally fetches a snapshot when the Hub changes, then downloads
+   only new events, changed documents and the supporting tables for the other Spokes. A failed
+   consistency check triggers a full refresh. During an upgrade, restart all sessions sharing a
+   directory together. Older processes can keep downloading full snapshots
    and trigger repairs. See [replication diagnostics](docs/CONFIGURATION.md#3-replication-diagnostics).
 
 4. **Change who is Coordinator at any time:**

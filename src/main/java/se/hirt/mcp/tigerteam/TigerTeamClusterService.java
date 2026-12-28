@@ -346,6 +346,10 @@ public class TigerTeamClusterService {
 
 	private volatile boolean replicaFresh, sharedStorageWithHub, streamConnected;
 	private volatile String leaderStorage = "";
+	private volatile String leaderCluster = "";
+	private volatile TigerTeamStore.ReplicaHead heartbeatHead;
+	private final ReplicaDelta.Fallback deltaFallback = new ReplicaDelta.Fallback();
+	private final AtomicLong deltaSyncs = new AtomicLong();
 	private volatile long warnedEpoch = -1, staleCampaignAt, lastSweepNanos;
 	private final AtomicLong fullSyncs = new AtomicLong(), siblingSyncs = new AtomicLong(),
 			sharedSyncs = new AtomicLong(), unchangedSyncs = new AtomicLong(), received = new AtomicLong();
@@ -353,7 +357,11 @@ public class TigerTeamClusterService {
 	private volatile String fallback = "", lastSyncAt = "";
 	private final ReplicaSync replicaSync = new ReplicaSync(new ReplicaSync.Driver() {
 		public ReplicaSync.Result synchronize(ReplicaSync.Demand demand) throws Exception {
-			return synchronizeReplica(demand);
+			deltaFallback.select(demand.leader());
+			var result = synchronizeReplica(demand);
+			if (result.synced())
+				deltaFallback.succeeded();
+			return result;
 		}
 
 		public boolean inspect(ReplicaSync.Leader leader) {
@@ -366,9 +374,10 @@ public class TigerTeamClusterService {
 
 	private TigerTeamModel.ReplicationMetrics replicationMetrics() {
 		return new TigerTeamModel.ReplicationMetrics(store.stateVersion(), mode == ClusterMode.HUB || replicaFresh,
-				fullSyncs.get(), unchangedSyncs.get(), 0, sharedSyncs.get(), siblingSyncs.get(), received.get(),
-				fallback, lastSyncAt, snapshots.exports.get(), snapshots.bytesSent.get(), longestHeartbeatMs.get(),
-				heartbeatErrors.get(), replicaSync.lastError, replicaSync.lastErrorAt);
+				fullSyncs.get(), unchangedSyncs.get(), deltaSyncs.get(), sharedSyncs.get(), siblingSyncs.get(),
+				received.get(), fallback, lastSyncAt, snapshots.exports.get(), snapshots.bytesSent.get(),
+				snapshots.deltaBytesSent.get(), longestHeartbeatMs.get(), heartbeatErrors.get(), replicaSync.lastError,
+				replicaSync.lastErrorAt);
 	}
 
 	private final java.util.concurrent.atomic.AtomicReference<CompletableFuture<Void>> campaignRunning = new java.util.concurrent.atomic.AtomicReference<>();
@@ -462,6 +471,39 @@ public class TigerTeamClusterService {
 		mountClusterRoutes(router, false);
 	}
 
+	private void publishReplica(
+		RoutingContext ctx, long snapEpoch, boolean delta,
+		java.util.concurrent.CompletableFuture<SnapshotPublisher.Payload> published) {
+		published.whenComplete((payload, error) -> ctx.vertx().runOnContext(ignored -> {
+			if (ctx.response().closed() || !requireActiveHubForClusterEndpoint(ctx))
+				return;
+			if (epoch != snapEpoch) {
+				writeJson(ctx, 409, Map.of("ok", false, "errorType", "NotHubException", "error", "Hub epoch changed"));
+				return;
+			}
+			if (error != null) {
+				writeError(ctx, error instanceof java.util.concurrent.CompletionException && error.getCause() != null
+						? error.getCause() : error);
+				return;
+			}
+			var response = ctx.response();
+			putProtocolVersionHeaders(response);
+			response.putHeader("Content-Type", "application/json; charset=utf-8").putHeader("Vary", "Accept-Encoding");
+			if (payload.version() >= 0)
+				response.putHeader(VERSION_HEADER, Long.toString(payload.version()));
+			if (payload.gzip())
+				response.putHeader("Content-Encoding", "gzip");
+			(delta ? snapshots.deltaBytesSent : snapshots.bytesSent).addAndGet(payload.bytes().length);
+			response.end(Buffer.buffer(payload.bytes()));
+		}));
+	}
+
+	private static boolean acceptsGzip(RoutingContext ctx) {
+		String encoding = ctx.request().getHeader("Accept-Encoding");
+		return encoding != null
+				&& java.util.Arrays.stream(encoding.split(",")).anyMatch(x -> x.trim().equalsIgnoreCase("gzip"));
+	}
+
 	private void mountClusterRoutes(Router router, boolean tlsServer) {
 		BodyHandler bodyHandler = BodyHandler.create().setBodyLimit(16L * 1024L * 1024L);
 
@@ -517,42 +559,29 @@ public class TigerTeamClusterService {
 					.onFailure(err -> writeError(ctx, err));
 		});
 
-		router.get("/api/cluster/snapshot").handler(ctx -> {
-			if (!authorizeClusterRequest(ctx, tlsServer, false) || !requireActiveHubForClusterEndpoint(ctx)) {
+		router.get(ReplicaDelta.PATH).handler(ctx -> {
+			if (!authorizeClusterRequest(ctx, tlsServer, false) || !requireActiveHubForClusterEndpoint(ctx))
 				return;
+			long term = epoch;
+			try {
+				var request = ReplicaDelta.Request.parse(ctx.request()::getParam);
+				publishReplica(ctx, term, true,
+						snapshots.delta(acceptsGzip(ctx), mapper, () -> store.exportDelta(nodeId, term, request)));
+			} catch (IllegalArgumentException badQuery) {
+				writeError(ctx, badQuery);
 			}
-			final long snapEpoch = this.epoch;
-			String encoding = ctx.request().getHeader("Accept-Encoding");
-			boolean gzip = encoding != null
-					&& java.util.Arrays.stream(encoding.split(",")).anyMatch(x -> x.trim().equalsIgnoreCase("gzip"));
-			ctx.vertx().executeBlocking(store::stateVersion, false).onSuccess(floor -> {
-				snapshots
-						.request(nodeId, snapEpoch, floor, gzip, mapper,
-								() -> store.exportClusterSnapshot(nodeId, snapEpoch))
-						.whenComplete((payload, error) -> ctx.vertx().runOnContext(ignored -> {
-							if (ctx.response().closed() || !requireActiveHubForClusterEndpoint(ctx))
-								return;
-							if (epoch != snapEpoch) {
-								writeJson(ctx, 409, Map.of("ok", false, "errorType", "NotHubException", "error",
-										"Hub epoch changed"));
-								return;
-							}
-							if (error != null) {
-								writeError(ctx, error instanceof java.util.concurrent.CompletionException
-										&& error.getCause() != null ? error.getCause() : error);
-								return;
-							}
-							var response = ctx.response();
-							putProtocolVersionHeaders(response);
-							response.putHeader("Content-Type", "application/json; charset=utf-8")
-									.putHeader("Vary", "Accept-Encoding")
-									.putHeader(VERSION_HEADER, Long.toString(payload.version()));
-							if (payload.gzip())
-								response.putHeader("Content-Encoding", "gzip");
-							snapshots.bytesSent.addAndGet(payload.bytes().length);
-							response.end(Buffer.buffer(payload.bytes()));
-						}));
-			}).onFailure(err -> writeError(ctx, err));
+		});
+
+		router.get("/api/cluster/snapshot").handler(ctx -> {
+			if (!authorizeClusterRequest(ctx, tlsServer, false) || !requireActiveHubForClusterEndpoint(ctx))
+				return;
+			long term = epoch;
+			boolean gzip = acceptsGzip(ctx);
+			ctx.vertx().executeBlocking(store::stateVersion, false)
+					.onSuccess(floor -> publishReplica(ctx, term, false,
+							snapshots.request(nodeId, term, floor, gzip, mapper,
+									() -> store.exportClusterSnapshot(nodeId, term))))
+					.onFailure(err -> writeError(ctx, err));
 		});
 
 		router.get("/api/cluster/stream").handler(ctx -> {
@@ -1213,10 +1242,14 @@ public class TigerTeamClusterService {
 	}
 
 	private HubHealth readLocalHealth() {
-		return new HubHealth(nodeId, mode, epoch, store.globalLastEventSeq(), localBaseUrl, activeHubUrl,
-				PlatformInfo.localOs(), PlatformInfo.localArch(), store.dataDirPath().toString(), startedAt,
-				store.clusterId(), store.storageInstanceId(), localProtocolVersion, localMinProtocolVersion,
-				store.taskHub().stamp(), store.stateVersion());
+		var role = mode;
+		long term = epoch;
+		// Read the event position, identity and stamps at one SQLite snapshot.
+		var head = store.replicaHead();
+		return new HubHealth(nodeId, role, term, head.tail(), localBaseUrl, activeHubUrl, PlatformInfo.localOs(),
+				PlatformInfo.localArch(), store.dataDirPath().toString(), startedAt, head.clusterId(),
+				store.storageInstanceId(), localProtocolVersion, localMinProtocolVersion, head.taskStamp(),
+				head.version());
 	}
 
 	/** A new Spoke can still be holding a temporary local ID before the first snapshot. */
@@ -2587,6 +2620,8 @@ public class TigerTeamClusterService {
 		if (changedLeader) {
 			stopSpokeReplicationStream();
 			resetStreamVersions();
+			leaderCluster = "";
+			heartbeatHead = store.replicaHead();
 			replicaFresh = false;
 			if (!sameSharedDataDir) {
 				this.verifiedReplicaReady = false;
@@ -2758,10 +2793,11 @@ public class TigerTeamClusterService {
 		List<ChannelAgentRef> active, List<ChannelAgentRef> disconnected, long nowMs, long leaseMs, boolean attaching) {
 
 		if (mode == ClusterMode.HUB) {
+			var head = store.replicaHead();
 			NodeHeartbeatRequest hb = new NodeHeartbeatRequest(nodeId, ClusterMode.HUB, epoch, localBaseUrl,
 					PlatformInfo.localOs(), PlatformInfo.localArch(), active, disconnected, store.storageInstanceId(),
-					advertisedClusterUrl(), localServerVersion(), localProtocolVersion, store.clusterId(),
-					store.taskHub().stamp());
+					advertisedClusterUrl(), localServerVersion(), localProtocolVersion, head.clusterId(),
+					head.taskStamp());
 			store.recordNodeHeartbeat(hb, nowMs, leaseMs);
 			long started = System.nanoTime();
 			if (skipAfterStall(lastSweepNanos, started, config.heartbeatIntervalSeconds())) {
@@ -2782,10 +2818,12 @@ public class TigerTeamClusterService {
 			pendingDisconnects.addAll(disconnected);
 			return;
 		}
+		var proof = heartbeatHead;
 		NodeHeartbeatRequest hb = new NodeHeartbeatRequest(nodeId, ClusterMode.SPOKE, targetEpoch, localBaseUrl,
 				PlatformInfo.localOs(), PlatformInfo.localArch(), active, disconnected, store.storageInstanceId(),
 				advertisedClusterUrl(), localServerVersion(), localProtocolVersion,
-				verifiedReplicaReady ? store.clusterId() : null, store.taskHub().stamp());
+				verifiedReplicaReady && proof != null ? proof.clusterId() : null,
+				proof == null ? null : proof.taskStamp());
 		try {
 			byte[] payload = mapper.writeValueAsBytes(hb);
 			long heartbeatStart = System.nanoTime();
@@ -3915,6 +3953,7 @@ public class TigerTeamClusterService {
 		synchronized (electionLock) {
 			if (!current(leader))
 				return false;
+			heartbeatHead = head;
 			if (!head.fresh(leader.epoch())) {
 				if (replicaFresh && head.stale() && warnedEpoch != leader.epoch()) {
 					warnedEpoch = leader.epoch();
@@ -3940,7 +3979,7 @@ public class TigerTeamClusterService {
 			return sharedReplica(leader);
 		long target = demand.version();
 		boolean legacy = target < 0;
-		if (leaderStorage.isEmpty() || demand.unknown() > 0) {
+		if (leaderStorage.isEmpty() || leaderCluster.isEmpty() || demand.unknown() > 0) {
 			var health = probeHubHealthStrict(leader.url());
 			if (health.mode() != ClusterMode.HUB || !leader.node().equals(health.nodeId())
 					|| health.epoch() != leader.epoch()) {
@@ -3952,6 +3991,7 @@ public class TigerTeamClusterService {
 					throw new IOException("Hub changed");
 				leaderStorage = health.storageInstanceId() == null ? "" : health.storageInstanceId();
 				sharedStorageWithHub = store.storageInstanceId().equals(leaderStorage);
+				leaderCluster = health.clusterId() == null ? "" : health.clusterId();
 			}
 			if (sharedStorageWithHub)
 				return sharedReplica(leader);
@@ -3973,7 +4013,7 @@ public class TigerTeamClusterService {
 			// Without a version fence the file lock is mandatory even after the timeout.
 			if (versioned && System.nanoTime() - started >= TimeUnit.SECONDS.toNanos(35) && !head.incomplete()
 					&& !head.stale())
-				return fetchReplica(leader, "lock timeout");
+				return fetchReplica(leader, "lock timeout", true);
 			Thread.sleep(100);
 		}
 		throw new IOException("Hub changed while awaiting replica lock");
@@ -4024,6 +4064,7 @@ public class TigerTeamClusterService {
 	}
 
 	private void acceptProof(ReplicaSync.Leader leader, TigerTeamStore.ReplicaHead head, boolean shared) {
+		heartbeatHead = head;
 		verifiedReplicaReady = shared || head.proven(leader.epoch());
 		if (verifiedReplicaReady) {
 			verifiedLeaderNodeId = leader.node();
@@ -4061,27 +4102,36 @@ public class TigerTeamClusterService {
 				throw new IOException("Waiting for stale replica repair interval");
 			new ReplicaSync.Attempts(attempts.backup(), now).save(path);
 		}
-		var result = fetchReplica(leader, retry ? "task backup retry" : repair ? "older writer"
-				: floor < 0 ? "unversioned Hub" : head.epoch() != leader.epoch() ? "new epoch" : "new version");
+		var result = fetchReplica(leader, retry ? "task backup retry"
+				: repair ? "older writer"
+						: floor < 0 ? "unversioned Hub" : head.epoch() != leader.epoch() ? "new epoch" : "new version",
+				!retry && !repair && floor >= 0);
 		if (!head.incomplete() && store.replicaHead().incomplete())
 			new ReplicaSync.Attempts(System.currentTimeMillis(), repair ? now : attempts.repair()).save(path);
 		return result;
 	}
 
-	private record Download(ClusterSnapshot snapshot, long bytes) {
+	private record Download<T>(T data, long bytes) {
 	}
 
-	private Download downloadReplica(ReplicaSync.Leader leader) throws Exception {
-		var response = sendClusterRequest(leader.url(), "GET", "/api/cluster/snapshot", null, Duration.ofSeconds(30),
+	private <T> Download<T> downloadReplica(ReplicaSync.Leader leader, String path, Class<T> type) throws Exception {
+		boolean delta = type == byte[].class;
+		var response = sendClusterRequest(leader.url(), "GET", path, null, Duration.ofSeconds(30),
 				HttpResponse.BodyHandlers.ofInputStream(), leader.node(), leader.epoch(),
 				Map.of("Accept-Encoding", "gzip", CAPABILITY, "1"));
-		ClusterSnapshot snapshot;
+		T answer;
 		var wire = new SnapshotPublisher.WireInput(response.body());
 		try (wire) {
+			// An older or incompatible Hub may lack the route or reject this query shape.
+			if (delta && (response.statusCode() == 404 || response.statusCode() == 400))
+				return new Download<>(null, 0);
 			if (response.statusCode() != 200) {
 				if (response.statusCode() == 409 && current(leader))
 					clusterScheduler.execute(this::reconcileLeaderConflict);
-				throw new IOException("Snapshot HTTP " + response.statusCode());
+				// Do not retry a rejected request against a different endpoint.
+				if (delta && response.statusCode() < 500 && response.statusCode() != 408)
+					throw new IllegalStateException("Delta HTTP " + response.statusCode());
+				throw new IOException((delta ? "Delta HTTP " : "Snapshot HTTP ") + response.statusCode());
 			}
 			boolean gzip = response.headers().firstValue("Content-Encoding").orElse("").equalsIgnoreCase("gzip");
 			var timeout = clusterScheduler.schedule(() -> {
@@ -4090,29 +4140,145 @@ public class TigerTeamClusterService {
 				} catch (IOException ignored) {
 				}
 			}, 30, TimeUnit.SECONDS);
-			try (var decoded = SnapshotPublisher.decoded(wire, gzip, 512L * 1024 * 1024)) {
-				snapshot = mapper.readValue(decoded, ClusterSnapshot.class);
+			try (var decoded = SnapshotPublisher.decoded(wire, gzip,
+					delta ? ReplicaDelta.MAX_BYTES : 512L * 1024 * 1024)) {
+				// Read the bounded delta body before parsing. A timeout in the middle
+				// of a JSON value is a transport failure, not a malformed answer.
+				answer = delta ? type.cast(decoded.readAllBytes()) : mapper.readValue(decoded, type);
 			} finally {
 				timeout.cancel(false);
 			}
 		}
-		return new Download(snapshot, wire.bytes());
+		return new Download<>(answer, wire.bytes());
 	}
 
-	private ReplicaSync.Result fetchReplica(ReplicaSync.Leader leader, String reason) throws Exception {
-		var download = replicaSync.download(leader, () -> downloadReplica(leader));
-		ClusterSnapshot snapshot = download.snapshot();
+	private void requireReplicaLeader(ReplicaSync.Leader leader, String sender, long term) throws IOException {
+		if (!current(leader))
+			throw new IOException("Hub changed during replication");
+		if (!leader.node().equals(sender) || leader.epoch() != term) {
+			verifiedReplicaReady = replicaFresh = false;
+			clusterScheduler.execute(this::reconcileLeaderConflict);
+			throw new IOException("Replication answer came from another leader or epoch");
+		}
+	}
+
+	private ReplicaSync.Result fetchReplica(ReplicaSync.Leader leader, String reason, boolean allowDelta)
+			throws Exception {
+		boolean stamp = true;
+		for (int attempt = 0; attempt < 3; attempt++) {
+			if (!current(leader))
+				throw new IOException("Hub changed before replica request");
+			var head = store.replicaHead();
+			if (deltaFallback.disabled() != null) {
+				reason = deltaFallback.disabled();
+				break;
+			}
+			if (!allowDelta || !head.fresh(leader.epoch()) || !head.clusterId().equals(leaderCluster))
+				break;
+			var request = ReplicaDelta.Request.from(head, stamp);
+			Download<byte[]> download;
+			try {
+				download = replicaSync.download(leader, () -> downloadReplica(leader, request.path(), byte[].class));
+			} catch (IOException transport) {
+				if (!current(leader) || Thread.currentThread().isInterrupted() || !deltaFallback.failedTransport())
+					throw transport;
+				reason = "delta transport " + transport.getClass().getSimpleName();
+				break;
+			}
+			received.addAndGet(download.bytes());
+			if (download.data() == null) {
+				deltaFallback.missing();
+				reason = deltaFallback.disabled();
+				break;
+			}
+			JsonNode json;
+			boolean unchanged;
+			TigerTeamModel.ClusterDelta delta;
+			try {
+				json = mapper.readTree(download.data());
+				if (json == null || !json.isObject())
+					throw new IllegalArgumentException("Missing delta answer");
+				if (json.path("full").asBoolean(false)) {
+					reason = json.path("reason").asString("Hub requested snapshot");
+					break;
+				}
+				unchanged = json.path("unchanged").asBoolean(false);
+				delta = unchanged ? null : mapper.treeToValue(json, TigerTeamModel.ClusterDelta.class);
+			} catch (RuntimeException malformed) {
+				reason = failedDelta(leader, malformed);
+				break;
+			}
+			synchronized (electionLock) {
+				requireReplicaLeader(leader, json.path("hubNodeId").asString(""), json.path("hubEpoch").asLong(-1));
+				if (unchanged) {
+					head = store.replicaHead();
+					if (!head.fresh(leader.epoch()) || head.version() < request.version()
+							|| json.path("stateVersion").asLong(-1) != request.version()) {
+						reason = "unverified unchanged";
+						break;
+					}
+					acceptProof(leader, head, false);
+					unchangedSyncs.incrementAndGet();
+				} else {
+					ReplicaDelta.Outcome outcome;
+					try {
+						outcome = store.importDelta(delta, request);
+					} catch (java.sql.SQLException | RuntimeException failure) {
+						reason = failedDelta(leader, failure);
+						break;
+					}
+					if (outcome == ReplicaDelta.Outcome.RETRY_TASKS) {
+						stamp = false;
+						continue;
+					}
+					if (outcome == ReplicaDelta.Outcome.RETRY)
+						continue;
+					if (outcome != ReplicaDelta.Outcome.APPLIED && outcome != ReplicaDelta.Outcome.ALREADY_CURRENT) {
+						if (outcome == ReplicaDelta.Outcome.DIGEST_MISMATCH || outcome == ReplicaDelta.Outcome.GAP)
+							deltaFallback.mismatch();
+						reason = "delta " + outcome;
+						break;
+					}
+					head = store.replicaHead();
+					acceptProof(leader, head, false);
+					if (!replicaFresh || head.version() < delta.stateVersion() || head.tail() < delta.globalLastSeq()) {
+						replicaFresh = false;
+						throw new IOException("Replica changed after delta");
+					}
+					deltaSyncs.incrementAndGet();
+				}
+				lastSyncAt = Instant.now().toString();
+			}
+			eventHub.onReplicatedSnapshotApplied();
+			LOG.debugf("Replica %s from %s (%d wire bytes, epoch %d, version %d, seq %d)",
+					unchanged ? "unchanged" : "delta", leader.node(), download.bytes(), leader.epoch(), head.version(),
+					head.tail());
+			return new ReplicaSync.Result(head.version(), head.tail(), false);
+		}
+		if (!current(leader))
+			throw new IOException("Hub changed before snapshot fallback");
+		if (Thread.currentThread().isInterrupted())
+			throw new InterruptedException("Replica worker interrupted");
+		deltaFallback.beforeFull();
+		return fetchFull(leader, reason);
+	}
+
+	private String failedDelta(ReplicaSync.Leader leader, Exception failure) throws Exception {
+		if (!current(leader) || Thread.currentThread().isInterrupted())
+			throw failure;
+		deltaFallback.mismatch();
+		return "delta " + failure.getClass().getSimpleName();
+	}
+
+	private ReplicaSync.Result fetchFull(ReplicaSync.Leader leader, String reason) throws Exception {
+		var download = replicaSync.download(leader,
+				() -> downloadReplica(leader, "/api/cluster/snapshot", ClusterSnapshot.class));
+		ClusterSnapshot snapshot = download.data();
 		long bytes = download.bytes();
 		received.addAndGet(bytes);
 		TigerTeamStore.ReplicaHead head;
 		synchronized (electionLock) {
-			if (!current(leader))
-				throw new IOException("Hub changed during snapshot");
-			if (!leader.node().equals(snapshot.hubNodeId()) || snapshot.hubEpoch() != leader.epoch()) {
-				verifiedReplicaReady = replicaFresh = false;
-				clusterScheduler.execute(this::reconcileLeaderConflict);
-				throw new IOException("Snapshot came from another leader or epoch");
-			}
+			requireReplicaLeader(leader, snapshot.hubNodeId(), snapshot.hubEpoch());
 			String previous = store.clusterId();
 			var outcome = store.importClusterSnapshotWithOutcome(snapshot);
 			head = store.replicaHead();
@@ -4127,7 +4293,7 @@ public class TigerTeamClusterService {
 				sharedStorageWithHub = true;
 			}
 			acceptProof(leader, head, sharedStorageWithHub);
-			if (!previous.equals(store.clusterId()))
+			if (!previous.equals(head.clusterId()))
 				epoch = Math.max(store.currentPersistedEpoch(), leader.epoch());
 			if (!verifiedReplicaReady || !replicaFresh
 					|| snapshot.stateVersion() != null && head.version() < snapshot.stateVersion()
@@ -4140,9 +4306,8 @@ public class TigerTeamClusterService {
 			lastSyncAt = Instant.now().toString();
 		}
 		eventHub.onReplicatedSnapshotApplied();
-		LOG.logf("new version".equals(reason) ? Logger.Level.DEBUG : Logger.Level.INFO,
-				"Full snapshot from %s (%s, %d wire bytes, epoch %d, version %d, seq %d)", leader.node(), reason, bytes,
-				leader.epoch(), head.version(), head.tail());
+		LOG.infof("Full snapshot from %s (%s, %d wire bytes, epoch %d, version %d, seq %d)", leader.node(), reason,
+				bytes, leader.epoch(), head.version(), head.tail());
 		return new ReplicaSync.Result(head.version(), head.tail(), snapshot.stateVersion() == null);
 	}
 

@@ -55,27 +55,38 @@ When multicast UDP is not routed across subnets (e.g. Tailscale or a cloud VM), 
 
 ## 3. Replication diagnostics
 
-Spokes combine event notifications and normally download one full snapshot per remote data directory
-when the Hub's state changes. Spokes that share the active Hub's database read it directly. The Hub
-shares snapshot exports and uses gzip for larger responses when the requesting Spoke supports it.
-These behaviours need no configuration.
+Spokes sharing the Hub's database read it directly. For each remote data directory, one Spoke
+normally downloads a snapshot when the Hub epoch changes. Subsequent updates use deltas. A delta
+can carry a lock renewal or a task update even when the event number stays the same. The Hub
+compresses larger responses for clients that accept gzip. No new settings are required.
+
+A full download is expected if the Hub lacks delta support, the replica needs repair, or a change
+exceeds 2,000 events or 8 MiB. A sequence gap, digest mismatch, malformed response or failed
+import triggers a snapshot in the same sync round. After two such failures with the same Hub
+in one epoch, the Spoke uses snapshots at most once every two seconds until the Hub or epoch
+changes. A transport failure gets one retry before snapshot fallback. A successful sync clears
+that retry count.
 
 Check `getClusterStatus` on each process. Its `replication` section reports the following measures.
 
 - `stateVersion` changes even for updates such as a lock renewal. Compare versions only within the same
   Hub epoch. `replicaFresh` reports the local freshness check. It does not establish a voting majority.
-- `full` counts full downloads, `shared` counts local Hub reads, `sibling` counts reuse of another
-  process's work, and `unchanged` counts checks that found the local version current. `delta` is reserved.
+- `full` counts full downloads and `delta` counts successful incremental syncs. `shared` counts
+  local Hub reads, `sibling` counts reuse of another process's work, and `unchanged` counts
+  checks that found the local version current.
 - `lastSyncAt`, `lastFallbackReason` and `bytesReceived` help explain Spoke traffic. The Hub reports
-  `snapshotExports` and `snapshotBytesSent`. Counters restart with the process.
+  `snapshotExports`, `snapshotBytesSent` and `deltaBytesSent`. Byte counts measure response bodies
+  after any compression. Counters restart with the process.
 - `lastError` and `lastErrorAt` identify the last replication failure. Compare its time with
   `lastSyncAt` to see whether a sync has since succeeded. Repeated warnings are limited to one per minute.
 - `longestHeartbeatMs` measures the slowest Spoke heartbeat request since startup, including timeouts.
   `heartbeatErrors` counts failed requests. Compare the count before and after the period of interest.
 
 Each process reuses a dedicated SQLite writer. Replaying a stored request releases the writer
-reservation without trying to reacquire it. A second connection runs passive checkpoints every
-two seconds and after each full snapshot replacement. The checkpoint can run while the replica
+reservation without trying to reacquire it. Every two seconds a second connection checks whether
+this process has committed changes since its last completed checkpoint. Idle processes skip the
+work. Busy or partial checkpoints are retried. A full snapshot replacement also queues a passive
+checkpoint immediately after commit. The checkpoint can run while the replica
 updates Markdown mirrors, so the next import can reuse write-ahead log space. Heartbeat requests
 don't have to copy the log into the database. SQLite limits the retained log to 64 MiB on reuse.
 Long reads, large writes or overlapping imports can temporarily grow it beyond that size. After

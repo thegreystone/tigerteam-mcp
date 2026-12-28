@@ -344,10 +344,20 @@ class TigerTeamTasksTest {
 		var snap = hub.exportClusterSnapshot("hub", 5L);
 		assertEquals("ESTABLISHED", snap.tasksState());
 		assertTrue(standby.importClusterSnapshot(snap));
+		var incremental = newIsolatedStore(root.resolve("incremental"));
+		assertTrue(incremental.importClusterSnapshot(snap));
+		var since = ReplicaDelta.Request.from(incremental.replicaHead(), true);
 		var before = standby.taskHub().stamp();
 		report("alice", claim, 1, "IN_PROGRESS", "filesTouched", "Task.java");
 		var progress = hub.exportClusterSnapshot("hub", 5L);
 		assertEquals(snap.globalLastSeq(), progress.globalLastSeq());
+		var delta = assertInstanceOf(TigerTeamModel.ClusterDelta.class, hub.exportDelta("hub", 5, since));
+		assertFalse(delta.tasksUnchanged());
+		assertTrue(delta.events().isEmpty());
+		assertEquals(ReplicaDelta.Outcome.APPLIED, incremental.importDelta(delta, since));
+		assertEquals(progress.tasks(), incremental.exportClusterSnapshot("hub", 5).tasks());
+		assertEquals(progress.taskRequests(), incremental.exportClusterSnapshot("hub", 5).taskRequests());
+		assertEquals("Task.java", incremental.getChannelState(CH, "alice", 0).caller().filesTouched());
 		standby.importClusterSnapshot(progress);
 		assertNotEquals(before, standby.taskHub().stamp());
 		assertEquals(hub.taskHub().stamp(), standby.taskHub().stamp());
@@ -568,6 +578,16 @@ class TigerTeamTasksTest {
 		assertFalse(sibling.retryTaskBackup());
 		assertEquals(TigerTeamStore.SnapshotImportOutcome.REJECTED_STALE,
 				sibling.importClusterSnapshotWithOutcome(lower));
+		// While backup storage is broken, continue applying new messages without
+		// dropping local tasks or converting INCOMPLETE to ordinary PENDING.
+		var since = ReplicaDelta.Request.from(sibling.replicaHead(), true);
+		peer.postMessage(CH, "lead", "CHAT", "more", "still replicating", List.of());
+		var delta = assertInstanceOf(TigerTeamModel.ClusterDelta.class, peer.exportDelta("peer", 6, since));
+		assertEquals(ReplicaDelta.Outcome.APPLIED, sibling.importDelta(delta, since));
+		assertEquals(peer.globalLastEventSeq(), sibling.globalLastEventSeq());
+		assertEquals(advanced, sibling.taskHub().stamp());
+		assertTrue(sibling.replicaHead().incomplete());
+		newHub = peer.exportClusterSnapshot("peer", 6L);
 		try (var c = sibling.openConnection(); var stmt = c.createStatement()) {
 			stmt.executeUpdate("UPDATE cluster_meta SET task_digest=task_digest");
 		}

@@ -50,6 +50,9 @@ import se.hirt.mcp.tigerteam.TigerTeamModel.ChannelState;
 import se.hirt.mcp.tigerteam.TigerTeamModel.ChannelSummary;
 import se.hirt.mcp.tigerteam.TigerTeamModel.ClusterMode;
 import se.hirt.mcp.tigerteam.TigerTeamModel.ClusterSnapshot;
+import se.hirt.mcp.tigerteam.TigerTeamModel.ClusterDelta;
+import se.hirt.mcp.tigerteam.TigerTeamModel.DeletedDocument;
+import se.hirt.mcp.tigerteam.ReplicaDelta.Outcome;
 import se.hirt.mcp.tigerteam.TigerTeamModel.ClusterVoter;
 import se.hirt.mcp.tigerteam.TigerTeamModel.DocumentAcl;
 import se.hirt.mcp.tigerteam.TigerTeamModel.DocumentRevision;
@@ -229,6 +232,9 @@ public class TigerTeamStore implements AutoCloseable {
 	private ScheduledExecutorService checkpoints;
 	private final Object checkpointLock = new Object();
 	private volatile long lastWriteNanos;
+	// Only this process's writer advances the generation, under writeLock.
+	private volatile long committedWrites;
+	private long checkpointedWrites;
 	private volatile boolean writing;
 	private static final long WAL_LIMIT = 64L * 1024 * 1024;
 
@@ -278,6 +284,11 @@ public class TigerTeamStore implements AutoCloseable {
 		return new WriteTransaction(writer());
 	}
 
+	private void executeAutoCommit(PreparedStatement update) throws SQLException {
+		if (update.executeUpdate() > 0)
+			committedWrites++;
+	}
+
 	private static void rollbackWriter(Connection connection) throws SQLException {
 		if (connection.getAutoCommit())
 			return;
@@ -314,12 +325,19 @@ public class TigerTeamStore implements AutoCloseable {
 // sqlite-jdbc commit() immediately begins another IMMEDIATE transaction.
 // A failure to reacquire that lock would report a saved operation as failed.
 		void finish() throws SQLException {
+			finish(totalChanges(connection) > baseline);
+		}
+
+		private void finish(boolean changed) throws SQLException {
 			connection.setAutoCommit(true);
 			finished = true;
+			if (changed)
+				committedWrites++;
 		}
 
 		void commitHubChange() throws SQLException {
-			if (totalChanges(connection) > baseline) {
+			boolean changed = totalChanges(connection) > baseline;
+			if (changed) {
 				bumpState(connection);
 				if (!hasLiveVoterMajority(connection, System.currentTimeMillis())) {
 					try (var st = connection.createStatement()) {
@@ -327,7 +345,7 @@ public class TigerTeamStore implements AutoCloseable {
 					}
 				}
 			}
-			finish();
+			finish(changed);
 		}
 
 		@Override
@@ -366,29 +384,46 @@ public class TigerTeamStore implements AutoCloseable {
 		checkpoints.scheduleWithFixedDelay(this::checkpoint, 2, 2, TimeUnit.SECONDS);
 	}
 
-	void checkpoint() {
+	boolean checkpoint() {
+		return checkpointIfNeeded(WAL_LIMIT);
+	}
+
+	boolean checkpointIfNeeded(long walLimit) {
 		synchronized (checkpointLock) {
 			var keeper = keeperConnection;
-			if (keeper == null || lastWriteNanos == 0)
-				return;
+			// A shared WAL can stay allocated indefinitely. An idle sibling must not
+			// keep flushing the active writer's changes every two seconds.
+			long target = committedWrites;
+			if (keeper == null || target == checkpointedWrites)
+				return false;
 			try {
 				Path wal = dataDirPath.resolve("tigerteam.db-wal");
 				long size = Files.exists(wal) ? Files.size(wal) : 0;
-				if (size == 0)
-					return;
+				if (size == 0) {
+					checkpointedWrites = target;
+					return false;
+				}
 				try (var st = keeper.createStatement()) {
-// PASSIVE leaves readers and writers alone. SQLite can reuse the frames
-// on the next write. Reclaim excess space only after a quiet interval.
+					// Retry a busy or incomplete checkpoint even without another write.
 					try (var result = st.executeQuery("PRAGMA wal_checkpoint(PASSIVE)")) {
 						if (!result.next() || result.getInt(1) != 0 || result.getLong(2) != result.getLong(3))
-							return;
+							return false;
 					}
-					if (size > WAL_LIMIT && !writing
-							&& System.nanoTime() - lastWriteNanos >= TimeUnit.MILLISECONDS.toNanos(500))
-						st.execute("PRAGMA wal_checkpoint(TRUNCATE)");
+					if (size > walLimit) {
+						if (writing || System.nanoTime() - lastWriteNanos < TimeUnit.MILLISECONDS.toNanos(500))
+							return false;
+						try (var result = st.executeQuery("PRAGMA wal_checkpoint(TRUNCATE)")) {
+							if (!result.next() || result.getInt(1) != 0)
+								return false;
+						}
+					}
+					// A concurrent commit belongs to the next round.
+					checkpointedWrites = target;
+					return true;
 				}
 			} catch (IOException | SQLException | RuntimeException e) {
 				LOG.debug("Deferring SQLite checkpoint", e);
+				return false;
 			}
 		}
 	}
@@ -744,7 +779,7 @@ public class TigerTeamStore implements AutoCloseable {
 				ps.setLong(4, hubEpoch);
 				ps.setLong(5, hubEpoch);
 				ps.setLong(6, hubEpoch);
-				ps.executeUpdate();
+				executeAutoCommit(ps);
 			} catch (SQLException e) {
 				LOG.debug("Could not update local hub epoch metadata", e);
 			}
@@ -774,7 +809,7 @@ public class TigerTeamStore implements AutoCloseable {
 				ps.setInt(5, markSyncPending ? 1 : 0);
 				ps.setLong(6, observedLeaderEpoch);
 				ps.setLong(7, observedLeaderEpoch);
-				ps.executeUpdate();
+				executeAutoCommit(ps);
 			} catch (SQLException e) {
 				LOG.debug("Could not record pending spoke transition metadata", e);
 			}
@@ -806,7 +841,7 @@ public class TigerTeamStore implements AutoCloseable {
 				ps.setLong(5, Math.max(0L, verifiedSeq));
 				ps.setLong(6, verifiedHubEpoch);
 				ps.setLong(7, verifiedHubEpoch);
-				ps.executeUpdate();
+				executeAutoCommit(ps);
 			} catch (SQLException e) {
 				LOG.debug("Could not update verified replica sync metadata", e);
 			}
@@ -829,7 +864,7 @@ public class TigerTeamStore implements AutoCloseable {
 					WHERE id = 1 AND pending_sync_epoch > 0 AND pending_sync_epoch <= ?
 					""")) {
 				ps.setLong(1, verifiedHubEpoch);
-				ps.executeUpdate();
+				executeAutoCommit(ps);
 			} catch (SQLException e) {
 				LOG.debug("Could not reconcile shared-storage pending sync metadata", e);
 			}
@@ -980,7 +1015,8 @@ public class TigerTeamStore implements AutoCloseable {
 	}
 
 	record ReplicaHead(long epoch, long version, String tasks, String error, boolean marked, long localHub,
-			long verified, long imported, long pending, long seq, long tail, boolean isolated) {
+			long verified, long imported, long pending, long seq, long tail, boolean isolated, String clusterId,
+			String taskHistory, TigerTeamModel.TaskStamp taskStamp) {
 		boolean incomplete() {
 			return "INCOMPLETE".equals(tasks);
 		}
@@ -1012,16 +1048,19 @@ public class TigerTeamStore implements AutoCloseable {
 	}
 
 	private static ReplicaHead replicaHead(Connection c) throws SQLException {
-		try (var s = c.createStatement(); var r = s.executeQuery("""
-				SELECT replica_tasks_epoch,state_version,replica_tasks_state,replica_task_error,replica_stale,
-				local_hub_epoch,verified_log_epoch,last_imported_epoch,pending_sync_epoch,last_imported_seq,
-				(SELECT COALESCE(MAX(seq),0) FROM channel_events),isolated_writes FROM cluster_meta WHERE id=1
-				""")) {
+		try (var s = c.createStatement();
+				var r = s.executeQuery(
+						"""
+								SELECT replica_tasks_epoch,state_version,replica_tasks_state,replica_task_error,replica_stale,
+								local_hub_epoch,verified_log_epoch,last_imported_epoch,pending_sync_epoch,last_imported_seq,
+								(SELECT COALESCE(MAX(seq),0) FROM channel_events),isolated_writes,cluster_id,task_history_id,task_epoch,task_revision,task_digest FROM cluster_meta WHERE id=1
+								""")) {
 			if (!r.next())
 				throw new SQLException("Missing cluster metadata");
 			return new ReplicaHead(r.getLong(1), r.getLong(2), r.getString(3), r.getString(4), r.getBoolean(5),
 					r.getLong(6), r.getLong(7), r.getLong(8), r.getLong(9), r.getLong(10), r.getLong(11),
-					r.getBoolean(12));
+					r.getBoolean(12), r.getString(13), r.getString(14),
+					new TigerTeamModel.TaskStamp(r.getLong(15), r.getLong(16), r.getString(17)));
 		}
 	}
 
@@ -1045,7 +1084,7 @@ public class TigerTeamStore implements AutoCloseable {
 			p.setString(2, error);
 			p.setLong(3, epoch);
 			p.setString(4, error);
-			p.executeUpdate();
+			executeAutoCommit(p);
 		} catch (SQLException e) {
 			throw new IllegalStateException("Cannot publish task state", e);
 		}
@@ -1258,7 +1297,7 @@ public class TigerTeamStore implements AutoCloseable {
 				ps.setString(5, current);
 				ps.setString(6, node);
 				ps.setString(7, url);
-				ps.executeUpdate();
+				executeAutoCommit(ps);
 			} catch (SQLException e) {
 				LOG.warn("Could not refresh known voter URL", e);
 			}
@@ -7381,28 +7420,71 @@ public class TigerTeamStore implements AutoCloseable {
 	}
 
 	public ClusterSnapshot exportClusterSnapshot(String hubNodeId, long hubEpoch) {
+		return (ClusterSnapshot) exportRows(hubNodeId, hubEpoch, null);
+	}
+
+	Object exportDelta(String hubNodeId, long hubEpoch, ReplicaDelta.Request request) {
+		return exportRows(hubNodeId, hubEpoch, java.util.Objects.requireNonNull(request));
+	}
+
+	private Object exportRows(String hubNodeId, long hubEpoch, ReplicaDelta.Request request) {
 		try (Connection conn = openConnection()) {
 			conn.setAutoCommit(false);
 			try {
 				var replica = replicaHead(conn);
-				String exportedClusterId = "";
-				String exportedStorageId = this.storageInstanceId;
-				try (PreparedStatement ps = conn
-						.prepareStatement("SELECT cluster_id, storage_instance_id FROM cluster_meta WHERE id = 1");
-						ResultSet rs = ps.executeQuery()) {
-					if (rs.next()) {
-						exportedClusterId = rs.getString(1);
-						exportedStorageId = rs.getString(2);
+				long maxSeq = replica.tail();
+				String exportedClusterId = replica.clusterId();
+				String exportedStorageId = storageInstanceId;
+				String taskStatus = "ESTABLISHED".equals(replica.tasks()) ? "ESTABLISHED" : "PENDING";
+				long contentBytes = 0;
+				if (request != null) {
+					if (request.epoch() != hubEpoch)
+						return Map.of("full", true, "reason", "different epoch");
+					if (request.version() > replica.version() || request.seq() > maxSeq)
+						return Map.of("full", true, "reason", "position ahead");
+					if (request.seq() != maxSeq) {
+						try (var q = conn.prepareStatement(
+								"""
+										SELECT COUNT(*),SUM(bytes) FROM (
+										  SELECT length(CAST(details_json AS BLOB))+length(CAST(mentions_json AS BLOB))+length(CAST(summary AS BLOB)) AS bytes
+										  FROM channel_events WHERE seq>? ORDER BY seq LIMIT ?
+										)
+										""")) {
+							q.setLong(1, request.seq());
+							q.setInt(2, ReplicaDelta.MAX_EVENTS + 1);
+							try (var r = q.executeQuery()) {
+								if (r.next()) {
+									if (r.getInt(1) > ReplicaDelta.MAX_EVENTS)
+										return Map.of("full", true, "reason", "event limit");
+									contentBytes = r.getLong(2);
+									if (contentBytes > ReplicaDelta.MAX_BYTES)
+										return Map.of("full", true, "reason", "content limit");
+								}
+							}
+						}
+					}
+					if (request.version() == replica.version()) {
+						// An equal version must have the same event position.
+						if (request.seq() != maxSeq)
+							return Map.of("full", true, "reason", "inconsistent position");
+						return Map.of("unchanged", true, "hubNodeId", hubNodeId, "hubEpoch", hubEpoch, "stateVersion",
+								replica.version(), "tasksState", taskStatus, "taskError",
+								nonBlankOr(replica.error(), ""));
 					}
 				}
-
-				long maxSeq = 0L;
-				try (PreparedStatement ps = conn.prepareStatement("SELECT COALESCE(MAX(seq), 0) FROM channel_events");
-						ResultSet rs = ps.executeQuery()) {
-					if (rs.next()) {
-						maxSeq = rs.getLong(1);
+				List<ChannelEvent> events = new ArrayList<>();
+				try (var ps = conn.prepareStatement(
+						"""
+								SELECT seq, channel, event_type, actor_id, target_id, summary, details_json, mentions_json, created_at, channel_seq
+								FROM channel_events WHERE seq>? ORDER BY seq ASC
+								""")) {
+					ps.setLong(1, request == null ? 0 : request.seq());
+					try (var rs = ps.executeQuery()) {
+						while (rs.next())
+							events.add(readEvent(rs));
 					}
 				}
+				var changed = request == null ? null : ReplicaDelta.changes(events);
 
 				List<ReplicatedChannelDump> channels = new ArrayList<>();
 				try (PreparedStatement ps = conn.prepareStatement(
@@ -7437,54 +7519,63 @@ public class TigerTeamStore implements AutoCloseable {
 				}
 
 				List<ReplicatedDocumentDump> documents = new ArrayList<>();
+				String filter = request == null ? ""
+						: """
+								WHERE (channel,name) IN (SELECT channel,target_id FROM channel_events
+								WHERE seq>? AND event_type IN ('DOCUMENT_CREATED','DOCUMENT_UPDATED','DOCUMENT_DELETED','PERMISSIONS_UPDATED'))
+								""";
 				try (PreparedStatement ps = conn.prepareStatement("""
 						SELECT channel, name, mime_type, content, version, size_bytes, sha256,
-						       coordinator_access, collaborator_access, created_by, updated_by, created_at, updated_at
+						coordinator_access, collaborator_access, created_by, updated_by, created_at, updated_at
 						FROM channel_documents
-						ORDER BY channel ASC, name ASC
-						"""); ResultSet rs = ps.executeQuery()) {
-					while (rs.next()) {
-						String ch = rs.getString("channel");
-						String docName = rs.getString("name");
-						Map<String, AccessLevel> overrides = loadAgentOverrides(conn, ch, docName);
-						List<ReplicatedRevisionDump> revs = new ArrayList<>();
-						try (PreparedStatement rps = conn.prepareStatement("""
-								SELECT version, content, size_bytes, sha256, updated_by, summary, updated_at
-								FROM document_revisions
-								WHERE channel = ? AND doc_name = ?
-								ORDER BY version ASC
-								""")) {
-							rps.setString(1, ch);
-							rps.setString(2, docName);
-							try (ResultSet rrs = rps.executeQuery()) {
-								while (rrs.next()) {
-									revs.add(new ReplicatedRevisionDump(rrs.getLong("version"),
-											rrs.getString("content"), rrs.getInt("size_bytes"), rrs.getString("sha256"),
-											rrs.getString("updated_by"), rrs.getString("summary"),
-											rrs.getString("updated_at")));
+						""" + filter + " ORDER BY channel,name")) {
+					if (request != null)
+						ps.setLong(1, request.seq());
+					try (ResultSet rs = ps.executeQuery()) {
+						while (rs.next()) {
+							String ch = rs.getString("channel");
+							String docName = rs.getString("name");
+							long floor = 0;
+							if (changed != null) {
+								floor = changed.remove(new DeletedDocument(ch, docName));
+								contentBytes += rs.getLong("size_bytes");
+								if (contentBytes > ReplicaDelta.MAX_BYTES)
+									return Map.of("full", true, "reason", "content limit");
+							}
+							Map<String, AccessLevel> overrides = loadAgentOverrides(conn, ch, docName);
+							List<ReplicatedRevisionDump> revs = new ArrayList<>();
+							try (PreparedStatement rps = conn.prepareStatement("""
+									SELECT version, content, size_bytes, sha256, updated_by, summary, updated_at
+									FROM document_revisions
+									WHERE channel = ? AND doc_name = ? AND version >= ?
+									ORDER BY version ASC
+									""")) {
+								rps.setString(1, ch);
+								rps.setString(2, docName);
+								rps.setLong(3, floor);
+								try (ResultSet rrs = rps.executeQuery()) {
+									while (rrs.next()) {
+										boolean duplicate = request != null
+												&& rs.getString("sha256").equals(rrs.getString("sha256"));
+										if (request != null && !duplicate
+												&& (contentBytes += rrs.getLong("size_bytes")) > ReplicaDelta.MAX_BYTES)
+											return Map.of("full", true, "reason", "content limit");
+										revs.add(new ReplicatedRevisionDump(rrs.getLong("version"),
+												duplicate ? null : rrs.getString("content"), rrs.getInt("size_bytes"),
+												rrs.getString("sha256"), rrs.getString("updated_by"),
+												rrs.getString("summary"), rrs.getString("updated_at")));
+									}
 								}
 							}
+							documents.add(new ReplicatedDocumentDump(ch, docName, rs.getString("mime_type"),
+									rs.getString("content"), rs.getLong("version"), rs.getInt("size_bytes"),
+									rs.getString("sha256"), AccessLevel.valueOf(rs.getString("coordinator_access")),
+									AccessLevel.valueOf(rs.getString("collaborator_access")),
+									rs.getString("created_by"), rs.getString("updated_by"), rs.getString("created_at"),
+									rs.getString("updated_at"), overrides, revs));
 						}
-						documents.add(new ReplicatedDocumentDump(ch, docName, rs.getString("mime_type"),
-								rs.getString("content"), rs.getLong("version"), rs.getInt("size_bytes"),
-								rs.getString("sha256"), AccessLevel.valueOf(rs.getString("coordinator_access")),
-								AccessLevel.valueOf(rs.getString("collaborator_access")), rs.getString("created_by"),
-								rs.getString("updated_by"), rs.getString("created_at"), rs.getString("updated_at"),
-								overrides, revs));
 					}
-				}
 
-				List<ChannelEvent> events = new ArrayList<>();
-				try (PreparedStatement ps = conn.prepareStatement(
-						"""
-								SELECT seq, channel, event_type, actor_id, target_id, summary, details_json, mentions_json, created_at, channel_seq
-								FROM channel_events
-								ORDER BY seq ASC
-								""");
-						ResultSet rs = ps.executeQuery()) {
-					while (rs.next()) {
-						events.add(readEvent(rs));
-					}
 				}
 
 				List<ClusterVoter> voters = readVoters(conn);
@@ -7505,19 +7596,28 @@ public class TigerTeamStore implements AutoCloseable {
 				List<ChannelLock> locks = exportLocksInTx(conn, System.currentTimeMillis());
 				List<ReplicatedReservedMember> reserved = ReservedMembers.list(conn);
 
-				var taskData = TigerTeamTaskReplication.export(conn, mapper);
-				var taskState = taskData.state();
-				conn.rollback();
+				boolean omitTasks = request != null && request.matches(replica);
+				var taskData = omitTasks ? null : TigerTeamTaskReplication.export(conn, mapper);
+				var taskState = omitTasks ? TigerTeamTaskReplication.state(conn, mapper) : taskData.state();
+				if (request != null) {
+					return new ClusterDelta(hubNodeId, hubEpoch, maxSeq, exportedClusterId, exportedStorageId, channels,
+							members, memberTokenHashes, documents, events, voters, processedReqs, localProtocolVersion,
+							localMinProtocolVersion, locks, omitTasks ? null : taskData.tasks(),
+							omitTasks ? null : taskData.counters(), omitTasks ? null : taskData.requests(), taskStatus,
+							taskState.stamp().taskEpoch(), taskState.stamp().taskRevision(),
+							taskState.stamp().taskDigest(), taskState.history(),
+							omitTasks ? null : taskState.ancestors(), replica.version(), replica.error(), reserved,
+							request.version(), request.seq(), omitTasks, List.copyOf(changed.keySet()),
+							ReplicaDelta.digest(conn));
+				}
 				return new ClusterSnapshot(hubNodeId, hubEpoch, maxSeq, dataDirPath.toString(), exportedClusterId,
 						exportedStorageId, channels, members, memberTokenHashes, documents, events, voters,
 						processedReqs, localProtocolVersion, localMinProtocolVersion, locks, taskData.tasks(),
-						taskData.counters(), taskData.requests(),
-						"ESTABLISHED".equals(replica.tasks()) ? "ESTABLISHED" : "PENDING",
-						taskState.stamp().taskEpoch(), taskState.stamp().taskRevision(), taskState.stamp().taskDigest(),
-						taskState.history(), taskState.ancestors(), replica.version(), replica.error(), reserved);
-			} catch (Exception e) {
+						taskData.counters(), taskData.requests(), taskStatus, taskState.stamp().taskEpoch(),
+						taskState.stamp().taskRevision(), taskState.stamp().taskDigest(), taskState.history(),
+						taskState.ancestors(), replica.version(), replica.error(), reserved);
+			} finally {
 				conn.rollback();
-				throw e;
 			}
 		} catch (SQLException e) {
 			throw new IllegalStateException("Failed to export cluster snapshot", e);
@@ -7733,223 +7833,13 @@ public class TigerTeamStore implements AutoCloseable {
 						}
 					}
 
-					for (ReplicatedChannelDump ch : snapshot.channels()) {
-						String safeCh = normalizeChannelName(ch.name());
-						String safeCoord = (ch.coordinatorId() != null && !ch.coordinatorId().isBlank())
-								? validateAgentId(ch.coordinatorId(), false) : null;
-						try (PreparedStatement ps = conn.prepareStatement("""
-								INSERT INTO channels (name, description, coordinator_id, created_at, updated_at)
-								VALUES (?, ?, ?, ?, ?)
-								""")) {
-							ps.setString(1, safeCh);
-							ps.setString(2, ch.description());
-							ps.setString(3, safeCoord);
-							ps.setString(4, ch.createdAt());
-							ps.setString(5, ch.updatedAt());
-							ps.executeUpdate();
-						}
-					}
-
-					long importNowMs = System.currentTimeMillis();
-					long importedLeaseExpiresMs = importNowMs + defaultLeaseDurationMs();
-					String importNowIso = Instant.ofEpochMilli(importNowMs).toString();
-					Map<String, Integer> onlineAgentsByNode = new LinkedHashMap<>();
-					Map<String, String> osByNode = new LinkedHashMap<>();
-					Map<String, String> archByNode = new LinkedHashMap<>();
-					Map<String, String> tokenHashes = snapshot.memberTokenHashes() != null
-							? snapshot.memberTokenHashes() : Map.of();
-
-					for (ChannelMember m : snapshot.members()) {
-						String safeCh = normalizeChannelName(m.channel());
-						String safeAgent = validateAgentId(m.agentId(), false);
-						AgentPresence p = m.presence() != null ? m.presence() : AgentPresence.ONLINE;
-						String ownerNode = m.ownerNodeId() != null ? m.ownerNodeId() : "";
-						String memberOs = PlatformInfo.normalizeOs(m.os());
-						String memberArch = PlatformInfo.normalizeArch(m.arch());
-						String tokHash = tokenHashes.getOrDefault(safeCh + "::" + safeAgent, "");
-						if (p == AgentPresence.ONLINE && !ownerNode.isBlank()) {
-							onlineAgentsByNode.merge(ownerNode, 1, Integer::sum);
-							if (!memberOs.isEmpty()) {
-								osByNode.putIfAbsent(ownerNode, memberOs);
-							}
-							if (!memberArch.isEmpty()) {
-								archByNode.putIfAbsent(ownerNode, memberArch);
-							}
-						}
-						try (PreparedStatement ps = conn.prepareStatement(
-								"""
-										INSERT INTO channel_members (
-											channel, agent_id, display_name, role, presence, owner_node_id,
-											persistent_session, lease_expires_ms, harness, model, effort, os, arch,
-											worktree, branch, status, active_milestone, files_touched, joined_at, last_seen_at,
-											session_token_hash, agent_version, mcp_protocol_version, server_version, protocol_version, last_tool_call_at, supports_tasks
-										) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-										""")) {
-							ps.setString(1, safeCh);
-							ps.setString(2, safeAgent);
-							ps.setString(3, m.displayName());
-							ps.setString(4, m.role().name());
-							ps.setString(5, p.name());
-							ps.setString(6, ownerNode);
-							ps.setInt(7, !ownerNode.isBlank() ? 1 : 0);
-							ps.setLong(8, p == AgentPresence.ONLINE ? importedLeaseExpiresMs : 0L);
-							ps.setString(9, PlatformInfo.resolveHarness(m.harness(), Map.of()));
-							ps.setString(10, PlatformInfo.normalizeModel(m.model()));
-							ps.setString(11, PlatformInfo.normalizeEffort(m.effort()));
-							ps.setString(12, memberOs);
-							ps.setString(13, memberArch);
-							ps.setString(14, m.worktree());
-							ps.setString(15, m.branch());
-							ps.setString(16, m.status());
-							ps.setString(17, m.activeMilestone());
-							ps.setString(18, m.filesTouched());
-							ps.setString(19, m.joinedAt());
-							ps.setString(20, m.lastSeenAt());
-							ps.setString(21, tokHash);
-							ps.setString(22, PlatformInfo.normalizeVersion(m.agentVersion()));
-							ps.setString(23, PlatformInfo.normalizeMcpProtocolVersion(m.mcpProtocolVersion()));
-							ps.setString(24, PlatformInfo.normalizeVersion(m.serverVersion()));
-							ps.setInt(25, TigerTeamModel.normalizeProtocolVersion(m.protocolVersion()));
-							// A wait is local to a live connection. Never revive one from snapshot data.
-							ps.setString(26, boundedActivity(m.lastToolCallAt(), System.currentTimeMillis()));
-							ps.setBoolean(27, m.supportsTasks());
-							ps.executeUpdate();
-						}
-					}
-
-					for (Map.Entry<String, Integer> nodeEntry : onlineAgentsByNode.entrySet()) {
-						String nId = nodeEntry.getKey();
-						ClusterMode nMode = nId.equals(snapshot.hubNodeId()) ? ClusterMode.HUB : ClusterMode.SPOKE;
-						try (PreparedStatement ps = conn.prepareStatement(
-								"""
-										INSERT INTO cluster_nodes (
-											node_id, mode, base_url, os, arch, active_agent_count, last_heartbeat_at, lease_expires_ms, online
-										) VALUES (?, ?, '', ?, ?, ?, ?, ?, 1)
-										ON CONFLICT(node_id) DO UPDATE SET
-											os = CASE WHEN excluded.os <> '' THEN excluded.os ELSE cluster_nodes.os END,
-											arch = CASE WHEN excluded.arch <> '' THEN excluded.arch ELSE cluster_nodes.arch END,
-											active_agent_count = excluded.active_agent_count,
-											last_heartbeat_at = excluded.last_heartbeat_at,
-											lease_expires_ms = excluded.lease_expires_ms,
-											online = 1
-										""")) {
-							ps.setString(1, nId);
-							ps.setString(2, nMode.name());
-							ps.setString(3, osByNode.getOrDefault(nId, ""));
-							ps.setString(4, archByNode.getOrDefault(nId, ""));
-							ps.setInt(5, nodeEntry.getValue());
-							ps.setString(6, importNowIso);
-							ps.setLong(7, importedLeaseExpiresMs);
-							ps.executeUpdate();
-						}
-					}
-
-					for (ReplicatedDocumentDump doc : snapshot.documents()) {
-						String safeCh = normalizeChannelName(doc.channel());
-						String safeDoc = normalizeDocName(doc.name());
-						try (PreparedStatement ps = conn.prepareStatement(
-								"""
-										INSERT INTO channel_documents (
-											channel, name, mime_type, content, version, size_bytes, sha256,
-											coordinator_access, collaborator_access, created_by, updated_by, created_at, updated_at
-										) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-										""")) {
-							ps.setString(1, safeCh);
-							ps.setString(2, safeDoc);
-							ps.setString(3, doc.mimeType());
-							ps.setString(4, doc.content());
-							ps.setLong(5, doc.version());
-							ps.setInt(6, doc.sizeBytes());
-							ps.setString(7, doc.sha256());
-							ps.setString(8, doc.coordinatorAccess().name());
-							ps.setString(9, doc.collaboratorAccess().name());
-							ps.setString(10, doc.createdBy());
-							ps.setString(11, doc.updatedBy());
-							ps.setString(12, doc.createdAt());
-							ps.setString(13, doc.updatedAt());
-							ps.executeUpdate();
-						}
-						if (doc.agentOverrides() != null) {
-							for (Map.Entry<String, AccessLevel> ov : doc.agentOverrides().entrySet()) {
-								String safeOverrideAgent = validateAgentId(ov.getKey(), false);
-								try (PreparedStatement ops = conn.prepareStatement(
-										"""
-												INSERT INTO document_agent_permissions (channel, doc_name, agent_id, access_level)
-												VALUES (?, ?, ?, ?)
-												""")) {
-									ops.setString(1, safeCh);
-									ops.setString(2, safeDoc);
-									ops.setString(3, safeOverrideAgent);
-									ops.setString(4, ov.getValue().name());
-									ops.executeUpdate();
-								}
-							}
-						}
-						if (doc.revisions() != null) {
-							for (ReplicatedRevisionDump rev : doc.revisions()) {
-								try (PreparedStatement rps = conn.prepareStatement("""
-										INSERT INTO document_revisions (
-											channel, doc_name, version, content, size_bytes, sha256,
-											updated_by, summary, updated_at
-										) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-										""")) {
-									rps.setString(1, safeCh);
-									rps.setString(2, safeDoc);
-									rps.setLong(3, rev.version());
-									rps.setString(4, rev.content());
-									rps.setInt(5, rev.sizeBytes());
-									rps.setString(6, rev.sha256());
-									rps.setString(7, rev.updatedBy());
-									rps.setString(8, rev.summary());
-									rps.setString(9, rev.updatedAt());
-									rps.executeUpdate();
-								}
-							}
-						}
-					}
-
-					// Snapshots carry complete history. Even a protocol 1 snapshot can be numbered
-					// deterministically, including when a sender supplies rows out of order.
+					installChannels(conn, snapshot);
+					installMembers(conn, snapshot, false);
+					installDocuments(conn, snapshot);
 					List<ChannelEvent> ordered = new ArrayList<>(snapshot.events());
 					ordered.sort(java.util.Comparator.comparingLong(ChannelEvent::seq));
-					Map<String, Long> channelSequences = new LinkedHashMap<>();
-					for (ChannelEvent ev : ordered) {
-						String safeCh = normalizeChannelName(ev.channel());
-						// Number the entire history. Filling only zeroes could turn [0, 1] into [1, 1].
-						long channelSeq = channelSequences.merge(safeCh, 1L, Long::sum);
-						try (PreparedStatement ps = conn.prepareStatement(
-								"""
-										INSERT INTO channel_events (
-											seq, channel, event_type, actor_id, target_id, summary, details_json, mentions_json, created_at, channel_seq
-										) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-										""")) {
-							ps.setLong(1, ev.seq());
-							ps.setString(2, safeCh);
-							ps.setString(3, ev.type().storageName());
-							ps.setString(4, ev.actorId());
-							ps.setString(5, ev.targetId());
-							ps.setString(6, ev.summary());
-							ps.setString(7, toJson(ev.details()));
-							ps.setString(8, toJson(ev.mentions()));
-							ps.setString(9, ev.createdAt());
-							ps.setLong(10, channelSeq);
-							ps.executeUpdate();
-						}
-					}
-
-					importLocksInTx(conn, snapshot);
-					ReservedMembers.replace(conn, snapshot.reservedMembers());
-
-					if (snapshot.voters() != null) {
-						for (ClusterVoter v : snapshot.voters()) {
-							if (v != null && v.storageInstanceId() != null && !v.storageInstanceId().isBlank()) {
-								upsertClusterVoterInTx(conn, v.storageInstanceId(), v.nodeId(), v.clusterUrl(),
-										v.updatedAt() != null ? v.updatedAt() : importNowIso);
-							}
-						}
-					}
-
-					insertProcessedRequestsInTx(conn, snapshot);
+					installEvents(conn, ordered, false);
+					installSmallTables(conn, snapshot);
 
 					long importedMaxSeq = ordered.isEmpty() ? 0L : ordered.get(ordered.size() - 1).seq();
 					boolean seqVerified = (importedMaxSeq == snapshot.globalLastSeq());
@@ -8021,6 +7911,359 @@ public class TigerTeamStore implements AutoCloseable {
 				throw new IllegalStateException("Failed to import cluster snapshot", e);
 			}
 		}
+	}
+
+	Outcome importDelta(ClusterDelta delta, ReplicaDelta.Request sent) throws SQLException {
+		if (delta.hubEpoch() != sent.epoch() || delta.sinceSeq() != sent.seq() || delta.sinceVersion() != sent.version()
+				|| delta.stateVersion() <= sent.version() || delta.globalLastSeq() < sent.seq()
+				|| storageInstanceId.equals(delta.hubStorageInstanceId()) || delta.events() == null
+				|| delta.events().size() > ReplicaDelta.MAX_EVENTS || delta.channels() == null
+				|| delta.members() == null || delta.documents() == null || delta.deletedDocuments() == null
+				|| delta.locks() == null || delta.voters() == null || delta.voters().isEmpty()
+				|| delta.processedRequests() == null
+				|| !TigerTeamModel.isClusterProtocolCompatible(localProtocolVersion, localMinProtocolVersion,
+						delta.protocolVersion(), delta.minProtocolVersion()))
+			return Outcome.FULL;
+		var rows = delta.rows();
+		synchronized (writeLock) {
+			try (var tx = beginWrite()) {
+				var conn = tx.connection;
+				var head = replicaHead(conn);
+				if (!head.fresh(delta.hubEpoch()) || head.localHub() > delta.hubEpoch()
+						|| !head.clusterId().equals(delta.clusterId()))
+					return Outcome.FULL;
+				if (head.version() >= delta.stateVersion())
+					return Outcome.ALREADY_CURRENT;
+				if (head.version() != sent.version() || head.seq() != sent.seq())
+					return Outcome.RETRY;
+				if (delta.tasksUnchanged()
+						&& (!sent.matches(head) || !java.util.Objects.equals(sent.history(), delta.taskHistoryId())
+								|| !java.util.Objects.equals(sent.revision(), delta.taskRevision())
+								|| !java.util.Objects.equals(sent.digest(), delta.taskDigest())))
+					return Outcome.RETRY_TASKS;
+				var local = TigerTeamTaskReplication.state(conn, mapper);
+				var action = TigerTeamTaskReplication.decide(rows, local, TigerTeamTaskReplication.empty(conn));
+				boolean backup = action == TigerTeamTaskReplication.Import.BACKUP;
+				if (backup && !head.incomplete())
+					return Outcome.FULL;
+				boolean incomplete = head.incomplete() && (backup
+						|| action == TigerTeamTaskReplication.Import.KEEP && !"ESTABLISHED".equals(delta.tasksState()));
+
+				installChannels(conn, rows);
+				if (!ReplicaDelta.contiguous(conn, delta.events(), sent.seq(), delta.globalLastSeq()))
+					return Outcome.GAP;
+				installEvents(conn, delta.events(), true);
+				installMembers(conn, rows, true);
+				var changes = ReplicaDelta.changes(delta.events());
+				Map<MirrorKey, String> mirrors = new HashMap<>();
+				var removed = new LinkedHashSet<>(changes.keySet());
+				for (var doc : delta.documents()) {
+					if (!removed.remove(new DeletedDocument(doc.channel(), doc.name())))
+						return Outcome.FULL;
+					var previous = findRawDoc(conn, doc.channel(), doc.name());
+					if (previous != null)
+						mirrors.put(new MirrorKey(doc.channel(), doc.name()), previous.sha256());
+				}
+				if (!removed.equals(new LinkedHashSet<>(delta.deletedDocuments())))
+					return Outcome.FULL;
+				for (var key : removed) {
+					if (changes.get(key) != 0L)
+						return Outcome.FULL;
+					mirrors.put(new MirrorKey(normalizeChannelName(key.channel()), normalizeDocName(key.name())), "");
+				}
+				ReplicaDelta.clearDocuments(conn, changes);
+				installDocuments(conn, rows);
+				try (var st = conn.createStatement()) {
+					st.executeUpdate("DELETE FROM processed_requests");
+					st.executeUpdate("DELETE FROM cluster_voters");
+				}
+				installSmallTables(conn, rows);
+				if (action == TigerTeamTaskReplication.Import.REPLACE)
+					TigerTeamTaskReplication.replace(conn, mapper, rows, local);
+
+				String digest = ReplicaDelta.digest(conn);
+				if (!digest.equals(delta.replicaDigest())) {
+					LOG.warnf("Replica digest mismatch at epoch %d version %d: local %s, Hub %s", delta.hubEpoch(),
+							delta.stateVersion(), digest, delta.replicaDigest());
+					return Outcome.DIGEST_MISMATCH;
+				}
+				try (var p = conn.prepareStatement("UPDATE cluster_meta SET last_imported_seq=? WHERE id=1")) {
+					p.setLong(1, delta.globalLastSeq());
+					p.executeUpdate();
+				}
+				var installed = finishImport(conn, rows, incomplete, true);
+				if (!installed.fresh(delta.hubEpoch()))
+					return Outcome.FULL;
+				tx.finish();
+				taskHub.adopt(installed);
+				updateMirrors(mirrors, rows, true);
+				return Outcome.APPLIED;
+			}
+		}
+	}
+
+	private static void installChannels(Connection conn, ClusterSnapshot snapshot) throws SQLException {
+		for (ReplicatedChannelDump ch : snapshot.channels()) {
+			String safeCh = normalizeChannelName(ch.name());
+			String safeCoord = (ch.coordinatorId() != null && !ch.coordinatorId().isBlank())
+					? validateAgentId(ch.coordinatorId(), false) : null;
+			try (PreparedStatement ps = conn.prepareStatement(
+					"""
+								INSERT INTO channels (name, description, coordinator_id, created_at, updated_at)
+								VALUES (?, ?, ?, ?, ?)
+							ON CONFLICT(name) DO UPDATE SET description=excluded.description, coordinator_id=excluded.coordinator_id,
+							created_at=excluded.created_at, updated_at=excluded.updated_at
+								""")) {
+				ps.setString(1, safeCh);
+				ps.setString(2, ch.description());
+				ps.setString(3, safeCoord);
+				ps.setString(4, ch.createdAt());
+				ps.setString(5, ch.updatedAt());
+				ps.executeUpdate();
+			}
+		}
+	}
+
+	private void installMembers(Connection conn, ClusterSnapshot snapshot, boolean delta) throws SQLException {
+		if (delta) {
+			Set<SessionKey> retain = new LinkedHashSet<>();
+			for (var m : snapshot.members())
+				retain.add(new SessionKey(m.channel(), m.agentId()));
+			List<SessionKey> remove = new ArrayList<>();
+			try (var st = conn.createStatement();
+					var rs = st.executeQuery("SELECT channel,agent_id FROM channel_members")) {
+				while (rs.next()) {
+					var key = new SessionKey(rs.getString(1), rs.getString(2));
+					if (!retain.contains(key))
+						remove.add(key);
+				}
+			}
+			try (var ps = conn.prepareStatement("DELETE FROM channel_members WHERE channel=? AND agent_id=?")) {
+				for (var key : remove) {
+					ps.setString(1, key.channel());
+					ps.setString(2, key.agent());
+					ps.executeUpdate();
+				}
+			}
+		}
+		long importNowMs = System.currentTimeMillis();
+		long importedLeaseExpiresMs = importNowMs + defaultLeaseDurationMs();
+		String importNowIso = Instant.ofEpochMilli(importNowMs).toString();
+		Map<String, Integer> onlineAgentsByNode = new LinkedHashMap<>();
+		Map<String, String> osByNode = new LinkedHashMap<>();
+		Map<String, String> archByNode = new LinkedHashMap<>();
+		Map<String, String> tokenHashes = snapshot.memberTokenHashes() != null ? snapshot.memberTokenHashes()
+				: Map.of();
+
+		for (ChannelMember m : snapshot.members()) {
+			String safeCh = normalizeChannelName(m.channel());
+			String safeAgent = validateAgentId(m.agentId(), false);
+			AgentPresence p = m.presence() != null ? m.presence() : AgentPresence.ONLINE;
+			String ownerNode = m.ownerNodeId() != null ? m.ownerNodeId() : "";
+			String memberOs = PlatformInfo.normalizeOs(m.os());
+			String memberArch = PlatformInfo.normalizeArch(m.arch());
+			String tokHash = tokenHashes.getOrDefault(safeCh + "::" + safeAgent, "");
+			if (p == AgentPresence.ONLINE && !ownerNode.isBlank()) {
+				onlineAgentsByNode.merge(ownerNode, 1, Integer::sum);
+				if (!memberOs.isEmpty()) {
+					osByNode.putIfAbsent(ownerNode, memberOs);
+				}
+				if (!memberArch.isEmpty()) {
+					archByNode.putIfAbsent(ownerNode, memberArch);
+				}
+			}
+			try (PreparedStatement ps = conn.prepareStatement(
+					"""
+										INSERT INTO channel_members (
+											channel, agent_id, display_name, role, presence, owner_node_id,
+											persistent_session, lease_expires_ms, harness, model, effort, os, arch,
+											worktree, branch, status, active_milestone, files_touched, joined_at, last_seen_at,
+											session_token_hash, agent_version, mcp_protocol_version, server_version, protocol_version, last_tool_call_at, supports_tasks
+										) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+							ON CONFLICT(channel,agent_id) DO UPDATE SET
+							display_name=excluded.display_name, role=excluded.role, presence=excluded.presence,
+							owner_node_id=excluded.owner_node_id, persistent_session=excluded.persistent_session, lease_expires_ms=excluded.lease_expires_ms,
+							harness=excluded.harness, model=excluded.model, effort=excluded.effort, os=excluded.os, arch=excluded.arch,
+							worktree=excluded.worktree, branch=excluded.branch, status=excluded.status, active_milestone=excluded.active_milestone,
+							files_touched=excluded.files_touched, joined_at=excluded.joined_at, last_seen_at=excluded.last_seen_at,
+							session_token_hash=excluded.session_token_hash, agent_version=excluded.agent_version, mcp_protocol_version=excluded.mcp_protocol_version,
+							server_version=excluded.server_version, protocol_version=excluded.protocol_version, last_tool_call_at=excluded.last_tool_call_at,
+							supports_tasks=excluded.supports_tasks, waiting_until_ms=0
+										""")) {
+				ps.setString(1, safeCh);
+				ps.setString(2, safeAgent);
+				ps.setString(3, m.displayName());
+				ps.setString(4, m.role().name());
+				ps.setString(5, p.name());
+				ps.setString(6, ownerNode);
+				ps.setInt(7, !ownerNode.isBlank() ? 1 : 0);
+				ps.setLong(8, p == AgentPresence.ONLINE ? importedLeaseExpiresMs : 0L);
+				ps.setString(9, PlatformInfo.resolveHarness(m.harness(), Map.of()));
+				ps.setString(10, PlatformInfo.normalizeModel(m.model()));
+				ps.setString(11, PlatformInfo.normalizeEffort(m.effort()));
+				ps.setString(12, memberOs);
+				ps.setString(13, memberArch);
+				ps.setString(14, m.worktree());
+				ps.setString(15, m.branch());
+				ps.setString(16, m.status());
+				ps.setString(17, m.activeMilestone());
+				ps.setString(18, m.filesTouched());
+				ps.setString(19, m.joinedAt());
+				ps.setString(20, m.lastSeenAt());
+				ps.setString(21, tokHash);
+				ps.setString(22, PlatformInfo.normalizeVersion(m.agentVersion()));
+				ps.setString(23, PlatformInfo.normalizeMcpProtocolVersion(m.mcpProtocolVersion()));
+				ps.setString(24, PlatformInfo.normalizeVersion(m.serverVersion()));
+				ps.setInt(25, TigerTeamModel.normalizeProtocolVersion(m.protocolVersion()));
+				// A wait is local to a live connection. Never revive one from snapshot data.
+				ps.setString(26, boundedActivity(m.lastToolCallAt(), System.currentTimeMillis()));
+				ps.setBoolean(27, m.supportsTasks());
+				ps.executeUpdate();
+			}
+		}
+
+		for (Map.Entry<String, Integer> nodeEntry : onlineAgentsByNode.entrySet()) {
+			String nId = nodeEntry.getKey();
+			ClusterMode nMode = nId.equals(snapshot.hubNodeId()) ? ClusterMode.HUB : ClusterMode.SPOKE;
+			try (PreparedStatement ps = conn.prepareStatement(
+					"""
+							INSERT INTO cluster_nodes (
+								node_id, mode, base_url, os, arch, active_agent_count, last_heartbeat_at, lease_expires_ms, online
+							) VALUES (?, ?, '', ?, ?, ?, ?, ?, 1)
+							ON CONFLICT(node_id) DO UPDATE SET
+								os = CASE WHEN excluded.os <> '' THEN excluded.os ELSE cluster_nodes.os END,
+								arch = CASE WHEN excluded.arch <> '' THEN excluded.arch ELSE cluster_nodes.arch END,
+								active_agent_count = excluded.active_agent_count,
+								last_heartbeat_at = excluded.last_heartbeat_at,
+								lease_expires_ms = excluded.lease_expires_ms,
+								online = 1
+							""")) {
+				ps.setString(1, nId);
+				ps.setString(2, nMode.name());
+				ps.setString(3, osByNode.getOrDefault(nId, ""));
+				ps.setString(4, archByNode.getOrDefault(nId, ""));
+				ps.setInt(5, nodeEntry.getValue());
+				ps.setString(6, importNowIso);
+				ps.setLong(7, importedLeaseExpiresMs);
+				ps.executeUpdate();
+			}
+		}
+	}
+
+	private static void installDocuments(Connection conn, ClusterSnapshot snapshot) throws SQLException {
+		for (ReplicatedDocumentDump doc : snapshot.documents()) {
+			String safeCh = normalizeChannelName(doc.channel());
+			String safeDoc = normalizeDocName(doc.name());
+			try (PreparedStatement ps = conn.prepareStatement(
+					"""
+										INSERT INTO channel_documents (
+											channel, name, mime_type, content, version, size_bytes, sha256,
+											coordinator_access, collaborator_access, created_by, updated_by, created_at, updated_at
+										) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+							ON CONFLICT(channel,name) DO UPDATE SET mime_type=excluded.mime_type, content=excluded.content, version=excluded.version,
+							size_bytes=excluded.size_bytes, sha256=excluded.sha256, coordinator_access=excluded.coordinator_access,
+							collaborator_access=excluded.collaborator_access, created_by=excluded.created_by, updated_by=excluded.updated_by,
+							created_at=excluded.created_at, updated_at=excluded.updated_at
+										""")) {
+				ps.setString(1, safeCh);
+				ps.setString(2, safeDoc);
+				ps.setString(3, doc.mimeType());
+				ps.setString(4, doc.content());
+				ps.setLong(5, doc.version());
+				ps.setInt(6, doc.sizeBytes());
+				ps.setString(7, doc.sha256());
+				ps.setString(8, doc.coordinatorAccess().name());
+				ps.setString(9, doc.collaboratorAccess().name());
+				ps.setString(10, doc.createdBy());
+				ps.setString(11, doc.updatedBy());
+				ps.setString(12, doc.createdAt());
+				ps.setString(13, doc.updatedAt());
+				ps.executeUpdate();
+			}
+			if (doc.agentOverrides() != null) {
+				for (Map.Entry<String, AccessLevel> ov : doc.agentOverrides().entrySet()) {
+					String safeOverrideAgent = validateAgentId(ov.getKey(), false);
+					try (PreparedStatement ops = conn.prepareStatement("""
+							INSERT INTO document_agent_permissions (channel, doc_name, agent_id, access_level)
+							VALUES (?, ?, ?, ?)
+							""")) {
+						ops.setString(1, safeCh);
+						ops.setString(2, safeDoc);
+						ops.setString(3, safeOverrideAgent);
+						ops.setString(4, ov.getValue().name());
+						ops.executeUpdate();
+					}
+				}
+			}
+			if (doc.revisions() != null) {
+				for (ReplicatedRevisionDump rev : doc.revisions()) {
+					try (PreparedStatement rps = conn.prepareStatement("""
+							INSERT INTO document_revisions (
+								channel, doc_name, version, content, size_bytes, sha256,
+								updated_by, summary, updated_at
+							) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+							""")) {
+						rps.setString(1, safeCh);
+						rps.setString(2, safeDoc);
+						rps.setLong(3, rev.version());
+						String content = rev.content();
+						if (content == null && doc.sha256().equals(rev.sha256()))
+							content = doc.content();
+						rps.setString(4, content);
+						rps.setInt(5, rev.sizeBytes());
+						rps.setString(6, rev.sha256());
+						rps.setString(7, rev.updatedBy());
+						rps.setString(8, rev.summary());
+						rps.setString(9, rev.updatedAt());
+						rps.executeUpdate();
+					}
+				}
+			}
+		}
+	}
+
+	private void installEvents(Connection conn, List<ChannelEvent> ordered, boolean delta) throws SQLException {
+		Map<String, Long> channelSequences = new LinkedHashMap<>();
+		for (ChannelEvent ev : ordered) {
+			String safeCh = normalizeChannelName(ev.channel());
+			// Only full snapshots can reconstruct missing legacy sequence numbers.
+			long channelSeq = delta ? ev.channelSeq() : channelSequences.merge(safeCh, 1L, Long::sum);
+			try (PreparedStatement ps = conn.prepareStatement(
+					"""
+							INSERT INTO channel_events (
+								seq, channel, event_type, actor_id, target_id, summary, details_json, mentions_json, created_at, channel_seq
+							) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+							""")) {
+				ps.setLong(1, ev.seq());
+				ps.setString(2, safeCh);
+				ps.setString(3, ev.type().storageName());
+				ps.setString(4, ev.actorId());
+				ps.setString(5, ev.targetId());
+				ps.setString(6, ev.summary());
+				ps.setString(7, toJson(ev.details()));
+				ps.setString(8, toJson(ev.mentions()));
+				ps.setString(9, ev.createdAt());
+				ps.setLong(10, channelSeq);
+				ps.executeUpdate();
+			}
+		}
+	}
+
+	private void installSmallTables(Connection conn, ClusterSnapshot snapshot) throws SQLException {
+		String importNowIso = Instant.now().toString();
+		importLocksInTx(conn, snapshot);
+		ReservedMembers.replace(conn, snapshot.reservedMembers());
+
+		if (snapshot.voters() != null) {
+			for (ClusterVoter v : snapshot.voters()) {
+				if (v != null && v.storageInstanceId() != null && !v.storageInstanceId().isBlank()) {
+					upsertClusterVoterInTx(conn, v.storageInstanceId(), v.nodeId(), v.clusterUrl(),
+							v.updatedAt() != null ? v.updatedAt() : importNowIso);
+				}
+			}
+		}
+
+		insertProcessedRequestsInTx(conn, snapshot);
 	}
 
 	private record RawDocRow(String channel, String name, String mimeType, String content, long version, int sizeBytes,

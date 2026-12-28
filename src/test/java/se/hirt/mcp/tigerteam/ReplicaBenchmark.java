@@ -80,6 +80,8 @@ public final class ReplicaBenchmark {
 		try {
 			if (args.length > 1 && args[1].equals("legacy"))
 				bench.legacy(Path.of(args[2]).toAbsolutePath());
+			else if (args.length > 1 && args[1].equals("previous"))
+				bench.previous(Path.of(args[2]).toAbsolutePath());
 			else
 				bench.run(args.length > 1 ? Integer.parseInt(args[1]) : 600,
 						args.length > 2 ? Integer.parseInt(args[2]) : 8);
@@ -101,6 +103,8 @@ public final class ReplicaBenchmark {
 		var cmd = new ArrayList<>(List.of(Path.of(System.getProperty("java.home"), "bin", "java").toString(), "-Xms24m",
 				index == 0 ? "-Xmx512m" : "-Xmx336m", "-XX:ActiveProcessorCount=2", "-XX:+UseSerialGC",
 				"-XX:TieredStopAtLevel=1", "-Dtigerteam.mdns.enabled=false",
+				// Do not make a heartbeat wait for its own diagnostic line to reach disk.
+				"-Dquarkus.log.file.async.enabled=true", "-Dquarkus.log.console.async.enabled=true",
 				"-Dquarkus.log.category.heartbeat.level=DEBUG", "-Dquarkus.log.category.se.level=DEBUG",
 				"-Dtigerteam.peer-election-rpc-enabled=false", "-Dtigerteam.heartbeat-interval-seconds=1",
 				"-Dtigerteam.lease-timeout-seconds=6", "-Dtigerteam.discovery-timeout-ms=80", "-Duser.home=" + root,
@@ -224,10 +228,11 @@ public final class ReplicaBenchmark {
 			if (s.get("globalLastSeq").asLong() != expected.get("globalLastSeq").asLong()
 					|| metrics.get("stateVersion").asLong() != expected.get("replication").get("stateVersion").asLong())
 				behind++;
+			long downloads = metrics.path("full").asLong() + metrics.path("delta").asLong();
 			if ((i + 1) % 3 == 0)
-				shared += metrics.get("full").asLong();
+				shared += downloads;
 			else
-				remote += metrics.get("full").asLong();
+				remote += downloads;
 		}
 		return new Counts(remote, shared, max, errors, behind);
 	}
@@ -283,7 +288,7 @@ public final class ReplicaBenchmark {
 			throw new IOException("Hub recording failed");
 	}
 
-	private void reportWrites(Instant from, Instant until, double elapsed) throws Exception {
+	private double reportWrites(Instant from, Instant until, double elapsed) throws Exception {
 		recordWrites("JFR.stop", "name=traffic", "filename=traffic.jfr");
 		long bytes = 0;
 		var writes = new java.util.TreeSet<Instant>();
@@ -299,6 +304,8 @@ public final class ReplicaBenchmark {
 			}
 		}
 		long silence = 0;
+		if (writes.size() < 2 || writes.first().isAfter(from.plusSeconds(2)))
+			throw new IOException("Missing beginning of Hub SocketWrite recording");
 		var previous = from;
 		for (var time : writes) {
 			silence = Math.max(silence, java.time.Duration.between(previous, time).toMillis());
@@ -306,6 +313,7 @@ public final class ReplicaBenchmark {
 		}
 		System.out.printf("Hub socket bytes %d bytes/s %.1f longest write gap %d ms%n", bytes, bytes / elapsed,
 				silence);
+		return bytes / elapsed;
 	}
 
 	// Completion timestamps include timeouts. Lifetime high-water marks cannot be subtracted.
@@ -395,7 +403,9 @@ public final class ReplicaBenchmark {
 					  </event>
 					</configuration>
 					""");
-			recordWrites("JFR.start", "name=traffic", "settings=traffic.jfc");
+			// A disk-backed JFR flush can block the event loop inside SocketWrite.commit.
+			// Retain the recording in memory and dump only after the timed interval.
+			recordWrites("JFR.start", "name=traffic", "settings=traffic.jfc", "disk=false");
 		}
 		var os = (com.sun.management.OperatingSystemMXBean) java.lang.management.ManagementFactory
 				.getOperatingSystemMXBean();
@@ -405,55 +415,95 @@ public final class ReplicaBenchmark {
 		var before = status(hub);
 		if (online(before) != 3 * copies)
 			throw new IllegalStateException("Only " + online(before) + " nodes ready");
-		var from = Instant.now();
-		long cpu0 = cpu(), start = System.nanoTime();
-		left = alice.listen(before.get("globalLastSeq").asLong(), seconds);
-		right = bob.listen(before.get("globalLastSeq").asLong(), seconds);
-		int min = 3 * copies;
-		long[] peakWal = new long[3];
-		sampleWal(peakWal);
-		for (int i = 0; i < seconds; i++) {
-			tool("postMessage", Map.of("channel", "load", "body", "Benchmark message " + i));
-			min = Math.min(min, online(status(hub)));
-			if ((i + 1) % 60 == 0)
-				System.out.println("Messages " + (i + 1) + " minimum online " + min);
-			// Sample during the existing pause without shifting the next message deadline.
-			long deadline = start + TimeUnit.SECONDS.toNanos(i + 1);
-			do {
-				sampleWal(peakWal);
-				TimeUnit.NANOSECONDS.sleep(Math.min(TimeUnit.MILLISECONDS.toNanos(100), deadline - System.nanoTime()));
-			} while (System.nanoTime() < deadline);
-			double load = os.getCpuLoad();
-			if (load >= 0)
-				loads.accept(100 * load);
+		try (var probe = ReplicaStallProbe.start(root, seconds)) {
+			var from = Instant.now();
+			long cpu0 = cpu(), start = System.nanoTime();
+			left = alice.listen(before.get("globalLastSeq").asLong(), seconds);
+			right = bob.listen(before.get("globalLastSeq").asLong(), seconds);
+			int min = 3 * copies;
+			long[] peakWal = new long[3];
+			sampleWal(peakWal);
+			for (int i = 0; i < seconds; i++) {
+				tool("postMessage", Map.of("channel", "load", "body", "Benchmark message " + i));
+				min = Math.min(min, online(status(hub)));
+				if ((i + 1) % 60 == 0)
+					System.out.println("Messages " + (i + 1) + " minimum online " + min);
+				// Sample during the existing pause without shifting the next message deadline.
+				long deadline = start + TimeUnit.SECONDS.toNanos(i + 1);
+				do {
+					sampleWal(peakWal);
+					TimeUnit.NANOSECONDS
+							.sleep(Math.min(TimeUnit.MILLISECONDS.toNanos(100), deadline - System.nanoTime()));
+				} while (System.nanoTime() < deadline);
+				double load = os.getCpuLoad();
+				if (load >= 0)
+					loads.accept(100 * load);
+			}
+			var after = status(hub);
+			var until = Instant.now();
+			double elapsed = (System.nanoTime() - start) / 1e9;
+			long diff = cpu() - cpu0;
+			long traffic = replicaBytes(after) - replicaBytes(before);
+			System.out.printf(
+					"Seconds %.2f snapshot + delta bytes %d bytes/s %.1f CPU ms %d CPU cores %.3f min online %d%n",
+					elapsed, traffic, traffic / elapsed, diff, diff / (1000 * elapsed), min);
+			System.out.println("Hub " + after.path("replication"));
+			System.out.printf("System CPU mean %.1f%% max %.1f%% samples %d%n", loads.getAverage(), loads.getMax(),
+					loads.getCount());
+			long stopped = System.nanoTime();
+			var end = converge(urls, after);
+			sampleWal(peakWal);
+			for (int db = 0; db < peakWal.length; db++)
+				System.out.printf("db%d sampled peak WAL %d bytes%n", db, peakWal[db]);
+			System.out.printf("Convergence check %d ms seq %d version %d remote downloads %d shared downloads %d %s%n",
+					TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - stopped), after.get("globalLastSeq").asLong(),
+					after.get("replication").get("stateVersion").asLong(), end.remote() - baseline.remote(),
+					end.shared() - baseline.shared(), end);
+			System.out.println("Load waits " + (left.get() + right.get()));
+			double rate = record ? reportWrites(from, until, elapsed) : traffic / elapsed;
+			boolean bounded = java.util.Arrays.stream(peakWal).allMatch(size -> size <= 64L * 1024 * 1024);
+			if (!reportHeartbeats(from, until, startup, end) || rate >= 200000 || !bounded || changes != 0
+					|| initial.remote() != baseline.remote() || end.shared() != 0 || initial.behind() != 0
+					|| baseline.behind() != 0 || end.behind() != 0 || min != 3 * copies)
+				throw new IllegalStateException("Replication load targets missed, see measurements above");
 		}
-		var after = status(hub);
-		var until = Instant.now();
-		double elapsed = (System.nanoTime() - start) / 1e9;
-		long diff = cpu() - cpu0;
-		long traffic = after.path("replication").path("snapshotBytesSent").asLong()
-				- before.path("replication").path("snapshotBytesSent").asLong();
-		System.out.printf("Seconds %.2f snapshot bytes %d bytes/s %.1f CPU ms %d CPU cores %.3f min online %d%n",
-				elapsed, traffic, traffic / elapsed, diff, diff / (1000 * elapsed), min);
-		System.out.println("Hub " + after.path("replication"));
-		System.out.printf("System CPU mean %.1f%% max %.1f%% samples %d%n", loads.getAverage(), loads.getMax(),
-				loads.getCount());
-		long stopped = System.nanoTime();
-		var end = converge(urls, after);
-		sampleWal(peakWal);
-		for (int db = 0; db < peakWal.length; db++)
-			System.out.printf("db%d sampled peak WAL %d bytes%n", db, peakWal[db]);
-		System.out.printf("Convergence check %d ms seq %d version %d remote downloads %d shared downloads %d %s%n",
-				TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - stopped), after.get("globalLastSeq").asLong(),
-				after.get("replication").get("stateVersion").asLong(), end.remote() - baseline.remote(),
-				end.shared() - baseline.shared(), end);
-		System.out.println("Load waits " + (left.get() + right.get()));
-		if (record)
-			reportWrites(from, until, elapsed);
-		if (!reportHeartbeats(from, until, startup, end) || changes != 0 || initial.remote() != baseline.remote()
-				|| end.shared() != 0 || initial.behind() != 0 || baseline.behind() != 0 || end.behind() != 0
-				|| min != 3 * copies)
-			throw new IllegalStateException("Replication load targets missed, see measurements above");
+	}
+
+	private long replicaBytes(JsonNode status) {
+		var metrics = status.path("replication");
+		return metrics.path("snapshotBytesSent").asLong() + metrics.path("deltaBytesSent").asLong();
+	}
+
+	private void previous(Path old) throws Exception {
+		try {
+			initialize(old);
+			checkPrevious(start(runner, 1), true);
+		} finally {
+			stop();
+			for (var child : children)
+				child.waitFor(10, TimeUnit.SECONDS);
+		}
+		var reverse = new ReplicaBenchmark(runner);
+		try {
+			reverse.initialize(runner);
+			reverse.checkPrevious(reverse.start(old, 1), false);
+		} finally {
+			reverse.stop();
+		}
+	}
+
+	private void checkPrevious(String url, boolean newSpoke) throws Exception {
+		settled(List.of(url));
+		for (int i = 0; i < 2; i++) {
+			tool("postMessage", Map.of("channel", "load", "body", "mixed message " + i));
+			var expected = status(hub);
+			var result = converge(List.of(url), expected);
+			var metrics = status(url).path("replication");
+			System.out.printf("Previous %s %s %s%n", newSpoke ? "Hub" : "Spoke", result, metrics);
+			if (result.behind() != 0 || metrics.path("delta").asLong() != 0 || metrics.path("full").asLong() == 0
+					|| newSpoke && !metrics.path("lastFallbackReason").asString("").contains("does not support delta"))
+				throw new IllegalStateException("Mixed replication failed");
+		}
 	}
 
 	private void legacy(Path old) throws Exception {
@@ -462,12 +512,19 @@ public final class ReplicaBenchmark {
 		String current = start(runner, 1);
 		var db = root.resolve("db1");
 		awaitReplica(db, 0, 1);
-		ReplicaSync.withLock(db, retry -> {
+		// The Spoke may still hold the lock after committing its initial snapshot.
+		// A missed tryLock must never skip the old writer and report a false pass.
+		long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(35);
+		while (ReplicaSync.withLock(db, retry -> {
 			start(old, 1);
 			tool("postMessage", Map.of("channel", "load", "body", "Trigger an older full import"));
 			awaitReplica(db, 1, 0);
 			return true;
-		});
+		}) == null) {
+			if (System.nanoTime() >= deadline)
+				throw new IOException("Could not acquire replica lock for the legacy writer");
+			Thread.sleep(100);
+		}
 		awaitReplica(db, 0, 1);
 		System.out.println("Restored after legacy write " + status(current).path("replication"));
 		stop();

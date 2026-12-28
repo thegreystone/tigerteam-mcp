@@ -47,7 +47,7 @@ import java.util.List;
 import static org.junit.jupiter.api.Assertions.*;
 
 class ReplicaSyncTest {
-	private static TigerTeamStore open(Path dir) {
+	static TigerTeamStore open(Path dir) {
 		return open(dir, new TigerTeamStore());
 	}
 
@@ -59,6 +59,8 @@ class ReplicaSyncTest {
 				case "dataDir" -> dir.toAbsolutePath().toString();
 				case "mirrorMarkdown" -> true;
 				case "leaseTimeoutSeconds" -> 10;
+				case "reservedMemberTtlSeconds", "lockMaxTtlSeconds" -> 3600;
+				case "lockDefaultTtlSeconds", "lockOfflineGraceSeconds" -> 60;
 				default -> throw new UnsupportedOperationException(method.getName());
 				});
 		store.init();
@@ -179,6 +181,52 @@ class ReplicaSyncTest {
 	}
 
 	@Test
+	void onlyTheLocalWriterCheckpointsSharedWalChanges(
+		@TempDir
+		Path dir) throws Exception {
+		// Run the keeper synchronously so the timer cannot consume the work under test.
+		Thread test = Thread.currentThread();
+		try (var store = open(dir, new TigerTeamStore() {
+			@Override
+			boolean checkpoint() {
+				return Thread.currentThread() == test && super.checkpoint();
+			}
+		}); var sibling = open(dir)) {
+			store.createChannel("wal", "", "operator", "plan");
+			assertTrue(store.checkpoint());
+			assertFalse(store.checkpoint());
+			sibling.postMessage("wal", "operator", "CHAT", null, "other process", List.of());
+			assertFalse(store.checkpoint());
+			synchronized (store.writeLock) {
+				try (var tx = store.beginWrite()) {
+					tx.finish();
+				}
+				try (var tx = store.beginWrite()) {
+					TigerTeamStore.bumpState(tx.connection);
+					// Deliberately roll back.
+				}
+			}
+			assertFalse(store.checkpoint());
+			store.recordLocalHubLeadership(5);
+			assertTrue(store.checkpoint());
+			try (var reader = sibling.openConnection(); var st = reader.createStatement()) {
+				reader.setAutoCommit(false);
+				try (var rs = st.executeQuery("SELECT COUNT(*) FROM channel_events")) {
+					assertTrue(rs.next());
+					store.postMessage("wal", "operator", "CHAT", null, "pending checkpoint", List.of());
+					assertFalse(store.checkpointIfNeeded(1));
+				}
+				reader.rollback();
+			}
+			// Use a small size limit to exercise deferred truncation without allocating 64 MiB.
+			Thread.sleep(550);
+			assertTrue(store.checkpointIfNeeded(1));
+			assertEquals(0, Files.size(dir.resolve("tigerteam.db-wal")));
+			assertFalse(store.checkpoint());
+		}
+	}
+
+	@Test
 	void repeatedSnapshotImportsReuseWalSpace(
 		@TempDir
 		Path dir) throws Exception {
@@ -186,10 +234,11 @@ class ReplicaSyncTest {
 		var replicaDir = dir.resolve("replica");
 		try (var hub = open(dir.resolve("hub")); var replica = open(replicaDir, new TigerTeamStore() {
 			@Override
-			void checkpoint() {
-				super.checkpoint();
-				if (!Thread.holdsLock(writeLock))
+			boolean checkpoint() {
+				boolean completedHere = super.checkpoint();
+				if (completedHere && !Thread.holdsLock(writeLock))
 					completed.release();
+				return completedHere;
 			}
 		})) {
 			hub.createChannel("wal", "", "operator", "x".repeat(512 * 1024));
@@ -201,7 +250,7 @@ class ReplicaSyncTest {
 				assertTrue(replica.importClusterSnapshot(snapshot));
 				peak = Math.max(peak, Files.size(replicaDir.resolve("tigerteam.db-wal")));
 				// Allow the worker to catch up between imports without requiring a particular disk speed.
-				completed.tryAcquire(150, TimeUnit.MILLISECONDS);
+				completed.tryAcquire(5, TimeUnit.SECONDS);
 			}
 			long db = Files.size(replicaDir.resolve("tigerteam.db"));
 			assertTrue(peak > 0 && peak < 5 * db, "peak WAL " + peak + ", database " + db);

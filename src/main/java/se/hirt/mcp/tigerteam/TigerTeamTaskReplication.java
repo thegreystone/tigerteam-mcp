@@ -178,7 +178,7 @@ final class TigerTeamTaskReplication {
 		}
 	}
 
-	private static void feed(MessageDigest d, byte[] part) {
+	static void feed(MessageDigest d, byte[] part) {
 		int size = part.length;
 		for (int shift = 24; shift >= 0; shift -= 8)
 			d.update((byte) (size >>> shift));

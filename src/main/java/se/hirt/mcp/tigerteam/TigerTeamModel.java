@@ -740,8 +740,8 @@ public final class TigerTeamModel {
 	@RegisterForReflection
 	public record ReplicationMetrics(long stateVersion, boolean replicaFresh, long full, long unchanged, long delta,
 			long shared, long sibling, long bytesReceived, String lastFallbackReason, String lastSyncAt,
-			long snapshotExports, long snapshotBytesSent, long longestHeartbeatMs, long heartbeatErrors,
-			String lastError, String lastErrorAt) {
+			long snapshotExports, long snapshotBytesSent, long deltaBytesSent, long longestHeartbeatMs,
+			long heartbeatErrors, String lastError, String lastErrorAt) {
 	}
 
 	@RegisterForReflection
@@ -841,6 +841,33 @@ public final class TigerTeamModel {
 			taskEpoch = taskEpoch == null ? 0L : taskEpoch;
 			taskRevision = taskRevision == null ? 0L : taskRevision;
 			taskDigest = taskDigest == null ? "" : taskDigest;
+		}
+	}
+
+	@RegisterForReflection
+	public record DeletedDocument(String channel, String name) {
+	}
+
+	/**
+	 * A delta carries complete small tables but only a suffix of events and affected document
+	 * histories.
+	 */
+	@RegisterForReflection
+	public record ClusterDelta(String hubNodeId, long hubEpoch, long globalLastSeq, String clusterId,
+			String hubStorageInstanceId, List<ReplicatedChannelDump> channels, List<ChannelMember> members,
+			Map<String, String> memberTokenHashes, List<ReplicatedDocumentDump> documents, List<ChannelEvent> events,
+			List<ClusterVoter> voters, List<ProcessedRequestRecord> processedRequests, int protocolVersion,
+			int minProtocolVersion, List<ChannelLock> locks, List<TaskRow> tasks, List<TaskRow> taskCounters,
+			List<TaskRow> taskRequests, String tasksState, Long taskEpoch, Long taskRevision, String taskDigest,
+			String taskHistoryId, List<TaskAncestor> taskAncestors, long stateVersion, String taskError,
+			List<ReplicatedReservedMember> reservedMembers, long sinceVersion, long sinceSeq, boolean tasksUnchanged,
+			List<DeletedDocument> deletedDocuments, String replicaDigest) {
+		// Reuse the snapshot row installers and task policy. This is never a full snapshot.
+		ClusterSnapshot rows() {
+			return new ClusterSnapshot(hubNodeId, hubEpoch, globalLastSeq, "", clusterId, hubStorageInstanceId,
+					channels, members, memberTokenHashes, documents, events, voters, processedRequests, protocolVersion,
+					minProtocolVersion, locks, tasks, taskCounters, taskRequests, tasksState, taskEpoch, taskRevision,
+					taskDigest, taskHistoryId, taskAncestors, stateVersion, taskError, reservedMembers);
 		}
 	}
 

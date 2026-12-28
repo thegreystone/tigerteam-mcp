@@ -54,6 +54,9 @@ final class SnapshotPublisher implements AutoCloseable {
 				return t;
 			});
 	final AtomicLong exports = new AtomicLong(), bytesSent = new AtomicLong();
+	private final java.util.concurrent.ExecutorService deltas = Executors
+			.newSingleThreadExecutor(Thread.ofPlatform().name("tigerteam-delta").daemon().factory());
+	final AtomicLong deltaBytesSent = new AtomicLong();
 	private Cached current;
 
 	record Payload(long version, byte[] bytes, boolean gzip) {
@@ -131,6 +134,25 @@ final class SnapshotPublisher implements AutoCloseable {
 		}, executor);
 	}
 
+	CompletableFuture<Payload> delta(boolean gzip, ObjectMapper mapper, Supplier<Object> source) {
+		return CompletableFuture.supplyAsync(() -> {
+			Object answer = source.get();
+			byte[] bytes = mapper.writeValueAsBytes(answer);
+			long version = answer instanceof TigerTeamModel.ClusterDelta d ? d.stateVersion() : -1;
+			if (bytes.length > ReplicaDelta.MAX_BYTES) {
+				bytes = mapper.writeValueAsBytes(java.util.Map.of("full", true, "reason", "content limit"));
+				version = -1;
+			}
+			try {
+				if (gzip && bytes.length > 1024)
+					return new Payload(version, compress(bytes), true);
+				return new Payload(version, bytes, false);
+			} catch (IOException e) {
+				throw new java.io.UncheckedIOException(e);
+			}
+		}, deltas);
+	}
+
 	static byte[] compress(byte[] bytes) throws IOException {
 		var result = new ByteArrayOutputStream();
 		try (var zip = new SnapshotGzip(result)) {
@@ -204,5 +226,6 @@ final class SnapshotPublisher implements AutoCloseable {
 	@Override
 	public void close() {
 		executor.shutdownNow();
+		deltas.shutdownNow();
 	}
 }

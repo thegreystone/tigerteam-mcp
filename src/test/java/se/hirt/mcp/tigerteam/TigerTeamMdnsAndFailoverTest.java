@@ -2466,6 +2466,64 @@ class TigerTeamMdnsAndFailoverTest {
 		return count;
 	}
 
+	private long deltaCopies(TestClusterNode ... nodes) {
+		long count = 0;
+		for (var node : nodes)
+			count += node.nodeCluster.getLocalClusterStatus().replication().delta();
+		return count;
+	}
+
+	@Test
+	void revisionConflictAndGapRecoverInTheSameHubTerm(
+		@org.junit.jupiter.api.io.TempDir
+		Path dir) throws Exception {
+		String secret = "delta-repair-cluster";
+		try (var hub = startTestClusterNode(dir.resolve("hub"), null, secret, false, 0, 6)) {
+			hub.nodeStore.createChannel("repair", "", "operator", "plan");
+			hub.nodeStore.writeDocument("repair", "doc.md", "operator", "initial", 0L, "seed", null, null, Map.of());
+			var epoch = hub.nodeCluster.currentHealth().epoch();
+			try (var spoke = startTestClusterNode(dir.resolve("spoke"), hub.baseUrl, secret, false, 0, 0)) {
+				// Confirm the initial registration has finished and the service uses deltas.
+				hub.nodeStore.postMessage("repair", "operator", "CHAT", null, "warmup", List.of());
+				awaitConditionMs(8000,
+						() -> deltaCopies(spoke) > 0 && spoke.nodeStore.stateVersion() == hub.nodeStore.stateVersion());
+				long before = fullCopies(spoke);
+				try (var db = spoke.nodeStore.openConnection(); var st = db.createStatement()) {
+					assertEquals(1, st.executeUpdate(
+							"""
+									INSERT INTO document_revisions(channel,doc_name,version,content,size_bytes,sha256,updated_by,summary,updated_at)
+									SELECT channel,doc_name,2,content,size_bytes,sha256,updated_by,summary,updated_at
+									FROM document_revisions WHERE channel='repair' AND doc_name='doc.md' AND version=1
+									"""));
+				}
+				hub.nodeStore.writeDocument("repair", "doc.md", "operator", "repaired", 1L, "next", null, null,
+						Map.of());
+				awaitConditionMs(8000, () -> fullCopies(spoke) > before
+						&& spoke.nodeStore.stateVersion() == hub.nodeStore.stateVersion());
+				var reason = spoke.nodeCluster.getLocalClusterStatus().replication().lastFallbackReason();
+				assertTrue(reason.contains("SQLiteException"), reason);
+				assertEquals("repaired", spoke.nodeStore.readDocument("repair", "doc.md", "operator", 2L).content());
+				// A second inconsistent answer (this time a channel gap) must trip the circuit.
+				try (var db = spoke.nodeStore.openConnection(); var st = db.createStatement()) {
+					assertEquals(1, st.executeUpdate("""
+							UPDATE channel_events SET channel_seq=channel_seq+10 WHERE seq=(
+							SELECT MAX(seq) FROM channel_events WHERE channel='repair')
+							"""));
+				}
+				hub.nodeStore.postMessage("repair", "operator", "CHAT", null, "gap", List.of());
+				awaitConditionMs(8000, () -> fullCopies(spoke) >= before + 2
+						&& spoke.nodeStore.stateVersion() == hub.nodeStore.stateVersion());
+				hub.nodeStore.postMessage("repair", "operator", "CHAT", null, "after gap", List.of());
+				awaitConditionMs(8000, () -> fullCopies(spoke) >= before + 3
+						&& spoke.nodeStore.stateVersion() == hub.nodeStore.stateVersion());
+				assertEquals("two inconsistent deltas",
+						spoke.nodeCluster.getLocalClusterStatus().replication().lastFallbackReason());
+				assertEquals(epoch, hub.nodeCluster.currentHealth().epoch());
+				assertTrue(spoke.nodeStore.replicaHead().fresh(epoch));
+			}
+		}
+	}
+
 	@Test
 	void quietRepairAndSharedSpokes(
 		@org.junit.jupiter.api.io.TempDir
@@ -2486,11 +2544,14 @@ class TigerTeamMdnsAndFailoverTest {
 				awaitConditionMs(6000, () -> one.nodeStore.stateVersion() == hub.nodeStore.stateVersion());
 				Thread.sleep(1500);
 				long copies = fullCopies(one, two, three);
+				long deltas = deltaCopies(one, two, three);
 				hub.nodeStore.renewLock("repair", "alice", "build", 800, System.currentTimeMillis());
 				awaitConditionMs(6000, () -> one.nodeStore.stateVersion() == hub.nodeStore.stateVersion());
 				assertEquals(800L, one.nodeStore.listLocks("repair", null, null, System.currentTimeMillis()).getFirst()
 						.ttlSeconds());
-				assertEquals(copies + 1, fullCopies(one, two, three));
+				awaitConditionMs(3000, () -> deltaCopies(one, two, three) == deltas + 1);
+				assertEquals(copies, fullCopies(one, two, three));
+				assertEquals(0, deltaCopies(local));
 				// Alice's lease lapses about now. That changes the state without an event, so let it pass first.
 				awaitConditionMs(9000,
 						() -> hub.nodeStore.getChannelState("repair", null, 0).members().getFirst()

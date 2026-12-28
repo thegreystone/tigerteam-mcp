@@ -277,7 +277,8 @@ class TwoProcessReplicationAndFailoverIT {
 			HttpResponse<String> firstDedupResp = signedLoopbackPost(hubLoopbackUrl, "/api/cluster/rpc",
 					dedupRpcPayload);
 			assertEquals(200, firstDedupResp.statusCode());
-			long finalAckedSeq = mapper.readTree(firstDedupResp.body()).path("result").path("seq").asLong();
+			var acknowledged = mapper.readTree(firstDedupResp.body()).path("result");
+			long finalAckedSeq = acknowledged.path("seq").asLong();
 			assertTrue(finalAckedSeq >= 4L);
 
 			// Repeating same requestId on original Hub returns identical seq
@@ -294,6 +295,14 @@ class TwoProcessReplicationAndFailoverIT {
 				return (hA.path("globalLastSeq").asLong() >= finalAckedSeq
 						&& hB.path("globalLastSeq").asLong() >= finalAckedSeq) ? Boolean.TRUE : null;
 			});
+			// Both remote databases must actually take a delta. A snapshot-only fallback
+			// would also reach this sequence, masking a broken signed query or codec.
+			for (String url : List.of(spokeALoopbackUrl, spokeBLoopbackUrl)) {
+				awaitCondition("Signed delta applied by " + url, Duration.ofSeconds(8), () -> {
+					var metrics = signedLoopbackGetJson(url, "/api/cluster/status").path("replication");
+					return metrics.path("delta").asLong() > 0 ? Boolean.TRUE : null;
+				});
+			}
 
 			// A Spoke reports the GUIDs the Hub holds: for the join made at the Hub and for its own.
 			JsonNode agentsOnSpokeBeforeFailover = callMcpTool(spokeBLoopbackUrl, guidSessionOnSpoke, 3, "listAgents",
@@ -356,7 +365,28 @@ class TwoProcessReplicationAndFailoverIT {
 			Path promotedDataDir = "HUB".equals(failoverRoles[0]) ? spokeADataDir : spokeBDataDir;
 			JsonNode promotedHealth = signedLoopbackGetJson(promotedLoopbackUrl, "/api/cluster/health");
 			assertTrue(promotedHealth.get("epoch").asLong() >= 2L);
-			assertEquals(finalAckedSeq, promotedHealth.get("globalLastSeq").asLong());
+			// A lease sweep can run between promotion and this read. Check the actual
+			// acknowledged event and account for every later position in the log.
+			long promotedSeq = promotedHealth.get("globalLastSeq").asLong();
+			assertTrue(promotedSeq >= finalAckedSeq);
+			var snapshot = signedLoopbackGetJson(promotedLoopbackUrl, "/api/cluster/snapshot");
+			long tail = finalAckedSeq - 1;
+			for (var event : snapshot.path("events")) {
+				long seq = event.path("seq").asLong();
+				if (seq < finalAckedSeq)
+					continue;
+				assertEquals(++tail, seq);
+				if (seq == finalAckedSeq) {
+					assertEquals(acknowledged, event);
+					continue;
+				}
+				String type = event.path("type").asString();
+				assertTrue("NODE_OFFLINE".equals(type) || "MEMBER_OFFLINE".equals(type),
+						"Unexpected event after the acknowledged message at " + seq + ": " + type);
+				assertEquals("heartbeat lease expired", event.path("details").path("reason").asString());
+			}
+			assertTrue(tail >= promotedSeq);
+			assertEquals(snapshot.path("globalLastSeq").asLong(), tail);
 
 			// 7. Replay identical requestId ('cross-failover-msg-req-001') on the NEW promoted Hub -> must NOT duplicate! (Codex Recheck P1 #2)
 			HttpResponse<String> replayAfterPromotion = signedLoopbackPost(promotedLoopbackUrl, "/api/cluster/rpc",
