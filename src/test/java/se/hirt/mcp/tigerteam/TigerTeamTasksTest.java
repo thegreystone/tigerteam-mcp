@@ -386,6 +386,142 @@ class TigerTeamTasksTest {
 		assertEquals(true, report("alice", current, 2, "DONE").get("accepted"));
 	}
 
+	private TigerTeamTasks.Task stored(String taskId) throws Exception {
+		try (var c = hub.openConnection()) {
+			return TigerTeamTaskReplication.rows(c, TigerTeamTaskReplication.TASKS, CH).stream()
+					.filter(r -> r.key().equals(taskId))
+					.map(r -> mapper.readValue(r.payload(), TigerTeamTasks.Task.class)).findFirst().orElseThrow();
+		}
+	}
+
+	private TigerTeamModel.TaskChange here() {
+		var head = hub.replicaHead();
+		return new TigerTeamModel.TaskChange(head.term(), head.taskStamp().taskRevision());
+	}
+
+	@Test
+	void lastChangeNamesOnlyWhatSomeoneDid() throws Exception {
+		String one = id(make("one", "assignee", "alice"));
+		var created = here();
+		assertNotNull(created.termId());
+		assertEquals(created, stored(one).lastChange);
+		String two = id(make("two", "assignee", "alice"));
+		String after = id(make("after", "dependsOn", List.of(one)));
+		var last = here();
+		assertEquals(created, stored(one).lastChange, "Another task does not touch this one");
+
+		var order = obj("taskHistoryId", details(one).get("taskHistoryId"), "assignee", "alice", "seen",
+				List.of(one, two), "wanted", List.of(two, one));
+		call("lead", "reorderTasks", order);
+		var reordered = here();
+		for (String id : List.of(one, two))
+			assertEquals(reordered, stored(id).queueChange);
+		assertEquals(created, stored(one).lastChange, "Only the queue changed");
+		assertNull(stored(after).queueChange);
+
+		// Stall flags belong to the server.
+		sweep(System.currentTimeMillis() + 610000);
+		assertFalse(stored(two).flags.isEmpty());
+		assertEquals(created, stored(one).lastChange);
+
+		report("alice", claim("alice", two), 1, "DONE");
+		var claim = claim("alice", one);
+		assertEquals(here(), stored(one).lastChange);
+		long events = hub.globalLastEventSeq();
+		report("alice", claim, 1, "IN_PROGRESS", "requestId", "quiet");
+		assertEquals(events, hub.globalLastEventSeq());
+		var quiet = here();
+		assertEquals(quiet, stored(one).lastChange);
+		assertEquals(1, hub.replicaHead().quietProgress());
+		assertEquals(true, report("alice", claim, 1, "IN_PROGRESS", "requestId", "quiet").get("replayed"));
+		assertEquals(true, report("alice", claim, 1, "IN_PROGRESS").get("conflict"));
+		assertEquals(1, hub.replicaHead().quietProgress(), "Neither a replay nor a refused report counts");
+		assertEquals(quiet, stored(one).lastChange);
+
+		// A dependent becomes ready because of the other task. That is the server's doing as well.
+		report("alice", claim, 2, "DONE");
+		assertEquals("READY", stored(after).status);
+		assertEquals(last, stored(after).lastChange);
+		var notice = hub.exportClusterSnapshot("hub", 5L).events().stream()
+				.filter(e -> after.equals(e.targetId()) && "DEPENDENCIES_CHANGED".equals(e.details().get("action")))
+				.toList();
+		assertEquals(1, notice.size());
+		assertEquals(true, notice.getFirst().housekeeping());
+		assertEquals(0, hub.exportClusterSnapshot("hub", 5L).events().stream()
+				.filter(e -> "DONE".equals(e.details().get("action")) && e.housekeeping() != null).count());
+
+		// The mark leaves with the task, because its place in the new queue is its own change.
+		String moved = id(make("moved", "assignee", "alice"));
+		String stays = id(make("stays", "assignee", "alice"));
+		order.putAll(obj("seen", List.of(moved, stays), "wanted", List.of(stays, moved)));
+		order.remove("requestId");
+		call("lead", "reorderTasks", order);
+		var current = details(moved);
+		call("lead", "transferTask", obj("taskId", moved, "taskHistoryId", current.get("taskHistoryId"),
+				"expectedRevision", task(current).get("revision"), "assignee", "", "reason", "switch"));
+		assertNull(stored(moved).queueChange);
+		assertEquals(here(), stored(moved).lastChange);
+		assertNotNull(stored(stays).queueChange);
+	}
+
+	@Test
+	void aNewTaskHistoryWithoutWorkNeedsNoCopyButUnsavedProgressDoes() throws Exception {
+		String one = id(make("one", "assignee", "alice"));
+		var claim = claim("alice", one);
+		var peer = newIsolatedStore(root.resolve("peer"));
+		assertTrue(peer.importClusterSnapshot(hub.exportClusterSnapshot("hub", 5L)));
+		for (int round = 1; round <= 2; round++) {
+			// Both sides promote and establish their tasks, which starts a separate task history each time.
+			long epoch = 5L + 2 * round;
+			peer.recordLocalHubLeadership(peer.allocateNextHubEpoch(epoch));
+			peer.upsertClusterVoter(peer.storageInstanceId(), "peer", "http://127.0.0.1:12");
+			peer.taskHub().promote(epoch, Map.of(hub.storageInstanceId(), hub.taskHub().stamp()));
+			assertTrue(peer.taskHub().established(), peer.taskHub().issue());
+			if (round == 2)
+				assertEquals(true, report("alice", claim, 1, "IN_PROGRESS").get("accepted"));
+			hub.taskHub().stop();
+			assertTrue(hub.importClusterSnapshot(peer.exportClusterSnapshot("peer", epoch)));
+			assertEquals(peer.taskHub().stamp(), hub.taskHub().stamp());
+			assertFalse(Files.exists(hub.dataDirPath().resolve("task-backups")), "One copy serves events and tasks");
+			assertEquals(round == 2, Files.exists(hub.dataDirPath().resolve("isolated-backups")));
+			if (round == 1) {
+				// Hand over again, so that the second round starts from equal contents.
+				hub.recordLocalHubLeadership(hub.allocateNextHubEpoch(epoch + 1));
+				hub.taskHub().promote(epoch + 1, Map.of(peer.storageInstanceId(), peer.taskHub().stamp()));
+				assertTrue(hub.taskHub().established(), hub.taskHub().issue());
+				peer.taskHub().stop();
+				assertTrue(peer.importClusterSnapshot(hub.exportClusterSnapshot("hub", epoch + 1)));
+				claim = claim("alice", one);
+				assertTrue(peer.importClusterSnapshot(hub.exportClusterSnapshot("hub", epoch + 1)));
+			}
+		}
+	}
+
+	@Test
+	void tasksKeptFromAnOlderVersionAreStillSavedOnceTermsArrive() throws Exception {
+		make("only here");
+		var peer = newIsolatedStore(root.resolve("peer"));
+		peer.importClusterSnapshot(hub.exportClusterSnapshot("hub", 5L));
+		make("second");
+		// This store last ran a version without terms, so nobody can tell what its tasks belong to.
+		try (var c = hub.openConnection(); var st = c.createStatement()) {
+			st.executeUpdate("DELETE FROM cluster_terms");
+		}
+		peer.recordLocalHubLeadership(peer.allocateNextHubEpoch(6));
+		peer.taskHub().promote(6L, Map.of());
+		assertFalse(peer.taskHub().established());
+		hub.taskHub().stop();
+		assertTrue(hub.importClusterSnapshot(peer.exportClusterSnapshot("peer", 6L)));
+		assertNull(hub.replicaHead().term(), "The tasks that stayed do not belong to the Hub's terms");
+		peer.taskHub().reported(hub.storageInstanceId(), new TigerTeamModel.TaskStamp(0L, 0L, ""));
+		assertTrue(peer.taskHub().established(), peer.taskHub().issue());
+		assertTrue(hub.importClusterSnapshot(peer.exportClusterSnapshot("peer", 6L)));
+		assertEquals(peer.replicaHead().term(), hub.replicaHead().term());
+		try (var files = Files.list(hub.dataDirPath().resolve("task-backups"))) {
+			assertEquals(1, files.filter(p -> p.toString().endsWith(".db")).count());
+		}
+	}
+
 	@Test
 	void waitingFlagAloneDoesNotInvalidateTheSnapshot() {
 		long now = System.currentTimeMillis();

@@ -28,11 +28,13 @@
  */
 package se.hirt.mcp.tigerteam;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
 import io.quarkus.runtime.annotations.RegisterForReflection;
 import se.hirt.mcp.tigerteam.TigerTeamModel.AgentPresence;
 import se.hirt.mcp.tigerteam.TigerTeamModel.ChannelMember;
 import se.hirt.mcp.tigerteam.TigerTeamModel.ChannelRole;
 import se.hirt.mcp.tigerteam.TigerTeamModel.EventType;
+import se.hirt.mcp.tigerteam.TigerTeamModel.TaskChange;
 import se.hirt.mcp.tigerteam.TigerTeamModel.TaskRow;
 import se.hirt.mcp.tigerteam.TigerTeamStore.StoreMutation;
 import tools.jackson.core.type.TypeReference;
@@ -106,6 +108,9 @@ final class TigerTeamTasks {
 		public List<Map<String, Object>> progress = new ArrayList<>(), history = new ArrayList<>();
 		public Map<String, Long> flags = new TreeMap<>();
 		public Set<String> notified = new TreeSet<>();
+		// Absent if a version without terms wrote the task last. The order of a queue is stored on its tasks.
+		@JsonInclude(JsonInclude.Include.NON_NULL)
+		public TaskChange lastChange, queueChange;
 
 		boolean closed() {
 			return CLOSED.contains(status);
@@ -147,6 +152,9 @@ final class TigerTeamTasks {
 	private final Map<String, String> original = new HashMap<>();
 	private final Set<String> dirty = new LinkedHashSet<>();
 	private final Set<String> quietReasons = new LinkedHashSet<>();
+	private final Set<String> touched = new HashSet<>(), reordered = new HashSet<>();
+	// Set while the server follows up on its own. That is neither a change of the task nor anyone's event.
+	private boolean automatic;
 	private String operatorAuth;
 
 	void setOperatorAuth(String method) {
@@ -290,8 +298,10 @@ final class TigerTeamTasks {
 	}
 
 	private void place(Task t, String queue, boolean first) {
-		if (!t.assignee.equals(queue))
+		if (!t.assignee.equals(queue)) {
 			resetAssignment(t);
+			t.queueChange = null;
+		}
 		t.assignee = queue;
 		var positions = queue(queue).stream().filter(other -> t != other).mapToLong(other -> other.position);
 		t.position = first ? positions.min().orElse(0) - 1 : positions.max().orElse(0) + 1;
@@ -609,6 +619,12 @@ final class TigerTeamTasks {
 	}
 
 	private void changed(Task t) {
+		if (!automatic)
+			touched.add(t.taskId);
+		revised(t);
+	}
+
+	private void revised(Task t) {
 		if (dirty.add(t.taskId)) {
 			t.revision++;
 			t.updatedAt = iso;
@@ -625,7 +641,8 @@ final class TigerTeamTasks {
 		var targetTask = tasks.get(target);
 		if (targetTask != null)
 			details.put("taskStatus", targetTask.status);
-		var ev = store.insertEvent(c, channel, EventType.MESSAGE_POSTED, actor, target, body, details, mentions, iso);
+		var ev = store.insertEvent(c, channel, EventType.MESSAGE_POSTED, actor, target, body, details, mentions, iso,
+				automatic);
 		emitted.add(new StoreMutation(ev, false, null));
 	}
 
@@ -962,7 +979,9 @@ final class TigerTeamTasks {
 					List.of(), iso);
 			emitted.add(new StoreMutation(e, false, null));
 		}
-		if (!quiet)
+		if (quiet)
+			ClusterHistory.quietReport(c);
+		else
 			announce(t, outcome, ROLE);
 		out.put("accepted", true);
 	}
@@ -981,7 +1000,8 @@ final class TigerTeamTasks {
 		for (String uuid : wanted) {
 			Task t = tasks.get(uuid);
 			t.position = ++position;
-			changed(t);
+			revised(t);
+			reordered.add(uuid);
 		}
 		String target = wanted.isEmpty() ? "" : wanted.getFirst();
 		event("REORDERED", target, "Task queue reordered", List.of());
@@ -998,6 +1018,15 @@ final class TigerTeamTasks {
 	void reconcile() throws SQLException {
 		if (tasks.isEmpty())
 			return;
+		automatic = true;
+		try {
+			settle();
+		} finally {
+			automatic = false;
+		}
+	}
+
+	private void settle() throws SQLException {
 		for (Task t : tasks.values())
 			if (!t.held() && !t.closed() && !t.status.equals("PROPOSED")) {
 				String before = t.status, reason = t.reason;
@@ -1116,7 +1145,12 @@ final class TigerTeamTasks {
 				dirty.remove(t.taskId);
 			}
 		}
+		var change = touched.isEmpty() && reordered.isEmpty() ? null : ClusterHistory.change(c);
 		for (String id : dirty) {
+			if (touched.contains(id))
+				tasks.get(id).lastChange = change;
+			if (reordered.contains(id))
+				tasks.get(id).queueChange = change;
 			String json = mapper.writeValueAsString(tasks.get(id));
 			if (!json.equals(original.get(id)))
 				TigerTeamTaskReplication.put(c, TASKS, new TaskRow(channel, id, json));

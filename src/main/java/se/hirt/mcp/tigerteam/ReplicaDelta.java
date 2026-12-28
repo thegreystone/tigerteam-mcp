@@ -52,10 +52,14 @@ final class ReplicaDelta {
 	}
 
 	enum Outcome {
-		APPLIED, ALREADY_CURRENT, RETRY, RETRY_TASKS, FULL, GAP, DIGEST_MISMATCH
+		APPLIED, ALREADY_CURRENT, RETRY, RETRY_TASKS, FULL, GAP, DIGEST_MISMATCH, LOCAL_HUB
 	}
 
-	record Request(long version, long seq, long epoch, String history, Long revision, String digest) {
+	record Request(long version, long seq, long epoch, String history, Long revision, String digest, String term) {
+		Request(long version, long seq, long epoch, String history, Long revision, String digest) {
+			this(version, seq, epoch, history, revision, digest, null);
+		}
+
 		Request {
 			if (version < 0 || seq < 0 || epoch <= 0 || revision != null && revision < 0)
 				throw new IllegalArgumentException("Invalid delta position");
@@ -68,24 +72,58 @@ final class ReplicaDelta {
 			var r = query.apply("taskRevision");
 			return new Request(Long.parseLong(query.apply("sinceVersion")), Long.parseLong(query.apply("sinceSeq")),
 					Long.parseLong(query.apply("sinceEpoch")), query.apply("taskHistory"),
-					r == null ? null : Long.valueOf(r), query.apply("taskDigest"));
+					r == null ? null : Long.valueOf(r), query.apply("taskDigest"), query.apply("term"));
 		}
 
 		static Request from(TigerTeamStore.ReplicaHead h, boolean stamp) {
 			return new Request(h.version(), h.seq(), h.epoch(), stamp ? h.taskHistory() : null,
-					stamp ? h.taskStamp().taskRevision() : null, stamp ? h.taskStamp().taskDigest() : null);
+					stamp ? h.taskStamp().taskRevision() : null, stamp ? h.taskStamp().taskDigest() : null, h.term());
 		}
 
 		String path() {
 			String path = PATH + "?sinceVersion=" + version + "&sinceSeq=" + seq + "&sinceEpoch=" + epoch;
+			if (term != null)
+				path += "&term=" + URLEncoder.encode(term, StandardCharsets.UTF_8);
 			return revision == null ? path : path + "&taskHistory=" + URLEncoder.encode(history, StandardCharsets.UTF_8)
 					+ "&taskRevision=" + revision + "&taskDigest=" + URLEncoder.encode(digest, StandardCharsets.UTF_8);
+		}
+
+		/**
+		 * Two Hubs can reach the same epoch. A delta on top of the other one's rows would mix them.
+		 */
+		boolean otherTerm(TigerTeamStore.ReplicaHead head) {
+			return term != null && head.term() != null && !term.equals(head.term());
+		}
+
+		/**
+		 * Whether the Hub's "unchanged" still applies to the local rows. Another process may have
+		 * replaced them with those of a different Hub while the answer was on its way.
+		 */
+		boolean confirms(TigerTeamStore.ReplicaHead head, String storageId) {
+			return head.fresh(epoch) && head.from(storageId, epoch) && head.version() >= version
+					&& Objects.equals(term, head.term());
 		}
 
 		boolean matches(TigerTeamStore.ReplicaHead head) {
 			return revision != null && Objects.equals(history, head.taskHistory())
 					&& revision.equals(head.taskStamp().taskRevision()) && digest.equals(head.taskStamp().taskDigest());
 		}
+	}
+
+	/**
+	 * The database was in use. That says nothing about the delta, so the same one can be tried
+	 * again.
+	 */
+	static boolean busy(Throwable failure) {
+		for (Throwable t = failure; t != null; t = t.getCause())
+			if (t instanceof SQLException sql) {
+				// The low byte is the primary code of an extended one such as SQLITE_BUSY_SNAPSHOT.
+				int code = sql.getErrorCode() & 0xff;
+				if (code == org.sqlite.SQLiteErrorCode.SQLITE_BUSY.code
+						|| code == org.sqlite.SQLiteErrorCode.SQLITE_LOCKED.code)
+					return true;
+			}
+		return false;
 	}
 
 	// A zero floor replaces the whole history (including delete/recreate).

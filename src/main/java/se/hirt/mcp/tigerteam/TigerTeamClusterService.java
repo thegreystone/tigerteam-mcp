@@ -346,6 +346,8 @@ public class TigerTeamClusterService {
 
 	private volatile boolean replicaFresh, sharedStorageWithHub, streamConnected;
 	private volatile String leaderStorage = "";
+	// The leader whose own rows this process has held since it attached.
+	private volatile ReplicaSync.Leader provenLeader;
 	private volatile String leaderCluster = "";
 	private volatile TigerTeamStore.ReplicaHead heartbeatHead;
 	private final ReplicaDelta.Fallback deltaFallback = new ReplicaDelta.Fallback();
@@ -2377,11 +2379,57 @@ public class TigerTeamClusterService {
 		return !isOwnLocalUrl(stripTrailingSlash(rawUrl.trim()));
 	}
 
+	/**
+	 * Whether any process serves as Hub from this directory or is just being elected. A promotion
+	 * takes this lock before its first write. A caller that holds the SQLite writer lock therefore
+	 * finishes before a promotion that it does not see here yet.
+	 */
+	static boolean localHubActive(Path dataDir) {
+		Path path = dataDir.resolve("hub.lock").toAbsolutePath().normalize();
+		synchronized (JVM_HUB_LOCK_OWNERS) {
+			// On POSIX, closing a second descriptor would release the lock of a Hub in this JVM.
+			if (JVM_HUB_LOCK_OWNERS.putIfAbsent(path, "probe") != null)
+				return true;
+			try {
+				if (!Files.exists(path))
+					return false;
+				// Shared, so that two processes asking at once do not take each other for a Hub.
+				try (var file = FileChannel.open(path, StandardOpenOption.READ);
+						var free = file.tryLock(0, Long.MAX_VALUE, true)) {
+					return free == null;
+				}
+			} catch (OverlappingFileLockException | IOException unknown) {
+				return true;
+			} finally {
+				JVM_HUB_LOCK_OWNERS.remove(path, "probe");
+			}
+		}
+	}
+
+	private IOException localHubOwnsRows() {
+		synchronized (electionLock) {
+			if (mode == ClusterMode.SPOKE)
+				verifiedReplicaReady = replicaFresh = false;
+		}
+		return new IOException("Another process serves as Hub from this data directory, so its data was not replaced. "
+				+ "Follow that Hub, or give this process a data directory of its own.");
+	}
+
 	private boolean holdsLocalHubFileLock() {
 		return hubFileLock != null && hubFileLock.isValid();
 	}
 
-	private boolean tryAcquireLocalHubFileLock() {
+	boolean tryAcquireLocalHubFileLock() {
+		// localHubActive holds the lock for an instant when it asks. Only a Hub holds it for longer.
+		for (int attempt = 0; attempt < 5; attempt++) {
+			if (tryAcquireLocalHubFileLockOnce())
+				return true;
+			java.util.concurrent.locks.LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(10));
+		}
+		return false;
+	}
+
+	private boolean tryAcquireLocalHubFileLockOnce() {
 		if (holdsLocalHubFileLock()) {
 			return true;
 		}
@@ -2794,6 +2842,14 @@ public class TigerTeamClusterService {
 
 		if (mode == ClusterMode.HUB) {
 			var head = store.replicaHead();
+			if (store.holdsForeignRows(head)) {
+				// Recording the promotion failed, and the store refuses changes until it succeeds. Nobody can
+				// import while this process holds hub.lock.
+				synchronized (electionLock) {
+					if (mode == ClusterMode.HUB && holdsLocalHubFileLock())
+						store.recordLocalHubLeadership(epoch);
+				}
+			}
 			NodeHeartbeatRequest hb = new NodeHeartbeatRequest(nodeId, ClusterMode.HUB, epoch, localBaseUrl,
 					PlatformInfo.localOs(), PlatformInfo.localArch(), active, disconnected, store.storageInstanceId(),
 					advertisedClusterUrl(), localServerVersion(), localProtocolVersion, head.clusterId(),
@@ -3945,6 +4001,10 @@ public class TigerTeamClusterService {
 				&& leader.epoch() == activeHubEpoch && leader.node().equals(activeHubNodeId);
 	}
 
+	private boolean fresh(TigerTeamStore.ReplicaHead head, ReplicaSync.Leader leader) {
+		return head.fresh(leader.epoch()) && head.from(leaderStorage, leader.epoch());
+	}
+
 	// This runs even when EventHub has no sessions or subscribers.
 	private boolean inspectReplica(ReplicaSync.Leader leader) {
 		if (!current(leader) || sharedStorageWithHub)
@@ -3954,7 +4014,7 @@ public class TigerTeamClusterService {
 			if (!current(leader))
 				return false;
 			heartbeatHead = head;
-			if (!head.fresh(leader.epoch())) {
+			if (!fresh(head, leader)) {
 				if (replicaFresh && head.stale() && warnedEpoch != leader.epoch()) {
 					warnedEpoch = leader.epoch();
 					LOG.warn(
@@ -4007,6 +4067,9 @@ public class TigerTeamClusterService {
 			var head = store.replicaHead();
 			if (covered(head, demand, floor) && !demand.maintenance())
 				return reuse(leader, head, !versioned, demand.unknown() > 0);
+			// The import checks this again under the writer lock. This only avoids a useless download.
+			if (localHubActive(store.dataDirPath()))
+				throw localHubOwnsRows();
 			var result = ReplicaSync.withLock(store.dataDirPath(), path -> syncLocked(demand, floor, path));
 			if (result != null)
 				return result;
@@ -4041,7 +4104,7 @@ public class TigerTeamClusterService {
 	}
 
 	private boolean covered(TigerTeamStore.ReplicaHead head, ReplicaSync.Demand demand, long target) {
-		if (!head.fresh(demand.leader().epoch()) || head.tail() < demand.seq())
+		if (!fresh(head, demand.leader()) || head.tail() < demand.seq())
 			return false;
 		return target >= 0 ? head.version() >= target : demand.unknown() == 0 && demand.seq() >= 0;
 	}
@@ -4065,12 +4128,13 @@ public class TigerTeamClusterService {
 
 	private void acceptProof(ReplicaSync.Leader leader, TigerTeamStore.ReplicaHead head, boolean shared) {
 		heartbeatHead = head;
-		verifiedReplicaReady = shared || head.proven(leader.epoch());
+		verifiedReplicaReady = shared || head.proven(leader.epoch()) && head.from(leaderStorage, leader.epoch());
 		if (verifiedReplicaReady) {
 			verifiedLeaderNodeId = leader.node();
 			verifiedLocalSeq = head.tail();
+			provenLeader = leader;
 		}
-		replicaFresh = shared || head.fresh(leader.epoch());
+		replicaFresh = shared || fresh(head, leader);
 		if (head.epoch() == leader.epoch())
 			store.taskHub().adopt(head);
 	}
@@ -4080,15 +4144,25 @@ public class TigerTeamClusterService {
 		if (!current(leader))
 			throw new IOException("Hub changed");
 		var head = store.replicaHead();
-		boolean fresh = head.fresh(leader.epoch());
+		boolean fresh = fresh(head, leader);
+		if (!fresh)
+			// The periodic check does not run while a sync is pending or waits for its next try.
+			synchronized (electionLock) {
+				if (current(leader))
+					replicaFresh = false;
+			}
 		boolean covered = covered(head, demand, floor);
 		boolean maintenanceOnly = demand.maintenance() && demand.unknown() == 0 && demand.version() < 0
 				&& demand.seq() < 0;
-		boolean repair = head.epoch() == leader.epoch() && head.stale();
+		boolean sameEpoch = head.epoch() == leader.epoch();
+		boolean repair = sameEpoch && (head.stale() || head.source().isEmpty());
+		boolean otherHub = sameEpoch && !repair && !head.from(leaderStorage, leader.epoch());
 		long now = System.currentTimeMillis();
 		var attempts = ReplicaSync.Attempts.read(path);
 		boolean retry = false;
-		if (head.incomplete() && attempts.canBackup(now)) {
+		// Decide this once. The task backup below would otherwise use up the turn of the other Hub's rows.
+		boolean backupDue = attempts.canBackup(now);
+		if (head.incomplete() && backupDue) {
 			attempts = new ReplicaSync.Attempts(now, attempts.repair());
 			attempts.save(path);
 			retry = store.retryTaskBackup();
@@ -4102,9 +4176,20 @@ public class TigerTeamClusterService {
 				throw new IOException("Waiting for stale replica repair interval");
 			new ReplicaSync.Attempts(attempts.backup(), now).save(path);
 		}
-		var result = fetchReplica(leader, retry ? "task backup retry"
-				: repair ? "older writer"
-						: floor < 0 ? "unversioned Hub" : head.epoch() != leader.epoch() ? "new epoch" : "new version",
+		if (otherHub) {
+			// Another process on this file follows a different Hub of the same epoch. Without a pause, both
+			// would replace the rows, and perhaps copy the database, several times per second.
+			if (provenLeader == leader && !backupDue)
+				throw new IOException(
+						"Another process on this database follows a different Hub in epoch " + leader.epoch());
+			attempts = new ReplicaSync.Attempts(now, attempts.repair());
+			attempts.save(path);
+		}
+		var result = fetchReplica(leader,
+				retry ? "task backup retry"
+						: repair ? "older writer"
+								: otherHub ? "other Hub"
+										: floor < 0 ? "unversioned Hub" : sameEpoch ? "new version" : "new epoch",
 				!retry && !repair && floor >= 0);
 		if (!head.incomplete() && store.replicaHead().incomplete())
 			new ReplicaSync.Attempts(System.currentTimeMillis(), repair ? now : attempts.repair()).save(path);
@@ -4173,7 +4258,7 @@ public class TigerTeamClusterService {
 				reason = deltaFallback.disabled();
 				break;
 			}
-			if (!allowDelta || !head.fresh(leader.epoch()) || !head.clusterId().equals(leaderCluster))
+			if (!allowDelta || !fresh(head, leader) || !head.clusterId().equals(leaderCluster))
 				break;
 			var request = ReplicaDelta.Request.from(head, stamp);
 			Download<byte[]> download;
@@ -4212,7 +4297,7 @@ public class TigerTeamClusterService {
 				requireReplicaLeader(leader, json.path("hubNodeId").asString(""), json.path("hubEpoch").asLong(-1));
 				if (unchanged) {
 					head = store.replicaHead();
-					if (!head.fresh(leader.epoch()) || head.version() < request.version()
+					if (!request.confirms(head, leaderStorage)
 							|| json.path("stateVersion").asLong(-1) != request.version()) {
 						reason = "unverified unchanged";
 						break;
@@ -4233,6 +4318,8 @@ public class TigerTeamClusterService {
 					}
 					if (outcome == ReplicaDelta.Outcome.RETRY)
 						continue;
+					if (outcome == ReplicaDelta.Outcome.LOCAL_HUB)
+						throw localHubOwnsRows();
 					if (outcome != ReplicaDelta.Outcome.APPLIED && outcome != ReplicaDelta.Outcome.ALREADY_CURRENT) {
 						if (outcome == ReplicaDelta.Outcome.DIGEST_MISMATCH || outcome == ReplicaDelta.Outcome.GAP)
 							deltaFallback.mismatch();
@@ -4264,7 +4351,7 @@ public class TigerTeamClusterService {
 	}
 
 	private String failedDelta(ReplicaSync.Leader leader, Exception failure) throws Exception {
-		if (!current(leader) || Thread.currentThread().isInterrupted())
+		if (!current(leader) || Thread.currentThread().isInterrupted() || ReplicaDelta.busy(failure))
 			throw failure;
 		deltaFallback.mismatch();
 		return "delta " + failure.getClass().getSimpleName();
@@ -4281,6 +4368,10 @@ public class TigerTeamClusterService {
 			requireReplicaLeader(leader, snapshot.hubNodeId(), snapshot.hubEpoch());
 			String previous = store.clusterId();
 			var outcome = store.importClusterSnapshotWithOutcome(snapshot);
+			if (outcome == SnapshotImportOutcome.LOCAL_HUB)
+				throw localHubOwnsRows();
+			// The answer itself names its store. The announcement of this leader may have left it out.
+			leaderStorage = snapshot.hubStorageInstanceId() == null ? "" : snapshot.hubStorageInstanceId().trim();
 			head = store.replicaHead();
 			if (outcome == SnapshotImportOutcome.REJECTED_STALE) {
 				verifiedReplicaReady = replicaFresh = false;

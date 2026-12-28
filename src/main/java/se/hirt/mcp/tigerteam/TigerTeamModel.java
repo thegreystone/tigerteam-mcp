@@ -29,6 +29,7 @@
 package se.hirt.mcp.tigerteam;
 
 import com.fasterxml.jackson.annotation.JsonIgnore;
+import com.fasterxml.jackson.annotation.JsonInclude;
 import io.quarkus.runtime.annotations.RegisterForReflection;
 
 import java.util.List;
@@ -519,7 +520,13 @@ public final class TigerTeamModel {
 
 	@RegisterForReflection
 	public record ChannelEvent(long seq, String channel, EventType type, String actorId, String targetId,
-			String summary, Map<String, Object> details, List<String> mentions, String createdAt, Long channelSeq) {
+			String summary, Map<String, Object> details, List<String> mentions, String createdAt, Long channelSeq,
+			@JsonInclude(JsonInclude.Include.NON_NULL) Boolean housekeeping) {
+
+		public ChannelEvent(long seq, String channel, EventType type, String actorId, String targetId, String summary,
+				Map<String, Object> details, List<String> mentions, String createdAt, Long channelSeq) {
+			this(seq, channel, type, actorId, targetId, summary, details, mentions, createdAt, channelSeq, null);
+		}
 
 		public ChannelEvent(long seq, String channel, EventType type, String actorId, String targetId, String summary,
 				Map<String, Object> details, List<String> mentions, String createdAt) {
@@ -844,6 +851,27 @@ public final class TigerTeamModel {
 		}
 	}
 
+	/**
+	 * One Hub's turn as the only writer. The start values are the ends of the term before it.
+	 */
+	@RegisterForReflection
+	public record ClusterTerm(String termId, Long epoch, String hubStorageInstanceId, Long startAfterSeq,
+			Long startAfterProgressSeq, Long startAfterTaskRevision) {
+		public ClusterTerm {
+			termId = termId == null ? "" : termId;
+			epoch = epoch == null ? 0L : epoch;
+			hubStorageInstanceId = hubStorageInstanceId == null ? "" : hubStorageInstanceId;
+			startAfterSeq = startAfterSeq == null ? 0L : startAfterSeq;
+			startAfterProgressSeq = startAfterProgressSeq == null ? 0L : startAfterProgressSeq;
+			startAfterTaskRevision = startAfterTaskRevision == null ? 0L : startAfterTaskRevision;
+		}
+	}
+
+	/** Where someone last changed a task or reordered its queue. */
+	@RegisterForReflection
+	public record TaskChange(String termId, Long taskRevision) {
+	}
+
 	@RegisterForReflection
 	public record DeletedDocument(String channel, String name) {
 	}
@@ -861,13 +889,14 @@ public final class TigerTeamModel {
 			List<TaskRow> taskRequests, String tasksState, Long taskEpoch, Long taskRevision, String taskDigest,
 			String taskHistoryId, List<TaskAncestor> taskAncestors, long stateVersion, String taskError,
 			List<ReplicatedReservedMember> reservedMembers, long sinceVersion, long sinceSeq, boolean tasksUnchanged,
-			List<DeletedDocument> deletedDocuments, String replicaDigest) {
+			List<DeletedDocument> deletedDocuments, String replicaDigest, List<ClusterTerm> terms, Long quietProgress) {
 		// Reuse the snapshot row installers and task policy. This is never a full snapshot.
 		ClusterSnapshot rows() {
 			return new ClusterSnapshot(hubNodeId, hubEpoch, globalLastSeq, "", clusterId, hubStorageInstanceId,
 					channels, members, memberTokenHashes, documents, events, voters, processedRequests, protocolVersion,
 					minProtocolVersion, locks, tasks, taskCounters, taskRequests, tasksState, taskEpoch, taskRevision,
-					taskDigest, taskHistoryId, taskAncestors, stateVersion, taskError, reservedMembers);
+					taskDigest, taskHistoryId, taskAncestors, stateVersion, taskError, reservedMembers, terms,
+					quietProgress);
 		}
 	}
 
@@ -879,7 +908,22 @@ public final class TigerTeamModel {
 			int protocolVersion, int minProtocolVersion, List<ChannelLock> locks, List<TaskRow> tasks,
 			List<TaskRow> taskCounters, List<TaskRow> taskRequests, String tasksState, Long taskEpoch,
 			Long taskRevision, String taskDigest, String taskHistoryId, List<TaskAncestor> taskAncestors,
-			Long stateVersion, String taskError, List<ReplicatedReservedMember> reservedMembers) {
+			Long stateVersion, String taskError, List<ReplicatedReservedMember> reservedMembers,
+			List<ClusterTerm> terms, Long quietProgress) {
+		public ClusterSnapshot(String hubNodeId, long hubEpoch, long globalLastSeq, String hubDataDir, String clusterId,
+				String hubStorageInstanceId, List<ReplicatedChannelDump> channels, List<ChannelMember> members,
+				Map<String, String> memberTokenHashes, List<ReplicatedDocumentDump> documents,
+				List<ChannelEvent> events, List<ClusterVoter> voters, List<ProcessedRequestRecord> processedRequests,
+				int protocolVersion, int minProtocolVersion, List<ChannelLock> locks, List<TaskRow> tasks,
+				List<TaskRow> taskCounters, List<TaskRow> taskRequests, String tasksState, Long taskEpoch,
+				Long taskRevision, String taskDigest, String taskHistoryId, List<TaskAncestor> taskAncestors,
+				Long stateVersion, String taskError, List<ReplicatedReservedMember> reservedMembers) {
+			this(hubNodeId, hubEpoch, globalLastSeq, hubDataDir, clusterId, hubStorageInstanceId, channels, members,
+					memberTokenHashes, documents, events, voters, processedRequests, protocolVersion,
+					minProtocolVersion, locks, tasks, taskCounters, taskRequests, tasksState, taskEpoch, taskRevision,
+					taskDigest, taskHistoryId, taskAncestors, stateVersion, taskError, reservedMembers, null, null);
+		}
+
 		public ClusterSnapshot(String hubNodeId, long hubEpoch, long globalLastSeq, String hubDataDir, String clusterId,
 				String hubStorageInstanceId, List<ReplicatedChannelDump> channels, List<ChannelMember> members,
 				Map<String, String> memberTokenHashes, List<ReplicatedDocumentDump> documents,

@@ -2525,6 +2525,262 @@ class TigerTeamMdnsAndFailoverTest {
 	}
 
 	@Test
+	void anotherHubAtTheSamePositionNeedsItsOwnProof(
+		@org.junit.jupiter.api.io.TempDir
+		Path dir) throws Exception {
+		String secret = "same-position-cluster";
+		TigerTeamModel.ClusterSnapshot shared;
+		try (var seed = openStoreOnly(dir.resolve("seed"))) {
+			seed.nodeStore.recordLocalHubLeadership(seed.nodeStore.allocateNextHubEpoch(2));
+			seed.nodeStore.createChannel("twins", "", "operator", "plan");
+			shared = seed.nodeStore.exportClusterSnapshot("seed", 2);
+		}
+		for (String name : List.of("a", "b"))
+			try (var copy = openStoreOnly(dir.resolve(name))) {
+				assertTrue(copy.nodeStore.importClusterSnapshot(shared));
+			}
+		try (var a = startTestClusterNode(dir.resolve("a"), null, secret, false, 0, 6);
+				var b = startTestClusterNode(dir.resolve("b"), null, secret, false, 0, 6);
+				var spoke = startTestClusterNode(dir.resolve("spoke"), a.baseUrl, secret, false, 0, 0)) {
+			assertEquals(6, a.nodeCluster.currentHealth().epoch());
+			assertEquals(6, b.nodeCluster.currentHealth().epoch());
+			for (var hub : List.of(a, b))
+				hub.nodeStore.postMessage("twins", "operator", "CHAT", null, hub == a ? "from a" : "from b", List.of());
+			awaitConditionMs(8000, () -> sameEvents(spoke, a));
+			assertFalse(sameEvents(spoke, b));
+			assertEquals(a.nodeStore.globalLastEventSeq(), b.nodeStore.globalLastEventSeq());
+			// The Spoke's version covers that of the other Hub, so no number asks for a download.
+			try (var c = b.nodeStore.openConnection(); var st = c.createStatement()) {
+				st.executeUpdate("UPDATE cluster_meta SET state_version=1");
+			}
+			assertTrue(spoke.nodeStore.stateVersion() >= b.nodeStore.stateVersion());
+
+			spoke.nodeCluster.becomeSpoke(b.nodeCluster.nodeId(), b.baseUrl, 6, b.nodeStore.storageInstanceId());
+			awaitConditionMs(8000, () -> sameEvents(spoke, b));
+
+			// A sibling that still follows the first Hub installs its rows again. The periodic check must notice.
+			try (var c = a.nodeStore.openConnection(); var st = c.createStatement()) {
+				st.executeUpdate("UPDATE cluster_meta SET state_version=1000");
+			}
+			// Once proven, a process replaces such rows at most every 30 seconds. Let this one be due.
+			java.nio.file.Files.delete(dir.resolve("spoke").resolve("replica-sync.retry"));
+			long full = fullCopies(spoke);
+			var again = a.nodeStore.exportClusterSnapshot(a.nodeCluster.nodeId(), 6);
+			try (var sibling = openStoreOnly(dir.resolve("spoke"))) {
+				awaitConditionMs(8000, () -> {
+					try {
+						return sibling.nodeStore.importClusterSnapshot(again);
+					} catch (IllegalStateException writeDuringBackup) {
+						return false;
+					}
+				});
+			}
+			awaitConditionMs(12000, () -> fullCopies(spoke) > full && sameEvents(spoke, b));
+		}
+	}
+
+	@Test
+	void siblingsWithDifferentHubsDoNotReplaceTheRowsInALoop(
+		@org.junit.jupiter.api.io.TempDir
+		Path dir) throws Exception {
+		String secret = "sibling-loop-cluster";
+		TigerTeamModel.ClusterSnapshot shared;
+		try (var seed = openStoreOnly(dir.resolve("seed"))) {
+			seed.nodeStore.recordLocalHubLeadership(seed.nodeStore.allocateNextHubEpoch(2));
+			seed.nodeStore.createChannel("twins", "", "operator", "plan");
+			shared = seed.nodeStore.exportClusterSnapshot("seed", 2);
+		}
+		for (String name : List.of("a", "b"))
+			try (var copy = openStoreOnly(dir.resolve(name))) {
+				assertTrue(copy.nodeStore.importClusterSnapshot(shared));
+			}
+		try (var a = startTestClusterNode(dir.resolve("a"), null, secret, false, 0, 6);
+				var b = startTestClusterNode(dir.resolve("b"), null, secret, false, 0, 6);
+				var first = startTestClusterNode(dir.resolve("spoke"), a.baseUrl, secret, false, 0, 0);
+				var second = startTestClusterNode(dir.resolve("spoke"), a.baseUrl, secret, false, 0, 0)) {
+			for (var hub : List.of(a, b))
+				hub.nodeStore.postMessage("twins", "operator", "CHAT", null, hub == a ? "from a" : "from b", List.of());
+			awaitConditionMs(8000, () -> sameEvents(first, a));
+			long before = fullCopies(first, second);
+			second.nodeCluster.becomeSpoke(b.nodeCluster.nodeId(), b.baseUrl, 6, b.nodeStore.storageInstanceId());
+			assertTrue(sameEvents(second, b));
+			// This notice reaches the first process before its periodic check, which then waits for the next try.
+			a.nodeStore.postMessage("twins", "operator", "CHAT", null, "while the rows are those of b", List.of());
+			Thread.sleep(4000);
+			assertTrue(sameEvents(first, b));
+			assertEquals(before + 1, fullCopies(first, second));
+			assertFalse(first.nodeCluster.getLocalClusterStatus().replication().replicaFresh());
+			assertTrue(second.nodeCluster.getLocalClusterStatus().replication().replicaFresh());
+		}
+	}
+
+	@Test
+	void aServingHubKeepsItsRowsWhenASiblingFollowsAnotherHub(
+		@org.junit.jupiter.api.io.TempDir
+		Path dir) throws Exception {
+		String secret = "serving-hub-cluster";
+		TigerTeamModel.ClusterSnapshot shared;
+		try (var seed = openStoreOnly(dir.resolve("seed"))) {
+			seed.nodeStore.recordLocalHubLeadership(seed.nodeStore.allocateNextHubEpoch(2));
+			seed.nodeStore.createChannel("twins", "", "operator", "plan");
+			shared = seed.nodeStore.exportClusterSnapshot("seed", 2);
+		}
+		for (String name : List.of("a", "b"))
+			try (var copy = openStoreOnly(dir.resolve(name))) {
+				assertTrue(copy.nodeStore.importClusterSnapshot(shared));
+			}
+		try (var a = startTestClusterNode(dir.resolve("a"), null, secret, false, 0, 6);
+				var b = startTestClusterNode(dir.resolve("b"), null, secret, false, 0, 6);
+				var sibling = startTestClusterNode(dir.resolve("a"), a.baseUrl, secret, false, 0, 0)) {
+			for (var hub : List.of(a, b))
+				hub.nodeStore.postMessage("twins", "operator", "CHAT", null, hub == a ? "from a" : "from b", List.of());
+			b.nodeStore.postMessage("twins", "operator", "CHAT", null, "b is ahead", List.of());
+			awaitConditionMs(8000, () -> sibling.nodeCluster.getLocalClusterStatus().replication().replicaFresh());
+
+			sibling.nodeCluster.becomeSpoke(b.nodeCluster.nodeId(), b.baseUrl, 6, b.nodeStore.storageInstanceId());
+			b.nodeStore.postMessage("twins", "operator", "CHAT", null, "a notice for the sibling", List.of());
+			Thread.sleep(3000);
+			assertEquals(0, fullCopies(sibling));
+			assertFalse(sibling.nodeCluster.getLocalClusterStatus().replication().replicaFresh());
+			a.nodeStore.postMessage("twins", "operator", "CHAT", null, "a still serves", List.of());
+			var own = a.nodeStore.exportClusterSnapshot("a", 6);
+			assertEquals(a.nodeStore.storageInstanceId(), own.terms().getLast().hubStorageInstanceId());
+			assertEquals(List.of("from a", "a still serves"), own.events().stream()
+					.filter(e -> e.type() == EventType.MESSAGE_POSTED).map(e -> e.details().get("body")).toList());
+
+			// Once the Hub follows too, its messages are in a copy and both processes have the other rows.
+			a.nodeCluster.becomeSpoke(b.nodeCluster.nodeId(), b.baseUrl, 6, b.nodeStore.storageInstanceId());
+			awaitConditionMs(20000,
+					() -> sameEvents(a, b) && sibling.nodeCluster.getLocalClusterStatus().replication().replicaFresh());
+			List<Path> copies;
+			try (var files = java.nio.file.Files.list(dir.resolve("a").resolve("isolated-backups"))) {
+				copies = files.toList();
+			}
+			assertEquals(1, copies.size());
+			try (var db = java.sql.DriverManager.getConnection("jdbc:sqlite:" + copies.getFirst());
+					var rs = db.createStatement().executeQuery(
+							"SELECT count(*) FROM channel_events WHERE details_json LIKE '%from a%' OR details_json LIKE '%a still serves%'")) {
+				assertTrue(rs.next());
+				assertEquals(2, rs.getInt(1));
+			}
+		}
+	}
+
+	@Test
+	void aHubRecordsAPromotionThatFailedToSave(
+		@org.junit.jupiter.api.io.TempDir
+		Path dir) throws Exception {
+		try (var hub = startTestClusterNode(dir.resolve("hub"), null, "late-record", false, 0, 6)) {
+			hub.nodeStore.createChannel("late", "", "operator", "plan");
+			// The rows still carry the name of the Hub that this one followed.
+			try (var c = hub.nodeStore.openConnection(); var st = c.createStatement()) {
+				st.executeUpdate("DELETE FROM cluster_terms");
+				st.executeUpdate("UPDATE cluster_meta SET replica_source='5:other'");
+			}
+			hub.nodeCluster.sendOrRecordHeartbeat();
+			hub.nodeStore.postMessage("late", "operator", "CHAT", null, "hello", List.of());
+			assertTrue(hub.nodeStore.replicaHead().from(hub.nodeStore.storageInstanceId(), 6));
+			assertEquals(1, hub.nodeStore.exportClusterSnapshot("hub", 6).terms().size());
+		}
+	}
+
+	@Test
+	void aSpokeIsNotFreshWhileAHubServesFromItsDirectory(
+		@org.junit.jupiter.api.io.TempDir
+		Path dir) throws Exception {
+		try (var hub = startTestClusterNode(dir.resolve("hub"), null, "refused-spoke", false, 0, 6);
+				var spoke = startTestClusterNode(dir.resolve("spoke"), hub.baseUrl, "refused-spoke", false, 0, 0);
+				var file = java.nio.channels.FileChannel.open(dir.resolve("spoke").resolve("hub.lock"),
+						java.nio.file.StandardOpenOption.CREATE, java.nio.file.StandardOpenOption.WRITE)) {
+			hub.nodeStore.createChannel("refused", "", "operator", "plan");
+			awaitConditionMs(8000, () -> sameEvents(hub, spoke)
+					&& spoke.nodeCluster.getLocalClusterStatus().replication().replicaFresh());
+			try (var serving = file.lock()) {
+				assertTrue(serving.isValid());
+				hub.nodeStore.postMessage("refused", "operator", "CHAT", null, "hello", List.of());
+				awaitConditionMs(8000, () -> !spoke.nodeCluster.getLocalClusterStatus().replication().replicaFresh());
+				Thread.sleep(1500);
+				assertFalse(spoke.nodeCluster.getLocalClusterStatus().replication().replicaFresh());
+				assertFalse(sameEvents(hub, spoke));
+			}
+			awaitConditionMs(20000, () -> sameEvents(hub, spoke)
+					&& spoke.nodeCluster.getLocalClusterStatus().replication().replicaFresh());
+		}
+	}
+
+	@Test
+	void aPromotionOutlastsAQuestionAboutTheHubLock(
+		@org.junit.jupiter.api.io.TempDir
+		Path dir) throws Exception {
+		try (var hub = startTestClusterNode(dir.resolve("hub"), null, "hub-lock", false, 0, 6);
+				var spoke = startTestClusterNode(dir.resolve("spoke"), hub.baseUrl, "hub-lock", false, 0, 0);
+				var file = java.nio.channels.FileChannel.open(dir.resolve("spoke").resolve("hub.lock"),
+						java.nio.file.StandardOpenOption.CREATE, java.nio.file.StandardOpenOption.READ,
+						java.nio.file.StandardOpenOption.WRITE)) {
+			var asking = file.lock(0, Long.MAX_VALUE, true);
+			assertFalse(spoke.nodeCluster.tryAcquireLocalHubFileLock(), "It is held for too long to be a question");
+			var release = java.util.concurrent.CompletableFuture.runAsync(() -> {
+				try {
+					Thread.sleep(15);
+					asking.release();
+				} catch (Exception e) {
+					throw new AssertionError(e);
+				}
+			});
+			assertTrue(spoke.nodeCluster.tryAcquireLocalHubFileLock());
+			release.get(5, TimeUnit.SECONDS);
+			assertTrue(spoke.nodeStore.hubServesFromHere());
+		}
+	}
+
+	private static boolean sameEvents(TestClusterNode x, TestClusterNode y) {
+		return x.nodeStore.exportClusterSnapshot("x", 6).events()
+				.equals(y.nodeStore.exportClusterSnapshot("x", 6).events());
+	}
+
+	@Test
+	void aLockedReplicaRetriesTheDeltaInsteadOfDistrustingTheHub(
+		@org.junit.jupiter.api.io.TempDir
+		Path dir) throws Exception {
+		String secret = "delta-busy-cluster";
+		try (var hub = startTestClusterNode(dir.resolve("hub"), null, secret, false, 0, 6)) {
+			hub.nodeStore.createChannel("busy", "", "operator", "plan");
+			try (var spoke = startTestClusterNode(dir.resolve("spoke"), hub.baseUrl, secret, false, 0, 0)) {
+				hub.nodeStore.postMessage("busy", "operator", "CHAT", null, "warmup", List.of());
+				awaitConditionMs(8000,
+						() -> deltaCopies(spoke) > 0 && spoke.nodeStore.stateVersion() == hub.nodeStore.stateVersion());
+				long full = fullCopies(spoke);
+				// Two failures that count as inconsistent would switch deltas off for the rest of the epoch.
+				for (int round = 0; round < 2; round++) {
+					long deltas = deltaCopies(spoke);
+					String earlier = spoke.nodeCluster.getLocalClusterStatus().replication().lastErrorAt();
+					try (var rival = spoke.nodeStore.openWriteConnection()) {
+						synchronized (spoke.nodeStore.writeLock) {
+							try (var tx = spoke.nodeStore.beginWrite(); var st = tx.connection.createStatement()) {
+								st.execute("PRAGMA busy_timeout=50");
+								tx.finish();
+							}
+							rival.setAutoCommit(false);
+						}
+						try {
+							hub.nodeStore.postMessage("busy", "operator", "CHAT", null, "round " + round, List.of());
+							awaitConditionMs(20000, () -> !java.util.Objects.equals(earlier,
+									spoke.nodeCluster.getLocalClusterStatus().replication().lastErrorAt()));
+							assertEquals("SQLiteException",
+									spoke.nodeCluster.getLocalClusterStatus().replication().lastError());
+						} finally {
+							rival.setAutoCommit(true);
+						}
+					}
+					awaitConditionMs(12000, () -> deltaCopies(spoke) > deltas
+							&& spoke.nodeStore.stateVersion() == hub.nodeStore.stateVersion());
+				}
+				assertEquals(full, fullCopies(spoke));
+			}
+		}
+	}
+
+	@Test
 	void quietRepairAndSharedSpokes(
 		@org.junit.jupiter.api.io.TempDir
 		Path dir) throws Exception {

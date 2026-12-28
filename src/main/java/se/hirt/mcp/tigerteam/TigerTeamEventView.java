@@ -100,7 +100,7 @@ record TigerTeamEventView(boolean includeMessageBodies, Integer maxBodyPreviewCh
 			copy.put(includeMessageBodies ? "body" : "bodyPreview", preview(body, limit));
 		}
 		return new ChannelEvent(event.seq(), event.channel(), event.type(), event.actorId(), event.targetId(),
-				event.summary(), copy, event.mentions(), event.createdAt(), event.channelSeq());
+				event.summary(), copy, event.mentions(), event.createdAt(), event.channelSeq(), event.housekeeping());
 	}
 
 	private static String preview(String body, int limit) {

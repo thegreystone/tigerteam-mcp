@@ -60,17 +60,18 @@ normally downloads a snapshot when the Hub epoch changes. Subsequent updates use
 can carry a lock renewal or a task update even when the event number stays the same. The Hub
 compresses larger responses for clients that accept gzip. No new settings are required.
 
-A full download is expected if the Hub lacks delta support, the replica needs repair, or a change
-exceeds 2,000 events or 8 MiB. A sequence gap, digest mismatch, malformed response or failed
+A full download is expected if the Hub lacks delta support, the replica needs repair, its rows come
+from another Hub (`other Hub`), or a change exceeds 2,000 events or 8 MiB. A sequence gap, digest mismatch, malformed response or failed
 import triggers a snapshot in the same sync round. After two such failures with the same Hub
 in one epoch, the Spoke uses snapshots at most once every two seconds until the Hub or epoch
 changes. A transport failure gets one retry before snapshot fallback. A successful sync clears
-that retry count.
+that retry count. If another process keeps the local database locked, the Spoke tries the same
+sync again later. That counts as neither failure.
 
 Check `getClusterStatus` on each process. Its `replication` section reports the following measures.
 
 - `stateVersion` changes even for updates such as a lock renewal. Compare versions only within the same
-  Hub epoch. `replicaFresh` reports the local freshness check. It does not establish a voting majority.
+  Hub and epoch. `replicaFresh` reports the local freshness check. It does not establish a voting majority.
 - `full` counts full downloads and `delta` counts successful incremental syncs. `shared` counts
   local Hub reads, `sibling` counts reuse of another process's work, and `unchanged` counts
   checks that found the local version current.
@@ -79,6 +80,12 @@ Check `getClusterStatus` on each process. Its `replication` section reports the 
   after any compression. Counters restart with the process.
 - `lastError` and `lastErrorAt` identify the last replication failure. Compare its time with
   `lastSyncAt` to see whether a sync has since succeeded. Repeated warnings are limited to one per minute.
+- `lastError` holds only the type of the failure. The log has the reason.
+- `Another process serves as Hub from this data directory` in the log means that this process follows a different Hub,
+  usually because of `--hub` or `TIGERTEAM_HUB_URL`. At startup it exits with this message. Remove the setting, or give
+  the process a data directory of its own.
+- `Another process on this database follows a different Hub` in the log means that two Hubs are active in one epoch.
+  The process replaces the rows at most every 30 seconds. Check why the Hubs cannot reach each other.
 - `longestHeartbeatMs` measures the slowest Spoke heartbeat request since startup, including timeouts.
   `heartbeatErrors` counts failed requests. Compare the count before and after the period of interest.
 
@@ -94,9 +101,10 @@ a quiet period the checkpoint worker also tries to truncate an oversized log. Le
 and `-shm` files in place. Replicas update Markdown mirrors after committing a snapshot and check
 existing files for changes on subsequent imports.
 
-During a rolling upgrade, restart **all processes sharing a data directory together**. An older Spoke
-can overwrite replicated data while leaving the version unchanged. A current Spoke checks for this
-even without connected clients and requests a full repair. Until repair finishes, local reads can be
-stale. Repeated older-writer warnings or frequent full downloads are reasons to check for old sessions.
-Leave `replica-sync.lock` and `replica-sync.retry` in place. If a task backup fails, the replica keeps
-its local tasks and retries the backup while other data continues to sync.
+During a rolling upgrade, restart **all processes sharing a data directory together**. An older Spoke can
+overwrite replicated data while leaving the version unchanged. A current Spoke checks for this even without
+connected clients and requests a full repair. Until repair finishes, local reads can be stale. This costs
+traffic. In tests with one message per second for 30 seconds, a current process next to an older one made
+9 to 17 full downloads instead of one. Repeated older-writer warnings or frequent full downloads are
+reasons to check for old sessions. Leave `replica-sync.lock` and `replica-sync.retry` in place. If a task
+backup fails, the replica keeps its local tasks and retries the backup while other data continues to sync.

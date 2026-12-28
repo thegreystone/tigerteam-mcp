@@ -75,15 +75,15 @@ Before Quarkus starts, `TigerTeamMain` inspects how the process was launched and
 - **Cross-machine LAN hot-standby failover (persisted majority elections and replicated deduplication):**
   - Remote Spokes subscribe to `GET /api/cluster/stream` and check for missed writes after connecting. Spokes that send `X-TigerTeam-Delta: 1` receive versioned sync frames even for changes without events. RPC responses carry `X-TigerTeam-State-Version`. The replica worker coalesces requests and uses `replica-sync.lock` to share downloads across processes. Network I/O runs outside the election lock.
   - Health checks read the cluster ID, last event number, task stamp and state version in a single SQLite query. A Spoke sends heartbeats using the replica worker's cached cluster ID and task stamp. Each process tracks its own committed writes so idle siblings skip periodic checkpoints on a shared database.
-  - A verified remote database in the same cluster and epoch can request `GET /api/cluster/delta`. The existing cluster signature covers the path and query, including the base version, event position, epoch and optional task stamp. A separate worker builds the answer in a single read transaction and compresses it off the event loop. Older clients continue to use `GET /api/cluster/snapshot`.
-  - The installer verifies leadership and rechecks the base and task stamp under the SQLite writer lock. It upserts channels before appending events, checks each channel's sequence, and replaces complete membership, reservations, locks, voters and replay records. Only affected documents and new revisions travel. Recreation resets revision history. The task stamp allows the Hub to omit matching tasks while still reporting task readiness.
+  - A verified remote database in the same cluster and epoch can request `GET /api/cluster/delta`. The existing cluster signature covers the path and query, including the base version, event position, epoch, current term and optional task stamp. A replica that names another term at the same epoch holds rows from another Hub and gets a full snapshot. A separate worker builds the answer in a single read transaction and compresses it off the event loop. Older clients continue to use `GET /api/cluster/snapshot`.
+  - The installer verifies leadership. Under the SQLite writer lock it rechecks the base, the term, the task stamp and [whose rows it has](#whose-rows-a-replica-holds). It upserts channels before appending events, checks each channel's sequence, and replaces complete membership, reservations, locks, voters and replay records. Only affected documents and new revisions travel. Recreation resets revision history. The task stamp allows the Hub to omit matching tasks while still reporting task readiness.
   - Before commit, both sides compute a SHA-256 digest of ordered channel names, document metadata including creators and access levels, revision hashes, agent permissions and per-channel event counts and positions. The digest checks consistency using stored hashes. It does not authenticate event bodies. A mismatch rolls back the transaction and triggers a full snapshot. The installer updates Markdown mirrors after commit and wakes local sessions once it verifies the persisted state.
   - TigerTeam validates Markdown mirror paths against `<data-dir>/channels`, never overwrites a non-empty database belonging to another `cluster_id`, and never promotes an unverified replica.
-  - An empty voter list in a delta triggers a full snapshot before the installer can change local quorum membership. A malformed answer or failed delta import also triggers a snapshot in the same round. Transport errors get one retry before fallback. An interruption or a change of leader cancels the old request.
+  - An empty voter list in a delta triggers a full snapshot before the installer can change local quorum membership. A malformed answer or failed delta import also triggers a snapshot in the same round. A locked local database (`SQLITE_BUSY` or `SQLITE_LOCKED`) says nothing about the delta, so the replica worker tries again later without a snapshot. Transport errors get one retry before fallback. An interruption or a change of leader cancels the old request.
   - **Before voting**, the candidate checks each peer's signed health against the expected cluster and storage IDs. A peer checks the candidate's cluster, storage and node IDs by calling back. A failed pre-vote consumes no term. A real ballot can advance the term even if the election fails. The candidate checks its membership generation, voter endpoints, verified log and persisted ballot again before promotion.
   - **While a majority is live**, the Hub refuses competing ballots except for handoff. Each voter store counts once. The Hub counts its own store and, for one lease period after election, the stores that granted its ballot. After that, each other store needs a live heartbeat received by this Hub. A sibling heartbeat cannot replace the Hub's voter endpoint. The node that owns a voter endpoint can change it during a live lease. A sibling must wait for the lease to expire. Loopback cannot displace a LAN address. Heartbeats have a dedicated thread. Discovery probes run separately with a 700 ms limit and back off by node and URL from 5 to 60 seconds.
   - **During a partition**, a Spoke without quorum refuses writes. The current Hub keeps accepting writes even after losing its majority. Another partition may elect a Hub. Replication is asynchronous and conflicting histories do not merge automatically. On the isolated Hub, each application write sets a durable local marker in the same transaction, even for a lock renewal that emits no event. Heartbeats, disconnects, lease sweeps and rebasing replicated lock deadlines leave that marker alone.
-  - **On rejoining**, a marked store checks the cluster ID and snapshot term, then runs SQLite `VACUUM INTO` before replacing its data. This copies committed WAL contents into `<data-dir>/isolated-backups/tigerteam-<time>-<uuid>.db`. The copy is owner-only on POSIX filesystems. A concurrent writer or failed backup stops the import. A rollback discards the tentative copy. Only a successful replacement clears the marker. Treat the copy as sensitive and compare it with the active Hub for manual reconciliation. The backup cannot recover an unreplicated write lost in a hard crash.
+  - **On rejoining**, a store checks the cluster ID and snapshot term. If the incoming history lacks any of its changes, it runs SQLite `VACUUM INTO` before replacing its data (see [Comparing two histories](#comparing-two-histories)). The durable marker decides instead if either side has no usable terms. The backup copies committed WAL contents into `<data-dir>/isolated-backups/tigerteam-<time>-<uuid>.db`. The copy is owner-only on POSIX filesystems. A concurrent writer or failed backup stops the import. A rollback discards the tentative copy. The marker is cleared in the transaction that replaces the data. Treat the copy as sensitive and compare it with the active Hub for manual reconciliation. The backup cannot recover an unreplicated write lost in a hard crash.
   - Mutating Spoke-to-Hub RPCs commit their `requestId` deduplication pointer (`processed_requests`, storing zero plaintext tokens or response blobs) **atomically inside the same SQLite transaction** as the mutation and replicate those records in `ClusterSnapshot`, preventing duplicate messages or false `expectedVersion` conflicts even when retried across Hub promotion. Non-Hub nodes fence `/api/cluster/rpc` with HTTP `409`, and `/api/cluster/rpc` requires per-agent `reconnectToken` proof (`agentToken`) whenever acting on behalf of a claimed channel member.
 - **Event ordering** — The global `channel_events.seq` drives paging, replication and lock generations. The Hub assigns a per-channel `channel_seq` in the same transaction as each insert. The non-unique index on `(channel, channel_seq)` permits repeated zeros from older writers. Startup and the next append repair missing ordinals in global order. A snapshot contains complete append-only history, so a replica can reconstruct missing ordinals when importing from an older Hub. Pruning would require a preserved starting ordinal or a change to the minimum supported protocol.
 - **Response size** — The Hub applies event previews and document line bounds before sending RPC replies. A Spoke also handles replies from older Hubs that ignore these options. Local waits format the result after event filtering. The stored events, snapshots, push notifications and resource contents remain complete.
@@ -92,6 +92,81 @@ Before Quarkus starts, `TigerTeamMain` inspects how the process was launched and
 - **Session bindings and late departures:** `TigerTeamEventHub` ties an MCP connection and its `reconnectToken` to a member. Each binding records `lastEventSeq` from the join answer, which the Hub builds in the transaction of the join. `MEMBER_LEFT` or a session reset drops a binding only if the GUID matches and the event is newer than that number. The GUID alone is not enough: a removed member that returns keeps it, and a Spoke can bind the new connection before the removal arrives in a snapshot. Tool calls refresh a binding without changing the number.
 
 ---
+
+### Comparing two histories
+
+Epoch and sequence cannot tell two separate histories apart. Two Hubs that lost contact can reach the same
+values with different contents. `ClusterHistory` compares them by terms.
+
+- **Terms (`cluster_terms`).** Each promotion adds a row in the transaction that records its epoch. The row has a
+  random `termId`, the epoch, the Hub's storage ID and three start values: the last event number, the progress
+  counter and the task revision. The newest 500 terms are kept. Only one Hub writes in a term.
+- **Progress counter (`cluster_meta.quiet_progress`).** An accepted quiet progress report creates no event, so it
+  raises this counter in its own transaction. Replayed and refused reports leave it alone.
+- **Split point.** This is the smaller end of the last term both sides have, taken separately for events, progress and
+  tasks. A term ends where the next one starts, or at the current position. Without a common term it is zero.
+- **Contained.** A history is contained in another one if it has no counted event and no accepted progress after the
+  split point, and the other one has at least as many events up to that point. Importing the other history then loses
+  nothing. Lock renewals, replay records, last-seen times, task flags, a new task history ID and new reconnect tokens
+  do not count. At worst an agent has to confirm its task or join again.
+- **Housekeeping.** Events that the server creates by itself carry `housekeeping=true` and do not count. These are
+  offline notices, automatic removals, expired reservations, locks released by the server, stall notices, and
+  dependents that change because of another task. The code that creates an event sets the mark, because a stall notice
+  and a real task change look alike. Events from older versions are judged by type and details where that is certain.
+
+An import makes one copy for events and tasks exactly when the local history is not contained in the incoming one.
+That includes changes that a Hub with a majority could not replicate before it stopped. No backup is needed for an
+idle Hub, even if it was isolated. `history_copies` lists the histories that already have a copy, so the same one is
+not saved twice while its file exists. A history with isolated writes is never listed and always gets its own copy.
+
+A snapshot with terms whose events end before its declared position is damaged. The import rejects it before it
+replaces anything, because its terms claim events that are missing.
+
+Snapshots carry `terms` and `quietProgress`. A delta always carries the counter, and the terms only if the replica did
+not name the current one. A term list is used only if its last term wrote the rows (see
+[Whose rows a replica holds](#whose-rows-a-replica-holds)). An older version can serve or import in between without
+adding a term, and its part must not be credited to the term before it. Importing such rows clears the local terms,
+and the next promotion starts a new list. The isolated-write marker and the task backup rules below then apply as
+before. They also apply if local tasks stay during an import and may belong to another history.
+A database that gains the table in an upgrade fetches one full snapshot to receive the terms and marks.
+
+Each task records its last change as `lastChange` (`termId`, `taskRevision`), including quiet progress. Reordering a
+queue sets `queueChange` on its tasks instead. A task that moves to another queue loses that mark. Changes that the
+server makes by itself leave both fields alone. They are missing if an older version wrote the task last.
+
+Elections still use the epoch and event number. The order in which one of two histories continues is defined in
+`ClusterHistory.compare` but does not decide anything yet.
+
+### Whose rows a replica holds
+
+Two Hubs can also share an epoch, an event number and a state version. `cluster_meta.replica_source` therefore names
+the storage ID and epoch of the Hub that wrote the rows. A promotion stores its own, a completed import those of the
+sender. A store starts one term per epoch, so this pair identifies the rows even if the Hub sends no terms.
+
+- **After a leader change** a replica needs rows from the new Hub before it reuses anything, including rows that another
+  process on the same database downloaded. Equal numbers prove nothing.
+- **Rows from another or an unknown Hub** are replaced in full before they receive the new Hub's terms. A delta is
+  refused. Position and version are compared only between snapshots of the same Hub.
+- **A late answer** is discarded if the origin or term of the local rows changed since the request, or if a term
+  appeared or disappeared.
+- **Older versions** sharing the database import rows without naming their Hub. A trigger on `last_imported_seq` then
+  clears the origin. The local terms no longer count, and the next sync of a current process downloads everything.
+
+A serving Hub owns the rows of its data directory. No other process may replace them, not even one that was started
+with a different `--hub` address.
+
+- **Imports** of snapshots and deltas are refused while any process holds `hub.lock`. They ask under the SQLite writer
+  lock, and again after making a copy, because that releases the lock. A promotion takes `hub.lock` before its first
+  database write. It therefore starts either before the import, which is then refused, or from the imported rows.
+- **Late changes** are refused as well. A request can pass the Hub check just before the Hub steps down, and commit
+  after the rows of its successor arrived. A process that was Hub saves no change on rows that another store wrote.
+- **An older version** does not check `hub.lock` when it imports. It can still replace the rows of a serving Hub without
+  a copy. The Hub then has no usable terms until its next promotion or import. It marks each change by an agent as
+  isolated, so that the next import copies it.
+
+Two processes on one database can also follow different Hubs of the same epoch until that conflict ends. Each would replace
+the other's rows. The first sync after a leader change runs at once. After that, a process waits until 30 seconds have
+passed since the last such replacement, and it does not count as fresh meanwhile.
 
 ### Task history and replication
 
@@ -120,7 +195,8 @@ Quiet progress reaches Spokes through an `event: sync` frame on the cluster stre
 Spokes compare task history before using the equal-event-tail shortcut. Missing or pending task data preserves
 the local rows. In one history an older snapshot is ignored. Across histories the last 20 fork points show
 whether local work is already included. An unproven branch or equal revision with a different digest requires
-a verified SQLite copy under `task-backups/`. A fresh isolated-write backup can serve both purposes. On failure,
+a verified SQLite copy under `task-backups/`. If both sides have usable terms, the comparison above decides
+instead, and its copy covers the tasks. A fresh isolated-write backup can also serve both purposes. On failure,
 local tasks stay intact and later syncs retry. Channel and document replication can continue unless the
 isolated-write rule also requires a backup.
 

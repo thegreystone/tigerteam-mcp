@@ -231,7 +231,7 @@ auth). On a Spoke the console is read-only: make changes in the console of the a
    only new events, changed documents and the supporting tables for the other Spokes. A failed
    consistency check triggers a full refresh. During an upgrade, restart all sessions sharing a
    directory together. Older processes can keep downloading full snapshots
-   and trigger repairs. See [replication diagnostics](docs/CONFIGURATION.md#3-replication-diagnostics).
+   and trigger repairs, and they make current processes on that directory do the same. See [replication diagnostics](docs/CONFIGURATION.md#3-replication-diagnostics).
 
 4. **Change who is Coordinator at any time:**
    Click **Make Coord** on an agent's card in `http://127.0.0.1:8089/`, or tell an agent in its shell:
@@ -275,10 +275,12 @@ for reviews, selectors and transfers.
 - **Inspecting logs:** In STDIO mode, stdout is reserved strictly for JSON-RPC frames; per-instance logs are written to
   `~/.tigerteam-mcp/logs/tigerteam-mcp-server-<id>.log`.
 - **The Hub shows “no majority”.** The Hub still accepts writes, but other machines may elect a different Hub.
-  Changes made here can be lost when the machines reconnect. Before importing another Hub's snapshot, the server
-  saves a SQLite copy under `isolated-backups/` in its data directory. Keep this copy private and reconcile
-  changes manually. If the copy fails, the Console reports the error and replication waits for a successful backup.
-  A copy can exist even if all writes replicated. Delete old copies once you have checked that nothing needs recovery.
+  When the machines reconnect, the changes from one side replace those from the other. Before importing another
+  Hub's snapshot, the server checks whether that Hub already has every change made here. If not, it saves a SQLite
+  copy under `isolated-backups/` in its data directory. This also covers a last change that did not reach the other
+  machines before a normal failover. Keep the copy private and reconcile changes manually. If the copy fails, the
+  Console reports the error and replication waits for a successful backup. While older versions take part, a copy
+  can exist even if all writes replicated. Delete old copies once you have checked that nothing needs recovery.
   Reinstalling with a fresh data directory adds a voter and can raise the number of machines required for a majority.
   A Spoke needs a majority to take over. If voters cannot reach a candidate, check its advertised address and
   firewall rules. After two consecutive rounds where blocked callbacks cost it a majority, it pauses for 60 seconds.

@@ -200,6 +200,9 @@ class TigerTeamSecurityAndRegressionTest {
 					base.clusterId(), "distinct-remote-storage-id", base.channels(), base.members(),
 					base.memberTokenHashes(), base.documents(), expandedEvents);
 
+			// The store of this test application belongs to a serving Hub, which refuses imports.
+			assertEquals(SnapshotImportOutcome.LOCAL_HUB, store.importClusterSnapshotWithOutcome(incoming));
+			store.setLocalHubCheckForTest(() -> false);
 			assertTrue(store.importClusterSnapshot(incoming));
 			eventHub.onReplicatedSnapshotApplied();
 
@@ -214,6 +217,8 @@ class TigerTeamSecurityAndRegressionTest {
 			assertEquals(231, sseDelivered.size(), "All paginated delta events must be broadcast to SSE subscribers");
 		} finally {
 			unsubscribe.run();
+			store.setLocalHubCheckForTest(store::hubServesFromHere);
+			store.recordLocalHubLeadership(store.allocateNextHubEpoch(12L));
 		}
 	}
 
