@@ -359,6 +359,11 @@
             <summary id="clusterNodesSummary">Nodes (1 online)</summary>
             <div id="clusterNodesList" style="margin-top:5px;display:flex;flex-direction:column;gap:3px"></div>
           </details>
+          <details id="machines" style="display:none">
+            <summary id="machinesSummary"></summary>
+            <div id="machinesList" style="margin-top:5px;display:flex;flex-direction:column;gap:5px;overflow-wrap:anywhere"></div>
+            <div id="machinesErr" class="inline-err"></div>
+          </details>
           <details id="savedCopies" style="display:none">
             <summary id="savedCopiesSummary"></summary>
             <div class="muted" style="margin-top:5px">Changes from before two Hubs joined. Folder <code>isolated-backups</code> in the data directory:</div>
@@ -631,6 +636,7 @@
   let reservedStale = true;
   let reservedLoadSeq = 0;
   let reservedBusy = false;
+  let forgetting = null;
   let channelsCache = [];
   let globalAgentsByChannel = new Map();
 
@@ -3180,6 +3186,64 @@
     return replyMoved;
   }
 
+  // Node names end with a random part that says nothing to people.
+  function machineName(nodeId) {
+    return String(nodeId || '?').replace(/-[0-9a-f]{8}$/, '');
+  }
+
+  function machineState(v) {
+    const text = v.online ? 'online' : v.lastContactAt
+      ? 'offline, last contact ' + new Date(v.lastContactAt).toLocaleString() : 'offline';
+    const change = v.change === 'ADD' ? ', joining' : v.change === 'REMOVE' ? ', being forgotten' : '';
+    return text + change + (v.older ? ', older version' : '');
+  }
+
+  function renderMachines() {
+    const voters = Array.isArray(clusterStatus.voters) ? clusterStatus.voters : [];
+    const list = byId('machinesList');
+    byId('machines').style.display = voters.length > 1 ? 'block' : 'none';
+    byId('machinesSummary').textContent = 'Machines (' + voters.length + ')';
+    // Every poll comes here. Rows that stay the same keep the keyboard focus.
+    const key = JSON.stringify([voters, isSpokeMode(), forgetting]);
+    if (list.__key === key) return;
+    list.__key = key;
+    list.replaceChildren(...voters.map(v => {
+      const row = makeEl('div', 'muted', machineName(v.nodeId) + (v.hub ? ' [HUB]' : '') + ' · ' + machineState(v));
+      row.title = v.nodeId + ', ' + v.clusterUrl;
+      if (v.online || v.hub || v.change === 'REMOVE') return row;
+      const button = makeEl('button', 'danger-btn', 'Forget this machine');
+      button.type = 'button';
+      button.disabled = isSpokeMode() || forgetting !== null;
+      button.title = isSpokeMode() ? SPOKE_READONLY_TOOLTIP : '';
+      button.style.marginLeft = '6px';
+      button.addEventListener('click', () => forgetMachine(v));
+      row.appendChild(button);
+      return row;
+    }));
+  }
+
+  async function forgetMachine(voter) {
+    if (isSpokeMode() || forgetting !== null) return;
+    const name = machineName(voter.nodeId);
+    const ok = await requestConfirmModal('Forget ' + name + '?',
+      'Do this if ' + name + ' does not come back. The other machines then no longer need its vote. '
+        + 'If it does come back, it joins again by itself.', 'Forget this machine');
+    if (!ok || isSpokeMode() || forgetting !== null) return;
+    forgetting = voter.storageInstanceId;
+    showInlineError('machinesErr', null);
+    renderMachines();
+    try {
+      await api('/api/machines/' + encodeURIComponent(voter.storageInstanceId) + '/forget', { method: 'POST', body: '{}' });
+      await loadChannels();
+    } catch (err) {
+      showInlineError('machinesErr', 'Could not forget ' + name + ' \u2014 '
+        + (err && err.message ? err.message : 'request failed'));
+    } finally {
+      forgetting = null;
+      renderMachines();
+    }
+  }
+
   function renderSavedCopies() {
     const copies = Array.isArray(clusterStatus.historyCopies) ? clusterStatus.historyCopies : [];
     byId('savedCopies').style.display = copies.length ? 'block' : 'none';
@@ -3202,6 +3266,7 @@
     const spoke = isSpokeMode();
     const isolated = !spoke && clusterStatus.hasMajority === false;
     setBannerText('quorumBanner', [clusterStatus.backupError, clusterStatus.notice].filter(Boolean).join(' '));
+    renderMachines();
     renderSavedCopies();
     if (modePill) {
       modePill.textContent = spoke ? 'SPOKE' : 'HUB';
@@ -5051,10 +5116,8 @@ function drawTaskGroups(all) {
         const next=controls.get(prior.__pageControl);
         (next?.disabled ? next.__alternate : next||byId('tasksMode')).focus({preventScroll:true});
     }else if(target){
-        const restored=Array.from(work.rows.get(target)?.querySelectorAll?.('button')||[]).find(x=>x.textContent===focusedButton);
         const row=work.rows.get(target);
-        const fallback=(row?.isConnected!==false && row?.querySelector('.task-title'))||byId('tasksMode');
-        (restored && !restored.disabled && restored.isConnected!==false ? restored : fallback).focus({preventScroll:true});
+        focusFirst([buttonNamed(row,focusedButton),row?.querySelector('.task-title'),byId('tasksMode')],{preventScroll:true});
     }
 }
 function taskDocument(parent,ref) {
@@ -5090,6 +5153,7 @@ function drawTaskDetail() {
         deps.map(x=>x&&[x.taskId,x.label,x.name,x.status,x.reason,verdictText(x)])]);
     if(root.__key===key){root.__refresh(t,info,m);return;}
     root.__key=key;
+    const focused=root.contains(document.activeElement)?document.activeElement.textContent:null;
     const state=makeEl('div','task-meta'), flags=makeEl('div','task-warn');
     const title=makeEl('h2',null,t.label+' '+t.name);
     root.replaceChildren(title,makeEl('code',null,t.taskId),document.createTextNode(' '),
@@ -5151,6 +5215,7 @@ function drawTaskDetail() {
     }
     if(t.history?.length)heading('Earlier claims');
     for(const h of [...(t.history||[])].reverse())line([h.time,h.claim?.agent,h.reason||h.transfer||h.result?.summary].filter(Boolean).join(' · '));
+    if(focused!==null)focusFirst([buttonNamed(root,focused),byId('drawerHeaderTitle')],{preventScroll:true});
 }
 
 const taskSelectorFields=[
@@ -5212,7 +5277,8 @@ function openTaskDialog(op,t,source){
     if(work.saving||work.draft||(!taskWrite()&&op!=='USE_HUB_TASKS'))return;
     const current=t&&findTask(t.taskId);
     if(t && (!current || t.revision!==current.revision)){refreshTasks();return;}
-    const d={op,source,original:t,base:taskVersion(work.data,t),history:work.data.taskHistoryId,
+    const d={op,source,label:source?.textContent,inDetails:byId('taskDetails').contains(source||null),
+        original:t,base:taskVersion(work.data,t),history:work.data.taskHistoryId,
         global:work.data.taskRevision,fields:{},previewSeq:0,pending:false,changed:false,invalid:false};
     work.draft=d;
     const modal=byId('taskDialog'), fields=byId('taskFields');
@@ -5279,13 +5345,25 @@ function closeTaskDialog(restore=true) {
     const modal=byId('taskDialog');
     if(modal.close && modal.open)modal.close();else modal.open=false;
     byId('taskFields').replaceChildren();
-    if(restore){
-        const row=work.rows.get(d.original?.taskId);
-        const button=d.source?.isConnected!==false && !d.source?.disabled ? d.source
-            : (row?.isConnected!==false && row?.querySelector('.task-title'));
-        (button||byId('tasksMode')).focus();
-    }
+    if(restore)focusTask(d);
     scheduleTasks();
+}
+// A hidden control and one in a closed section ignore focus(), so the next one has to take it.
+function focusFirst(choices,options) {
+    for(const el of choices){
+        if(!el || el.disabled || el.isConnected===false)continue;
+        el.focus(options);
+        if(document.activeElement===el)return;
+    }
+}
+function buttonNamed(root,label) {
+    return Array.from(root?.querySelectorAll?.('button')||[]).find(b=>b.textContent===label&&!b.disabled);
+}
+// A refusal redraws the task. The button that opened the dialog may be gone, or its task may be closed now.
+function focusTask(d) {
+    const row=work.rows.get(d.original?.taskId), details=byId('taskDetails');
+    const same=buttonNamed(d.inDetails?details:row,d.label);
+    focusFirst([d.source,same,d.inDetails&&byId('drawerHeaderTitle'),row?.querySelector('.task-title'),byId('tasksMode')]);
 }
 function displayTaskRefs(values) {
     return (values||[]).map(id=>findTask(id)?.label||id).join(', ');
@@ -5499,7 +5577,7 @@ async function commitTasks(path,a,d=null) {
     }finally{
         if(ticket===work.seq&&generation===work.generation){
             work.saving=false;taskSaveState();drawTasks();
-            if(d && !work.draft && d.source?.isConnected && !d.source.disabled)d.source.focus();
+            if(d && !work.draft)focusTask(d);
             if(work.queued){work.queued=false;refreshTasks();}
             else scheduleTasks();
         }

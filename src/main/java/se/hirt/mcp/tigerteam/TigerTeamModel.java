@@ -408,11 +408,25 @@ public final class TigerTeamModel {
 		}
 	}
 
+	/**
+	 * @param stateVersion
+	 *            the version of the Hub's rows that this store holds completely, in {@code epoch}.
+	 *            Null while an import is missing, and for a version without it.
+	 */
 	@RegisterForReflection
 	public record NodeHeartbeatRequest(String nodeId, ClusterMode mode, long epoch, String baseUrl, String os,
 			String arch, List<ChannelAgentRef> activeAgents, List<ChannelAgentRef> disconnectedAgents,
 			String storageInstanceId, String clusterUrl, String serverVersion, int protocolVersion, String clusterId,
-			TaskStamp taskState, @JsonInclude(JsonInclude.Include.NON_NULL) Integer reconcile) {
+			TaskStamp taskState, @JsonInclude(JsonInclude.Include.NON_NULL) Integer reconcile,
+			@JsonInclude(JsonInclude.Include.NON_NULL) Long stateVersion) {
+		public NodeHeartbeatRequest(String nodeId, ClusterMode mode, long epoch, String baseUrl, String os, String arch,
+				List<ChannelAgentRef> activeAgents, List<ChannelAgentRef> disconnectedAgents, String storageInstanceId,
+				String clusterUrl, String serverVersion, int protocolVersion, String clusterId, TaskStamp taskState,
+				Integer reconcile) {
+			this(nodeId, mode, epoch, baseUrl, os, arch, activeAgents, disconnectedAgents, storageInstanceId,
+					clusterUrl, serverVersion, protocolVersion, clusterId, taskState, reconcile, null);
+		}
+
 		public NodeHeartbeatRequest(String nodeId, ClusterMode mode, long epoch, String baseUrl, String os, String arch,
 				List<ChannelAgentRef> activeAgents, List<ChannelAgentRef> disconnectedAgents, String storageInstanceId,
 				String clusterUrl, String serverVersion, int protocolVersion, String clusterId, TaskStamp taskState) {
@@ -458,10 +472,22 @@ public final class TigerTeamModel {
 	 * @param reconcile
 	 *            what this store last reported, see {@link ClusterMerge#SUPPORT}. Null for a
 	 *            version without it.
+	 * @param change
+	 *            {@link ClusterVoters#ADD} or {@link ClusterVoters#REMOVE} while a change is
+	 *            pending. Null for a voter.
+	 * @param lastContactMs
+	 *            when a Hub last heard from this store, to the hour. Null if no Hub kept the time.
 	 */
 	@RegisterForReflection
 	public record ClusterVoter(String storageInstanceId, String nodeId, String clusterUrl, String updatedAt,
-			@JsonInclude(JsonInclude.Include.NON_NULL) Integer reconcile) {
+			@JsonInclude(JsonInclude.Include.NON_NULL) Integer reconcile,
+			@JsonInclude(JsonInclude.Include.NON_NULL) String change,
+			@JsonInclude(JsonInclude.Include.NON_NULL) Long lastContactMs) {
+		public ClusterVoter(String storageInstanceId, String nodeId, String clusterUrl, String updatedAt,
+				Integer reconcile) {
+			this(storageInstanceId, nodeId, clusterUrl, updatedAt, reconcile, null, null);
+		}
+
 		public ClusterVoter(String storageInstanceId, String nodeId, String clusterUrl, String updatedAt) {
 			this(storageInstanceId, nodeId, clusterUrl, updatedAt, null);
 		}
@@ -889,6 +915,22 @@ public final class TigerTeamModel {
 	public record HistoryCopy(String file, long sizeBytes, String savedAt) {
 	}
 
+	/**
+	 * A machine that takes part in elections, as the Hub sees it. Only the Hub makes this list.
+	 *
+	 * @param change
+	 *            {@code ADD} or {@code REMOVE} while the other machines have not confirmed it yet
+	 * @param hub
+	 *            whether this is the store of the Hub
+	 * @param older
+	 *            whether it runs a version that cannot confirm changes of this list
+	 */
+	@RegisterForReflection
+	public record VoterInfo(String storageInstanceId, String nodeId, String clusterUrl, boolean online,
+			@JsonInclude(JsonInclude.Include.NON_NULL) String lastContactAt,
+			@JsonInclude(JsonInclude.Include.NON_NULL) String change, boolean hub, boolean older) {
+	}
+
 	@RegisterForReflection
 	public record ClusterStatus(String nodeId, ClusterMode mode, long epoch, long globalLastSeq, String localUrl,
 			String lanTlsUrl, boolean lanEnabled, String activeHubNodeId, String activeHubUrl,
@@ -896,7 +938,20 @@ public final class TigerTeamModel {
 			List<TigerTeamMdnsService.DiscoveredPeer> mdnsPeers, int protocolVersion, int minProtocolVersion,
 			Boolean hasMajority, String backupError, String nodesSource, ReplicationMetrics replication,
 			@JsonInclude(JsonInclude.Include.NON_NULL) String notice,
-			@JsonInclude(JsonInclude.Include.NON_EMPTY) List<HistoryCopy> historyCopies) {
+			@JsonInclude(JsonInclude.Include.NON_EMPTY) List<HistoryCopy> historyCopies,
+			@JsonInclude(JsonInclude.Include.NON_EMPTY) List<VoterInfo> voters) {
+		public ClusterStatus(String nodeId, ClusterMode mode, long epoch, long globalLastSeq, String localUrl,
+				String lanTlsUrl, boolean lanEnabled, String activeHubNodeId, String activeHubUrl,
+				int heartbeatIntervalSeconds, int leaseTimeoutSeconds, List<NodeLeaseInfo> nodes, boolean mdnsEnabled,
+				List<TigerTeamMdnsService.DiscoveredPeer> mdnsPeers, int protocolVersion, int minProtocolVersion,
+				Boolean hasMajority, String backupError, String nodesSource, ReplicationMetrics replication,
+				String notice, List<HistoryCopy> historyCopies) {
+			this(nodeId, mode, epoch, globalLastSeq, localUrl, lanTlsUrl, lanEnabled, activeHubNodeId, activeHubUrl,
+					heartbeatIntervalSeconds, leaseTimeoutSeconds, nodes, mdnsEnabled, mdnsPeers, protocolVersion,
+					minProtocolVersion, hasMajority, backupError, nodesSource, replication, notice, historyCopies,
+					null);
+		}
+
 		public ClusterStatus(String nodeId, ClusterMode mode, long epoch, long globalLastSeq, String localUrl,
 				String lanTlsUrl, boolean lanEnabled, String activeHubNodeId, String activeHubUrl,
 				int heartbeatIntervalSeconds, int leaseTimeoutSeconds, List<NodeLeaseInfo> nodes, boolean mdnsEnabled,

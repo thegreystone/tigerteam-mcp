@@ -111,6 +111,8 @@ abstract class ClusterTestNodes {
 		TigerTeamEventHub events;
 		TigerTeamClusterService cluster;
 		private final AtomicReference<Map.Entry<String, Runnable>> inside = new AtomicReference<>();
+		/** The last heartbeat of each store that arrived here. */
+		final Map<String, TigerTeamModel.NodeHeartbeatRequest> beats = new java.util.concurrent.ConcurrentHashMap<>();
 
 		Node(int id) throws Exception {
 			this.id = id;
@@ -141,6 +143,20 @@ abstract class ClusterTestNodes {
 				public PersistedReplicaState readPersistedReplicaState() {
 					used();
 					return super.readPersistedReplicaState();
+				}
+
+				@Override
+				public void recordNodeHeartbeat(
+					TigerTeamModel.NodeHeartbeatRequest req, long nowMs, long leaseDurationMs) {
+					super.recordNodeHeartbeat(req, nowMs, leaseDurationMs);
+					if (req.storageInstanceId() != null)
+						beats.put(req.storageInstanceId(), req);
+				}
+
+				@Override
+				public void recordLocalHubLeadership(long hubEpoch) {
+					used();
+					super.recordLocalHubLeadership(hubEpoch);
 				}
 			};
 			store.mapper = mapper;
@@ -196,7 +212,7 @@ abstract class ClusterTestNodes {
 			for (Node to : nodes) {
 				if (target.startsWith(to.url + "/")) {
 					String link = id + ">" + to.id, request = link + target.substring(to.url.length());
-					if (cut.contains(link) || cut.contains(request))
+					if (cut.contains(link) || cut.contains(request.replaceFirst("\\?.*", "")))
 						return false;
 					sending.accept(request);
 					return true;
@@ -292,6 +308,7 @@ abstract class ClusterTestNodes {
 				case "maxWaitSeconds" -> 5;
 				case "offlineMemberTtlSeconds", "lockMaxTtlSeconds" -> 86400;
 				case "reservedMemberTtlSeconds" -> 2592000;
+				case "voterTtlDays" -> 30;
 				case "offlineMemberStartupGraceSeconds" -> 900;
 				case "lockDefaultTtlSeconds" -> 1800;
 				case "lockOfflineGraceSeconds" -> 30;

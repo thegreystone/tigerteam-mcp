@@ -249,6 +249,18 @@ public class OperatorWebConsole {
 			});
 		});
 
+		router.post("/api/machines/:storageId/forget").handler(bodyHandler).handler(ctx -> {
+			if (!authorizeOperator(ctx, true)) {
+				return;
+			}
+			runBlocking(ctx, () -> {
+				requireLocalHubForOperatorWrite();
+				String storage = ctx.pathParam("storageId");
+				boolean pending = store.forgetVoter(storage, System.currentTimeMillis());
+				writeJson(ctx, 200, Map.of("storageInstanceId", storage, "pending", pending));
+			});
+		});
+
 		router.get("/api/channels/:channel/reserved-members").handler(ctx -> {
 			if (!authorizeOperator(ctx, false)) {
 				return;
@@ -692,7 +704,7 @@ public class OperatorWebConsole {
 				args.remove("taskId");
 			if (op.equals("useHub"))
 				args.put("action", "USE_HUB_TASKS");
-			else if ("USE_HUB_TASKS".equals(args.get("action")))
+			else if ("USE_HUB_TASKS".equals(TigerTeamTasks.str(args, "action")))
 				throw new IllegalArgumentException("Use the Hub selection route");
 			var answer = store.taskHub().operator(op.equals("useHub") ? "updateTask" : op, ctx.pathParam("channel"),
 					args, ctx.get("taskOperatorMethod"));

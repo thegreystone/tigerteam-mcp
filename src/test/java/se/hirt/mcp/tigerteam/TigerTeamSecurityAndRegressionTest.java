@@ -1734,6 +1734,11 @@ class TigerTeamSecurityAndRegressionTest {
 			}
 
 			@Override
+			public int voterTtlDays() {
+				return 30;
+			}
+
+			@Override
 			public int offlineMemberStartupGraceSeconds() {
 				return 900;
 			}

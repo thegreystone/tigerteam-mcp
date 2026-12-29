@@ -68,8 +68,12 @@ import se.hirt.mcp.tigerteam.TigerTeamModel.VoteResponse;
 final class ClusterMerge {
 	private static final Logger LOG = Logger.getLogger(ClusterMerge.class);
 
-	/** Raise this when an older version could no longer follow the steps. */
-	static final int SUPPORT = 1;
+	/**
+	 * What a store supports. 1: these rounds. 2: it also understands a pending change of the voters
+	 * and reports the version of the rows it holds, see {@link ClusterVoters}. Any value is enough
+	 * for a round.
+	 */
+	static final int SUPPORT = ClusterVoters.CONFIRMS;
 	static final String PATH = "/api/cluster/reconcile";
 	static final String EXCHANGE = "EXCHANGE", PREPARE = "PREPARE", YIELD = "YIELD", GRANT = "GRANT", HINT = "HINT";
 	/**
@@ -85,7 +89,8 @@ final class ClusterMerge {
 	static final String OTHER_HUB = "OTHER_HUB";
 	private static final String NO_ROUND = "NO_ROUND";
 	static final String BUSY = "BUSY", LATER = "a later round has begun",
-			UNREADABLE = "the database cannot be read at the moment", TOO_LONG = "the vote took too long";
+			UNREADABLE = "the database cannot be read at the moment", TOO_LONG = "the vote took too long",
+			OTHER_VOTERS = "the voters changed during the vote";
 	private static final long ROUND_NANOS = TimeUnit.SECONDS.toNanos(5);
 	private static final long PROOF_NANOS = TimeUnit.MILLISECONDS.toNanos(6500);
 	private static final long FIRST_PAUSE_MS = 2000, LONGEST_PAUSE_MS = 60000;
@@ -318,12 +323,15 @@ final class ClusterMerge {
 
 	private void failed(String id, String name, String problem) {
 		var pause = pauses.get(id);
-		long wait = pause == null ? FIRST_PAUSE_MS : pause.nextMs();
+		long next = pause == null ? FIRST_PAUSE_MS : pause.nextMs();
+		// Nobody refused, and the voters rarely change. So the pauses do not grow.
+		boolean again = OTHER_VOTERS.equals(problem);
+		long wait = again ? FIRST_PAUSE_MS : next;
 		pauses.put(id,
 				new Pause(
 						System.nanoTime()
 								+ TimeUnit.MILLISECONDS.toNanos(wait + ThreadLocalRandom.current().nextLong(wait / 4)),
-						Math.min(LONGEST_PAUSE_MS, 2 * wait)));
+						again ? next : Math.min(LONGEST_PAUSE_MS, 2 * wait)));
 		notice = "Not joined with Hub " + name + " yet: " + problem;
 		LOG.info(notice);
 	}
@@ -414,8 +422,11 @@ final class ClusterMerge {
 		String own = mine.storageId();
 		boolean alone = !mine.majority();
 		Map<String, ClusterVoter> asked = new LinkedHashMap<>();
+		var electorate = store.electorate();
+		var known = electorate.voters();
+		var voters = ClusterVoters.Sets.of(known);
 		Set<String> members = new LinkedHashSet<>();
-		for (var v : store.listClusterVoters())
+		for (var v : known)
 			members.add(v.storageInstanceId());
 		for (var n : lead.near) {
 			if (votes(lead, members, n))
@@ -429,12 +440,12 @@ final class ClusterMerge {
 		}
 		asked.remove(own);
 		asked.remove(other.storageId());
-		List<String> electorate = null;
+		List<String> participants = null;
 		if (alone) {
-			electorate = new ArrayList<>(asked.keySet());
-			electorate.add(own);
+			participants = new ArrayList<>(asked.keySet());
+			participants.add(own);
 			if (!lead.older)
-				electorate.add(other.storageId());
+				participants.add(other.storageId());
 		}
 
 		if (other.floor() > round.targetEpoch())
@@ -445,7 +456,7 @@ final class ClusterMerge {
 		try {
 			var ballot = new VoteRequest(store.clusterId(), node.nodeId(), own, mine.url(), round.targetEpoch(),
 					store.verifiedLogEpoch(), store.globalLastEventSeq(), false, node.reconcileSupport(),
-					new MergeBallot(round, electorate));
+					new MergeBallot(round, participants));
 			Set<String> granted = new LinkedHashSet<>(List.of(own));
 			// Its vote came with its consent.
 			if (alone && !lead.older)
@@ -476,8 +487,7 @@ final class ClusterMerge {
 			}
 			if (System.nanoTime() - lead.since > ROUND_NANOS)
 				return TOO_LONG;
-			if (alone ? !refused.isEmpty()
-					: granted.stream().filter(members::contains).count() <= Math.max(1, members.size()) / 2)
+			if (alone ? !refused.isEmpty() : members.isEmpty() || !voters.majority(granted))
 				return "not enough votes, " + String.join(", ", refused.values());
 
 			List<HubHealth> healths = new ArrayList<>();
@@ -492,8 +502,8 @@ final class ClusterMerge {
 					tasks.computeIfPresent(health.storageInstanceId(), (id, before) -> health.taskState());
 			}
 			// The other side holds changes back since its consent, and that came after this round began.
-			String problem = node.commitRound(round.targetEpoch(), lead.since + ROUND_NANOS, granted, tasks,
-					alone ? granted.size() : 0, () -> committed = round);
+			String problem = node.commitRound(round.targetEpoch(), electorate.generation(), lead.since + ROUND_NANOS,
+					granted, tasks, alone ? granted.size() : 0, () -> committed = round);
 			if (problem != null)
 				return problem;
 			done = true;

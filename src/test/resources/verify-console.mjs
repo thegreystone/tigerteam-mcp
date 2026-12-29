@@ -196,7 +196,19 @@ class FakeNode {
       fn({ target: this, currentTarget: this, stopPropagation() {}, preventDefault() {} });
     }
   }
-  focus() { if(this.ownerDocument && !this.disabled)this.ownerDocument.activeElement=this; }
+  // Like a browser: an element that is gone or in a closed section does not take the focus.
+  focus() { if(this.ownerDocument && !this.disabled && this.shown())this.ownerDocument.activeElement=this; }
+  contains(node) {
+    for(let n=node;n;n=n.parentNode)if(n===this)return true;
+    return false;
+  }
+  shown() {
+    for(let n=this;n.parentNode;n=n.parentNode){
+      if(!n.parentNode.childNodes.includes(n))return false;
+      if(n.parentNode.tagName==='DETAILS' && !n.parentNode.open && n.tagName!=='SUMMARY')return false;
+    }
+    return true;
+  }
   scrollIntoView() {}
   setSelectionRange() {}
   showModal() { this.open = true; }
@@ -2800,7 +2812,124 @@ console.log('[PASS] TT-9d: reserved names, confirmed release, refresh after even
     await t.showTask('T-99');
     assert.ok(host.textContent.includes('T-99')&&!el('newTask').disabled);
     console.log('[PASS] TT-10b live drawer, stable focus, retained edits and reasons, local lookup errors');
+
+    // A refusal can redraw or hide the button that opened the dialog. Escape must not lose the focus.
+    read=null;
+    const escape=()=>el('taskDialog').listeners.get('cancel')[0]({preventDefault(){}});
+    const refuse=(revision,extra)=>{
+        mutation=()=>{data=heldBoard(revision,extra);return jsonResp(409,{...data,task:data.tasks[0],conflict:true});};
+    };
+    const active=()=>h.docObj.activeElement;
+    data=heldBoard(20);t.work.selected=held(20).taskId;t.work.lookupError='';t.acceptTasks(data);
+    const edit=button(host,'Edit');
+    edit.focus();edit.click();
+    refuse(21,{name:'renamed'});
+    await t.saveTaskDialog();
+    assert.ok(active()===el('taskConflict'));
+    assert.ok(!edit.shown(),'the refusal replaced the button');
+    escape();
+    assert.equal(t.work.draft,null);
+    assert.ok(active()===button(host,'Edit'),'the same button in the details has the focus');
+
+    // The answer of the refusal had no tasks, so they arrive after Escape.
+    button(host,'Edit').click();
+    mutation=()=>jsonResp(409,{error:'Hub busy'});
+    const reading=deferred();read=()=>reading.promise;
+    await t.saveTaskDialog();
+    escape();
+    const beforeRead=active();
+    assert.ok(beforeRead===button(host,'Edit'));
+    read=null;data=heldBoard(22,{name:'renamed again'});
+    reading.resolve(jsonResp(200,data));await flushMicrotasks(20);
+    assert.ok(!beforeRead.shown() && active()===button(host,'Edit'),'a later redraw keeps the focus');
+
+    const transfer=button(rows()[0],'Transfer…');
+    transfer.focus();transfer.click();await runTimer(0);
+    t.work.draft.fields.reason.value='someone else';confirm();
+    refuse(23,{status:'DONE',claim:null,result:{summary:'done'}});
+    await t.saveTaskDialog();
+    assert.match(el('taskConflict').textContent,/Close and reopen/);
+    escape();
+    assert.ok(active()===el('tasksMode'),'the task is in the closed section now');
+    console.log('[PASS] TT-8c2 focus after a refusal, a later redraw and a closed task');
 }
+
+// The machines that vote. An offline one can be forgotten on the Hub.
+{
+  const voter = (id, over = {}) => ({
+    storageInstanceId: id, nodeId: id + '-0a1b2c3d', clusterUrl: 'https://' + id + ':18089', online: true, hub: false,
+    older: false, lastContactAt: '2026-12-01T10:00:00Z', ...over
+  });
+  let voters = [voter('desk', { hub: true }), voter('mac', { older: true }), voter('old/laptop', { online: false }),
+    voter('new', { change: 'ADD' })];
+  let mode = 'HUB';
+  let forget = () => jsonResp(200, { pending: false });
+  const sent = [];
+  const h = createHarness(async (url, init) => {
+    if (url.startsWith('/api/machines/')) {
+      sent.push([init.method, url]);
+      return forget();
+    }
+    if (url === '/api/channels' || url.startsWith('/api/channels?')) {
+      return jsonResp(200, { channels: [], cluster: { mode, voters } });
+    }
+    return jsonResp(200, { agents: [], channels: [] });
+  });
+  const el = id => h.elementsById.get(id);
+  const rows = () => el('machinesList').childNodes;
+  const buttons = () => el('machinesList').querySelectorAll('button');
+  const answer = async id => {
+    el(id).click();
+    await flushMicrotasks(20);
+  };
+  h.api.bindUiEvents();
+  await h.api.loadChannels();
+  await flushMicrotasks(10);
+  assert.equal(el('machinesSummary').textContent, 'Machines (4)');
+  assert.match(rows()[0].textContent, /^desk \[HUB\] · online$/);
+  assert.match(rows()[1].textContent, /^mac · online, older version$/);
+  assert.match(rows()[2].textContent, /^old\/laptop · offline, last contact .*2026.*Forget this machine$/);
+  assert.match(rows()[3].textContent, /^new · online, joining$/);
+  assert.equal(buttons().length, 1, 'only an offline machine can be forgotten');
+
+  const button = buttons()[0];
+  button.focus();
+  await h.api.loadChannels();
+  assert.ok(buttons()[0] === button && h.docObj.activeElement === button, 'a poll keeps the focus');
+  button.click();
+  await flushMicrotasks(5);
+  assert.equal(el('confirmDialogTitle').textContent, 'Forget old/laptop?');
+  await answer('confirmDialogCancelBtn');
+  assert.deepEqual(sent, [], 'nothing happens without a confirmation');
+
+  forget = () => jsonResp(409, { error: 'Update mac first.' });
+  buttons()[0].click();
+  await answer('confirmDialogOkBtn');
+  assert.deepEqual(sent, [['POST', '/api/machines/old%2Flaptop/forget']]);
+  assert.equal(el('machinesErr').textContent, 'Could not forget old/laptop — Update mac first.');
+  assert.equal(buttons()[0].disabled, false);
+
+  const pending = deferred();
+  forget = () => pending.promise;
+  buttons()[0].click();
+  await answer('confirmDialogOkBtn');
+  assert.equal(el('machinesErr').textContent, '');
+  assert.equal(buttons()[0].disabled, true, 'one at a time');
+  voters = [voters[0], voter('old/laptop', { online: false, change: 'REMOVE' })];
+  pending.resolve(jsonResp(200, { pending: true }));
+  await flushMicrotasks(30);
+  assert.match(rows()[1].textContent, /being forgotten$/);
+  assert.equal(buttons().length, 0);
+
+  voters = [voters[0], voter('old/laptop', { online: false })];
+  mode = 'SPOKE';
+  await h.api.loadChannels();
+  assert.equal(buttons()[0].disabled, true, 'the Hub decides');
+  voters = [voters[0]];
+  await h.api.loadChannels();
+  assert.equal(el('machines').style.display, 'none');
+}
+console.log('[PASS] TT-8c2: machines, last contact, confirmed forgetting');
 
 // Another Hub's history replaces what the page shows.
 {

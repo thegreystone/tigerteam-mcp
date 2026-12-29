@@ -951,7 +951,7 @@ class ClusterMergeTest extends ClusterTestNodes {
 		assertTrue(node.store.tryCastPersistedVote(round.targetEpoch(), node.cluster.nodeId(), null));
 		first.run();
 		committed.set(node.cluster.merge(), round);
-		assertNull(node.cluster.commitRound(round.targetEpoch(), soon(),
+		assertNull(node.cluster.commitRound(round.targetEpoch(), node.store.voterGeneration(), soon(),
 				java.util.Set.of(node.store.storageInstanceId()), Map.of(), 1, () -> {
 				}));
 	}
@@ -1033,6 +1033,8 @@ class ClusterMergeTest extends ClusterTestNodes {
 		long epoch = n[0].epoch();
 		before("0>1/api/cluster/vote", () -> {
 			// This Spoke belongs to the side that continues. No copy keeps its tasks.
+			// Its heartbeats carry the count that it read before. Such a one must not arrive after the vote.
+			cut.add("1>0/api/cluster/heartbeat");
 			try (var c = n[1].store.openConnection(); var st = c.createStatement()) {
 				st.executeUpdate("UPDATE cluster_meta SET task_revision=task_revision+100 WHERE id=1");
 			} catch (java.sql.SQLException e) {
@@ -1171,8 +1173,9 @@ class ClusterMergeTest extends ClusterTestNodes {
 		assertTrue(consent.ok(), consent.reason());
 		// The winner starts the same epoch, but in another round.
 		assertTrue(n[0].store.tryCastPersistedVote(90, n[0].cluster.nodeId(), null));
-		assertNull(n[0].cluster.commitRound(90, soon(), java.util.Set.of(mine.storageId()), Map.of(), 1, () -> {
-		}));
+		assertNull(n[0].cluster.commitRound(90, n[0].store.voterGeneration(), soon(),
+				java.util.Set.of(mine.storageId()), Map.of(), 1, () -> {
+				}));
 		assertEquals(90, n[0].epoch());
 		await(() -> "still waiting: " + state(), 10,
 				() -> n[1].cluster.mergeNotice().contains("did not start the epoch"));
@@ -1406,7 +1409,7 @@ class ClusterMergeTest extends ClusterTestNodes {
 		assertNotEquals(before.reconcile().termId(), after.reconcile().termId());
 		assertEquals(after.epoch(), after.reconcile().floor());
 		assertNull(n[1].cluster.currentHealth().reconcile().termId());
-		assertEquals(new HashSet<>(List.of(1)),
+		assertEquals(new HashSet<>(List.of(ClusterMerge.SUPPORT)),
 				new HashSet<>(n[0].store.listClusterVoters().stream().map(v -> v.reconcile()).toList()));
 	}
 }

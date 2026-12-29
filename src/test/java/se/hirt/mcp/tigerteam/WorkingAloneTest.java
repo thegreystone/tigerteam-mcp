@@ -102,6 +102,30 @@ class WorkingAloneTest extends ClusterTestNodes {
 		assertTrue(n[1].hub());
 	}
 
+	/** A waiting call must not write before the new Hub has begun its term. */
+	@Test
+	void aWaitingCallContinuesOnlyAfterTheHubHasStarted() throws Exception {
+		limits = new WorkingAlone.Limits(1500, 1000, 9000, 9000);
+		var n = cluster(2);
+		n[1].start();
+		var tooEarly = new CompletableFuture<Boolean>();
+		var call = new java.util.concurrent.atomic.AtomicReference<CompletableFuture<Void>>();
+		n[1].inside("recordLocalHubLeadership", () -> {
+			try {
+				call.get().get(1500, TimeUnit.MILLISECONDS);
+				tooEarly.complete(true);
+			} catch (java.util.concurrent.TimeoutException stillWaiting) {
+				tooEarly.complete(false);
+			} catch (Exception failed) {
+				tooEarly.completeExceptionally(failed);
+			}
+		});
+		call.set(CompletableFuture.runAsync(() -> n[1].write("waited")));
+		assertFalse(tooEarly.get(20, TimeUnit.SECONDS), "written before the term of this Hub");
+		call.get().get(20, TimeUnit.SECONDS);
+		assertTrue(n[1].hub() && n[1].has("waited"));
+	}
+
 	@Test
 	void twoOfFourElectOne() throws Exception {
 		limits = new WorkingAlone.Limits(1500, 1000, 9000, 9000);

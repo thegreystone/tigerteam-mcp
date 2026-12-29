@@ -63,7 +63,7 @@ Before Quarkus starts, `TigerTeamMain` inspects how the process was launched and
    - **RFC 6762 Multicast DNS (`224.0.0.251:5353`, `_tigerteam-mcp._tcp.local.`):** Advertises the Hub's `https://<lan-ip>:<lan-port>` TLS endpoint (setting `IP_MULTICAST_IF` per bound interface) when `TIGERTEAM_AUTH_TOKEN` is set. Private addresses come first, and at equal rank a wired interface comes before Wi-Fi. Every five seconds the server compares its interfaces. It opens or closes sockets for those that changed and announces its new address in `hub.json`, health answers, adverts and the voter list. A Spoke accepts another address of the same Hub in the same epoch once the old one no longer answers.
    - **Voter discovery.** Each LAN node also announces `_tigerteam-voter._tcp.local.`. At discovery and before a campaign, a Spoke checks hints against known voter stores using signed health, matching the cluster, store and advertised node. Remote loopback hints are discarded. Discovery cannot add a voter. Full cold-boot discovery requires upgraded peers and working multicast.
    - **Port changes.** If the port setting is unset and the default was busy, the fallback listener tries to bind `18089` before a campaign. Explicit zero stays ephemeral. If successful, it publishes the new port and URL together before pre-vote and serves both addresses for two lease periods. Snapshot imports compare voter identities and URLs even if the event sequence is unchanged.
-   - **Election.** A fresh store can bootstrap a new cluster. A verified replica must belong to the voter set and secure the local `hub.lock` before casting its ballot. In a multi-store cluster it needs proof of reachability and votes from a majority of distinct stores, counting itself.
+   - **Election.** A fresh store can bootstrap a new cluster. A verified replica must belong to the voter set and secure the local `hub.lock` before casting its ballot. In a multi-store cluster it needs proof of reachability and votes from a majority of distinct stores, counting itself. [Which machines vote](#which-machines-vote) says who belongs to the set and what applies while it changes.
    - **Candidate order.** One process per store holds `election.lock` for the attempt. Local processes favor the listener on `18089`, then live sessions, then port `8089`. Stores with more channel coordinators have a shorter delay. Next come stores with other live sessions, then idle stores. Sorted storage IDs break ties. This changes timing only.
    - **Local history.** Failover counts live coordinator sessions across the store. At cold boot before sessions rejoin, the store recognizes coordinator owners seen in the last seven days using up to 200 local node IDs retained for 30 days. History and local session hints stay out of snapshots.
 
@@ -218,6 +218,39 @@ serves, and `notice` names the machine whose firewall has to be checked.
 
 Forwarded tool calls wait up to 20 seconds for a Hub. If there is none, the error ends with the reason. All times can
 be changed in the [configuration](CONFIGURATION.md#1-environment-variables--system-properties).
+
+### Which machines vote
+
+`cluster_voters` lists the stores that elect the Hub. Only the Hub changes this list (`ClusterVoters`), and every replica
+gets it with the other rows.
+
+- **Joining.** A new store works as a Spoke at once. It gets its vote after its import: its heartbeat then names the
+  cluster and `stateVersion`, the version of the Hub's rows that it holds completely. A store that never finishes its
+  import never counts. Several new stores join one after the other. If the Hub fails before they are done, the others
+  may lack a majority until it is back.
+- **Leaving.** The Hub stores when it last heard from each voter (`last_contact_ms`, at most one write per hour). The next
+  Hub continues with these times. After 30 days of silence a voter loses its vote (`TIGERTEAM_VOTER_TTL_DAYS`). The Hub
+  counts from the last heartbeat that it received itself. For a voter that it has not heard yet, it adds one hour to
+  the stored time. So the vote never ends too early. The Hub must also have been running for one hour without a break.
+  Sleep, a clock jump or another network starts the hour again. So a laptop that slept for five weeks has time to find
+  the others. The 30 days begin with the update to this version, and a time in the future counts as now.
+- **Forget this machine.** The operator can end the vote of an offline machine at once, on the Console of the Hub.
+- **One change at a time.** The Hub first writes a change as pending (`pending_change`, `ADD` or `REMOVE`). It is
+  complete when a majority of the voters before the change and a majority of those after it have it. The
+  `stateVersion` of their heartbeats confirms that. Until then, elections, the live majority and the confirmation of tasks
+  need both majorities. A Hub without a majority completes the change when every voter in contact with it has it.
+  This way one of two machines can forget the other. If the voters change while [two Hubs](#when-hubs-meet) hold a
+  vote, that round ends without a new epoch and starts again.
+- **Taking a change back.** The majority from before still had to agree to everything, so this is always safe. The Hub
+  does it if a new store is gone for two lease periods, or if a machine that should lose its vote makes contact. After
+  a failover the next Hub completes the change or takes it back.
+- **Coming back.** A machine without a vote attaches, imports and gets a vote like a new one. Nothing is refused or
+  wiped. If it made changes of its own, [one history continues](#when-hubs-meet) and the other one is saved. An import
+  always takes over the voters of the Hub. So two sides that forgot each other become one cluster again.
+- **Older versions.** They do not confirm changes and do not know that one is pending. While an older voter is live, the
+  vote of a new store counts without confirmation, as before, and no voter is removed. Automatic removal also waits for older voters that are away.
+  *Forget this machine* needs the current version only on the live ones. Version `0.1.0` does not tell whether its
+  import is complete, so it gets its vote with its first heartbeat.
 
 ### Hubs of older versions
 

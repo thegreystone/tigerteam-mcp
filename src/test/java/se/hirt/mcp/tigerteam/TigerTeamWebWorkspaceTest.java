@@ -484,7 +484,7 @@ class TigerTeamWebWorkspaceTest {
 			assertTrue(degradedLocks.path("note").asString("").contains("Hub unreachable"),
 					"Expected replica fallback note during Hub outage: " + degradedLocks);
 
-			// All 6 mutating routes return 409 on Spoke
+			// All mutating routes return 409 on Spoke
 			RestAssured.given().contentType(ContentType.JSON).body(Map.of("channel", "blocked")).post("/api/channels")
 					.then().statusCode(409);
 			RestAssured.given().contentType(ContentType.JSON).body(Map.of("agentId", "coord"))
@@ -497,6 +497,9 @@ class TigerTeamWebWorkspaceTest {
 					.put("/api/channels/" + ch + "/docs").then().statusCode(409);
 			RestAssured.given().contentType(ContentType.JSON).body(Map.of("body", "x"))
 					.post("/api/channels/" + ch + "/messages").then().statusCode(409);
+			RestAssured.given().contentType(ContentType.JSON).body(Map.of())
+					.post("/api/machines/" + store.storageInstanceId() + "/forget").then().statusCode(409)
+					.body("error", org.hamcrest.Matchers.containsString("This node is a SPOKE"));
 
 			// The second local process reads the same database. It still needs the Hub's task state.
 			assertEquals("ESTABLISHED", baseline.tasksState());

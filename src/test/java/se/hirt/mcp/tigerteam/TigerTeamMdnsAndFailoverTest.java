@@ -334,9 +334,9 @@ class TigerTeamMdnsAndFailoverTest {
 			hub.nodeStore.joinChannel("warm", "coord", "Lead", "agy", null, null, "COORDINATOR", false, "seed");
 			a.nodeCluster.sendOrRecordHeartbeat();
 			b.nodeCluster.sendOrRecordHeartbeat();
+			awaitVoters(3, hub, a, b);
 			for (var peer : List.of(a, b)) {
 				peer.nodeCluster.syncSnapshotFromActiveHub();
-				assertEquals(3, peer.nodeStore.listClusterVoters().size());
 				assertTrue(peer.nodeStore.readPersistedReplicaState().hasDurableVerifiedState());
 			}
 			var streams = TigerTeamClusterService.class.getDeclaredField("hubStreams");
@@ -378,8 +378,7 @@ class TigerTeamMdnsAndFailoverTest {
 				var b = startTestClusterNode(root.resolve("b"), hub.baseUrl, secret, true, 0, 0)) {
 			a.nodeCluster.syncSnapshotFromActiveHub();
 			b.nodeCluster.syncSnapshotFromActiveHub();
-			assertEquals(3, a.nodeStore.listClusterVoters().size());
-			assertEquals(3, b.nodeStore.listClusterVoters().size());
+			awaitVoters(3, hub, a, b);
 			// Closing the Hub breaks SSE immediately and can start a campaign on a clean
 			// copy. Make both replicas stale first and exclude repairs until the Hub is down.
 			var started = new java.util.concurrent.atomic.AtomicLong();
@@ -588,7 +587,7 @@ class TigerTeamMdnsAndFailoverTest {
 					current.nodeCluster.sendOrRecordHeartbeat();
 					old.nodeCluster.sendOrRecordHeartbeat();
 					old.nodeCluster.syncSnapshotFromActiveHub();
-					assertEquals(3, old.nodeStore.listClusterVoters().size());
+					awaitVoters(3, hub, current, old);
 					oldUrl = old.nodeCluster.localLanTlsUrl();
 					staleSeq = old.nodeStore.globalLastEventSeq();
 				}
@@ -1095,6 +1094,7 @@ class TigerTeamMdnsAndFailoverTest {
 		assertEquals(10, config.leaseTimeoutSeconds());
 		assertEquals(86400, config.offlineMemberTtlSeconds());
 		assertEquals(2592000, config.reservedMemberTtlSeconds());
+		assertEquals(30, config.voterTtlDays());
 		assertEquals(900, config.offlineMemberStartupGraceSeconds());
 		assertEquals(5353, config.mdns().port());
 		assertEquals("224.0.0.251", config.mdns().group());
@@ -1275,7 +1275,7 @@ class TigerTeamMdnsAndFailoverTest {
 
 			spokeA1.nodeCluster.sendOrRecordHeartbeat();
 			spokeB1.nodeCluster.sendOrRecordHeartbeat();
-			assertEquals(3, hub1.nodeStore.listClusterVoters().size());
+			awaitVoters(3, hub1, spokeA1, spokeB1);
 
 			spokeA1.nodeCluster.syncSnapshotFromActiveHub();
 			spokeB1.nodeCluster.syncSnapshotFromActiveHub();
@@ -2500,7 +2500,7 @@ class TigerTeamMdnsAndFailoverTest {
 				TestClusterNode foreign = startTestClusterNode(root.resolve("foreign"), null, secret, false, 0, 0L)) {
 			spoke.nodeCluster.sendOrRecordHeartbeat();
 			spoke.nodeCluster.syncSnapshotFromActiveHub();
-			assertEquals(2, hub.nodeStore.listClusterVoters().size());
+			awaitVoters(2, hub, spoke);
 			var before = hub.nodeStore.readPersistedReplicaState();
 			var voters = hub.nodeStore.listClusterVoters();
 			assertEquals(Boolean.TRUE, hub.nodeCluster.getClusterStatus().hasMajority());
@@ -3094,6 +3094,18 @@ class TigerTeamMdnsAndFailoverTest {
 				+ svc.store.readPersistedReplicaState() + ", voters=" + svc.store.listClusterVoters());
 	}
 
+	/** A new store votes only after it and enough others have confirmed the change. */
+	private static void awaitVoters(int count, TestClusterNode ... nodes) throws Exception {
+		awaitConditionMs(15000, () -> {
+			for (var node : nodes) {
+				var voters = node.nodeStore.listClusterVoters();
+				if (voters.size() != count || voters.stream().anyMatch(v -> v.change() != null))
+					return false;
+			}
+			return true;
+		});
+	}
+
 	private static void awaitConditionMs(long timeoutMs, java.util.concurrent.Callable<Boolean> check)
 			throws Exception {
 		long deadline = System.currentTimeMillis() + timeoutMs;
@@ -3318,6 +3330,11 @@ class TigerTeamMdnsAndFailoverTest {
 			@Override
 			public int reservedMemberTtlSeconds() {
 				return 2592000;
+			}
+
+			@Override
+			public int voterTtlDays() {
+				return 30;
 			}
 
 			@Override

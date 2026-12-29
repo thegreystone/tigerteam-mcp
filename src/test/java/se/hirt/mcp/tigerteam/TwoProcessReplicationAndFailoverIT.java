@@ -193,11 +193,8 @@ class TwoProcessReplicationAndFailoverIT {
 			assertEquals(hubLanTlsLoopbackUrl, spokeAInitial.get("activeHubUrl").asString());
 			assertEquals(hubLanTlsLoopbackUrl, spokeBInitial.get("activeHubUrl").asString());
 
-			// Wait for Hub to record heartbeats from all 3 voters (hub + spokeA + spokeB)
-			awaitCondition("All 3 cluster nodes registered on Hub", Duration.ofSeconds(8), () -> {
-				JsonNode st = signedLoopbackGetJson(hubLoopbackUrl, "/api/cluster/status");
-				return st.path("nodes").size() >= 3 ? st : null;
-			});
+			// With fewer voters, the two Spokes could not elect a Hub below.
+			awaitThreeVoters(hubLoopbackUrl);
 
 			// 3. Direct RPC to a SPOKE must be rejected with HTTP 409 NotHubException
 			HttpResponse<String> spokeRpcReject = signedLoopbackPost(spokeALoopbackUrl, "/api/cluster/rpc",
@@ -656,10 +653,7 @@ class TwoProcessReplicationAndFailoverIT {
 			String s1Url = "http://127.0.0.1:" + isoSpoke1.boundHttpPort.get(20, TimeUnit.SECONDS);
 			String s2Url = "http://127.0.0.1:" + isoSpoke2.boundHttpPort.get(20, TimeUnit.SECONDS);
 
-			awaitCondition("3 voters registered on isoHub", Duration.ofSeconds(8), () -> {
-				JsonNode st = signedLoopbackGetJson(hubUrl, "/api/cluster/status");
-				return st.path("nodes").size() >= 3 ? st : null;
-			});
+			awaitThreeVoters(hubUrl);
 
 			String hubSess = initializeMcpHttpSession(hubUrl);
 			JsonNode joinJson = callMcpTool(hubUrl, hubSess, 2, "joinChannel",
@@ -1189,6 +1183,22 @@ class TwoProcessReplicationAndFailoverIT {
 	@FunctionalInterface
 	private interface PollSupplier<T> {
 		T get() throws Exception;
+	}
+
+	/**
+	 * A new store is listed at once, but it votes only after its import, and the stores join one
+	 * after the other. A Spoke that has a later event also has these voters.
+	 */
+	private void awaitThreeVoters(String hubUrl) throws Exception {
+		awaitCondition("3 voters without a pending change", Duration.ofSeconds(15), () -> {
+			JsonNode voters = signedLoopbackGetJson(hubUrl, "/api/cluster/status").path("voters");
+			if (voters.size() != 3)
+				return null;
+			for (JsonNode voter : voters)
+				if (voter.hasNonNull("change"))
+					return null;
+			return voters;
+		});
 	}
 
 	private static <T> T awaitCondition(String label, Duration timeout, PollSupplier<T> supplier) throws Exception {

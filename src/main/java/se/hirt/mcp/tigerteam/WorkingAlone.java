@@ -287,7 +287,7 @@ final class WorkingAlone {
 				+ (away.size() == 1 ? " is back." : " are back.");
 	}
 
-	private static String names(List<ClusterVoter> voters) {
+	static String names(List<ClusterVoter> voters) {
 		var names = voters.stream().map(v -> host(v.nodeId())).distinct().toList();
 		int last = names.size() - 1;
 		return last < 1 ? String.join("", names)

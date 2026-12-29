@@ -108,6 +108,37 @@ class TigerTeamConsoleTest {
 	}
 
 	@Test
+	void theHubSelectionHasItsOwnRouteEvenWithSpacesAroundTheAction() {
+		String url = api(channel());
+		var made = post(url, Map.of("name", "one", "description", "first"), 200);
+		for (String action : List.of("USE_HUB_TASKS", " USE_HUB_TASKS ")) {
+			var refused = post(url + "/" + made.path("taskId").asString(),
+					Map.of("action", action, "taskHistoryId", made.path("taskHistoryId").asString(), "expectedRevision",
+							made.path("task").path("revision").asLong()),
+					400);
+			assertTrue(refused.toString().contains("Hub selection route"), refused::toString);
+		}
+	}
+
+	@Test
+	void onlyTheLocalOperatorCanForgetAMachineAndOnlyWhileItIsAway() {
+		String gone = "gone-" + UUID.randomUUID(), url = "/api/machines/" + gone + "/forget";
+		store.upsertClusterVoter(gone, "gone-node", "http://127.0.0.1:1");
+		RestAssured.given().contentType(ContentType.JSON).header("Origin", "https://example.org").body("{}").post(url)
+				.then().statusCode(403);
+		RestAssured.given().contentType(ContentType.JSON).header("X-Forwarded-For", "203.0.113.42").body("{}").post(url)
+				.then().statusCode(403);
+		RestAssured.given().contentType(ContentType.TEXT).body("{}").post(url).then().statusCode(415);
+		assertTrue(store.listClusterVoters().stream().anyMatch(v -> v.storageInstanceId().equals(gone)));
+		post("/api/machines/" + store.storageInstanceId() + "/forget", Map.of(), 409);
+		post("/api/machines/unknown/forget", Map.of(), 400);
+		var forgotten = post(url, Map.of(), 200);
+		assertEquals(gone, forgotten.path("storageInstanceId").asString());
+		assertFalse(forgotten.path("pending").asBoolean(), "nobody else is there to confirm it");
+		assertTrue(store.listClusterVoters().stream().noneMatch(v -> v.storageInstanceId().equals(gone)));
+	}
+
+	@Test
 	void staleTransferAndEditsReturnTheCurrentTaskAndQueues() {
 		String url = api(channel());
 		var a = post(url, Map.of("name", "one", "description", "first"), 200);

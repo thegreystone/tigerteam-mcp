@@ -163,6 +163,13 @@ public interface TigerTeamConfig {
 	@WithDefault("2592000")
 	int reservedMemberTtlSeconds();
 
+	/**
+	 * Days without contact after which a machine loses its vote. Non-positive keeps it until
+	 * somebody forgets the machine.
+	 */
+	@WithDefault("30")
+	int voterTtlDays();
+
 	/** Time to allow reconnects after each Hub startup or promotion, in seconds. */
 	@WithDefault("900")
 	int offlineMemberStartupGraceSeconds();

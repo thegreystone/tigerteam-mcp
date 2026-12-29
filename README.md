@@ -296,9 +296,12 @@ for reviews, selectors and transfers.
   needs recovery.
 - **A machine does not start working alone.** The error of a tool call and `notice` in `getClusterStatus` say why. Most
   often one of the machines still runs an older version, or a machine with newer changes is running but cannot be
-  reached. In that case check its firewall. Reinstalling with a fresh data directory adds a voter and can raise the
-  number of machines required for a majority. After two consecutive election rounds where blocked callbacks cost it a
+  reached. In that case check its firewall. After two consecutive election rounds where blocked callbacks cost it a
   majority, a machine pauses for 60 seconds.
+- **A machine is gone for good, or was reinstalled with a fresh data directory.** The others still count it for a
+  majority. After 30 days without contact it loses its vote by itself (`TIGERTEAM_VOTER_TTL_DAYS`). To do that at once,
+  open **Machines** in the Console of the Hub and click **Forget this machine**. All machines that are online need the
+  current version for that. If a forgotten machine returns, it joins again by itself.
 - **An agent is gone from the roster:** By default the Hub removes a collaborator after 24 hours continuously
   `OFFLINE`, and it waits 15 minutes after startup, promotion or a long sleep. Automatic cleanup requires a live
   voter majority. The channel history and its documents are still there, and the name stays reserved for 30 days.

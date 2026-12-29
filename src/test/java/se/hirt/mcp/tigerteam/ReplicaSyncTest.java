@@ -321,7 +321,7 @@ class ReplicaSyncTest {
 				while (rows.next())
 					triggers.add(rows.getString(1));
 			}
-			assertEquals(16, triggers.size());
+			assertEquals(18, triggers.size());
 			for (var trigger : triggers)
 				st.execute("DROP TRIGGER " + trigger);
 			for (var column : List.of("state_version", "replica_tasks_state", "replica_tasks_epoch",
@@ -337,7 +337,7 @@ class ReplicaSyncTest {
 			try (var rows = st
 					.executeQuery("SELECT count(*) FROM sqlite_master WHERE type='trigger' AND name GLOB 'stale_*'")) {
 				assertTrue(rows.next());
-				assertEquals(16, rows.getInt(1));
+				assertEquals(18, rows.getInt(1));
 			}
 			db.setAutoCommit(false);
 			// A fully migrated sibling must start while another connection holds the writer.

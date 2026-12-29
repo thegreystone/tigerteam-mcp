@@ -151,6 +151,19 @@ public class TigerTeamStore implements AutoCloseable {
 
 	final Object writeLock = new Object();
 	private final TigerTeamTaskHub taskHub = new TigerTeamTaskHub(this);
+	// Needs the configuration, which is set after construction.
+	private volatile ClusterVoters clusterVoters;
+
+	private ClusterVoters voters() {
+		var current = clusterVoters;
+		if (current != null)
+			return current;
+		synchronized (writeLock) {
+			if (clusterVoters == null)
+				clusterVoters = new ClusterVoters(this, defaultLeaseDurationMs());
+			return clusterVoters;
+		}
+	}
 
 	TigerTeamTaskHub taskHub() {
 		return taskHub;
@@ -1034,21 +1047,55 @@ public class TigerTeamStore implements AutoCloseable {
 		return voterPresence(conn, nowMs).majority();
 	}
 
-	private record VoterPresence(int voters, int live) {
-		boolean majority() {
-			return voters == 0 || live > voters / 2;
-		}
+	private record VoterPresence(boolean majority, int live) {
 	}
 
 	private VoterPresence voterPresence(Connection conn, long nowMs) throws SQLException {
-		try (Statement st = conn.createStatement();
-				ResultSet rs = st.executeQuery("SELECT COUNT(*) FROM cluster_voters")) {
-			rs.next();
-			return new VoterPresence(rs.getInt(1), liveVoterIds(conn, nowMs).size());
+		var live = liveVoterIds(conn, nowMs);
+		return new VoterPresence(ClusterVoters.Sets.of(readVoters(conn)).majority(live), live.size());
+	}
+
+	List<TigerTeamModel.VoterInfo> voterList(long nowMs) {
+		try (Connection conn = openConnection()) {
+			return voters().list(conn, nowMs);
+		} catch (SQLException e) {
+			throw new IllegalStateException("Cannot read the voters", e);
 		}
 	}
 
-	private Set<String> liveVoterIds(Connection conn, long nowMs) throws SQLException {
+	/** A Hub that has just stepped down may already hold the voters of the next one. */
+	private boolean ownsVoters(Connection conn) throws SQLException {
+		return !foreign(ClusterHistory.writer(conn));
+	}
+
+	/**
+	 * The operator says that this machine does not come back.
+	 *
+	 * @return whether other machines have to confirm this first
+	 */
+	boolean forgetVoter(String voterStorageId, long nowMs) {
+		boolean pending;
+		synchronized (writeLock) {
+			try (var tx = beginWrite()) {
+				if (!ownsVoters(tx.connection))
+					throw new IllegalStateException("Another Hub keeps the list of machines now. Try again there.");
+				pending = voters().forget(tx.connection, voterStorageId, nowMs);
+				tx.commitHubChange();
+			} catch (SQLException e) {
+				throw new IllegalStateException("Failed to forget the machine", e);
+			}
+		}
+		taskHub.votersChanged();
+		return pending;
+	}
+
+	void networkChanged() {
+		synchronized (writeLock) {
+			voters().networkChanged();
+		}
+	}
+
+	Set<String> liveVoterIds(Connection conn, long nowMs) throws SQLException {
 		LeaseWindow window = leases;
 		Set<String> live = new LinkedHashSet<>();
 		try (PreparedStatement ps = conn.prepareStatement("""
@@ -1276,11 +1323,14 @@ public class TigerTeamStore implements AutoCloseable {
 	 * Starts a new term of this store. Its own vote must already hold the epoch, and any vote for a
 	 * later one stops it.
 	 *
+	 * @param voterGeneration
+	 *            the {@link Electorate#generation()} of the voters that the votes were counted for.
+	 *            A Hub can admit a store or let go of one while it asks for votes.
 	 * @param deadline
 	 *            the last {@link System#nanoTime()} at which it may start, checked by the only
 	 *            writer
 	 */
-	void raiseHubEpoch(long target, String hubNodeId, long deadline) {
+	void raiseHubEpoch(long target, String hubNodeId, long voterGeneration, long deadline) {
 		synchronized (writeLock) {
 			try (var tx = beginWrite()) {
 				var conn = tx.connection;
@@ -1288,6 +1338,8 @@ public class TigerTeamStore implements AutoCloseable {
 				if (replicaHead(conn).floor() != target || state.votedForEpoch() != target
 						|| !hubNodeId.equals(state.votedForNodeId()))
 					throw new IllegalStateException("Epoch " + target + " is no longer reserved for " + hubNodeId);
+				if (voterGeneration(conn) != voterGeneration)
+					throw new IllegalStateException(ClusterMerge.OTHER_VOTERS);
 				if (System.nanoTime() - deadline > 0)
 					throw new IllegalStateException(ClusterMerge.TOO_LONG);
 				ClusterHistory.begin(conn, target, storageInstanceId);
@@ -1740,14 +1792,19 @@ public class TigerTeamStore implements AutoCloseable {
 	}
 
 	long voterGeneration() {
-		try (Connection conn = openConnection();
-				Statement st = conn.createStatement();
+		try (Connection conn = openConnection()) {
+			return voterGeneration(conn);
+		} catch (SQLException e) {
+			throw new IllegalStateException("Cannot read membership generation", e);
+		}
+	}
+
+	private static long voterGeneration(Connection conn) throws SQLException {
+		try (Statement st = conn.createStatement();
 				ResultSet rs = st.executeQuery("SELECT voter_generation FROM cluster_meta WHERE id=1")) {
 			if (!rs.next())
 				throw new SQLException("Missing membership generation");
 			return rs.getLong(1);
-		} catch (SQLException e) {
-			throw new IllegalStateException("Cannot read membership generation", e);
 		}
 	}
 
@@ -1802,6 +1859,19 @@ public class TigerTeamStore implements AutoCloseable {
 					return "";
 				return rs.getString(1);
 			}
+		}
+	}
+
+	private static void installVoter(Connection conn, ClusterVoter v, String updatedAt) throws SQLException {
+		upsertClusterVoterInTx(conn, v.storageInstanceId(), v.nodeId(), v.clusterUrl(), updatedAt, v.reconcile());
+		if (v.change() == null && v.lastContactMs() == null)
+			return;
+		try (PreparedStatement ps = conn.prepareStatement(
+				"UPDATE cluster_voters SET pending_change=?,last_contact_ms=? WHERE storage_instance_id=?")) {
+			ps.setString(1, v.change());
+			ps.setObject(2, v.lastContactMs());
+			ps.setString(3, v.storageInstanceId());
+			ps.executeUpdate();
 		}
 	}
 
@@ -1928,6 +1998,20 @@ public class TigerTeamStore implements AutoCloseable {
 		return new ElectionPreference(0, 0, false);
 	}
 
+	/** The voters, and a number that changes with every change of the set. */
+	record Electorate(List<ClusterVoter> voters, long generation) {
+	}
+
+	Electorate electorate() {
+		try (Connection conn = openConnection()) {
+			// In this order. A change in between then looks like a later one, and the round starts again.
+			long generation = voterGeneration(conn);
+			return new Electorate(readVoters(conn), generation);
+		} catch (SQLException e) {
+			throw new IllegalStateException("Cannot read the voters", e);
+		}
+	}
+
 	public List<ClusterVoter> listClusterVoters() {
 		try (Connection conn = openConnection()) {
 			return readVoters(conn);
@@ -1939,7 +2023,7 @@ public class TigerTeamStore implements AutoCloseable {
 	static List<ClusterVoter> readVoters(Connection conn) throws SQLException {
 		List<ClusterVoter> out = new ArrayList<>();
 		try (PreparedStatement ps = conn.prepareStatement("""
-				SELECT storage_instance_id, node_id, cluster_url, updated_at, reconcile
+				SELECT storage_instance_id, node_id, cluster_url, updated_at, reconcile, pending_change, last_contact_ms
 				FROM cluster_voters
 				ORDER BY storage_instance_id ASC
 				"""); ResultSet rs = ps.executeQuery()) {
@@ -1947,14 +2031,16 @@ public class TigerTeamStore implements AutoCloseable {
 				int reconcile = rs.getInt(5);
 				// Ask before the next column is read. An older version has no value here.
 				boolean older = rs.wasNull();
+				long contact = rs.getLong(7);
+				boolean unknown = rs.wasNull();
 				out.add(new ClusterVoter(rs.getString(1), rs.getString(2), rs.getString(3), rs.getString(4),
-						older ? null : reconcile));
+						older ? null : reconcile, rs.getString(6), unknown ? null : contact));
 			}
 			return out;
 		}
 	}
 
-	private record VoterEndpoint(String storage, String node, String url, Integer reconcile) {
+	private record VoterEndpoint(String storage, String node, String url, Integer reconcile, String change) {
 	}
 
 	private static Set<VoterEndpoint> voterEndpoints(List<ClusterVoter> voters) {
@@ -1962,7 +2048,8 @@ public class TigerTeamStore implements AutoCloseable {
 		if (voters != null) {
 			for (ClusterVoter v : voters) {
 				if (v != null)
-					endpoints.add(new VoterEndpoint(v.storageInstanceId(), v.nodeId(), v.clusterUrl(), v.reconcile()));
+					endpoints.add(new VoterEndpoint(v.storageInstanceId(), v.nodeId(), v.clusterUrl(), v.reconcile(),
+							v.change()));
 			}
 		}
 		return endpoints;
@@ -2242,7 +2329,8 @@ public class TigerTeamStore implements AutoCloseable {
 			"channel_locks", List.of("INSERT", "UPDATE", "DELETE"), "processed_requests",
 			List.of("INSERT", "UPDATE", "DELETE"), ReservedMembers.TABLE, List.of("INSERT", "UPDATE", "DELETE"),
 			ClusterHistory.TABLE, List.of("INSERT", "UPDATE", "DELETE"), "cluster_meta",
-			List.of("UPDATE OF task_digest", "UPDATE OF quiet_progress"));
+			List.of("UPDATE OF task_digest", "UPDATE OF quiet_progress"), "cluster_voters",
+			List.of("UPDATE OF pending_change", "UPDATE OF last_contact_ms"));
 
 	private static String staleTrigger(String table, String operation) {
 		return "stale_" + table + "_" + operation.replace(' ', '_');
@@ -2265,14 +2353,17 @@ public class TigerTeamStore implements AutoCloseable {
 				"processed_requests", "local_node_history", "local_campaign_sessions", "cluster_voters",
 				"cluster_nodes", "channel_tasks", "channel_task_counters", "channel_task_requests", "task_request_id",
 				"idx_channel_events_channel_cseq", "idx_channel_events_channel_seq", "idx_member_offline_event",
-				"voter_generation_INSERT", "voter_generation_DELETE", ReservedMembers.TABLE, ClusterHistory.TABLE,
-				ClusterHistory.COPIES, ClusterHistory.SOURCE_TRIGGER, HistoryResets.TABLE, SavedHistories.TABLE)))
+				"voter_generation_INSERT", "voter_generation_DELETE", "voter_generation_CHANGE", ReservedMembers.TABLE,
+				ClusterHistory.TABLE, ClusterHistory.COPIES, ClusterHistory.SOURCE_TRIGGER, HistoryResets.TABLE,
+				SavedHistories.TABLE)))
 			return false;
 		if (!hasColumn(st.getConnection(), "channel_members", "last_tool_call_at")
 				|| !hasColumn(st.getConnection(), "channel_members", "waiting_until_ms")
 				|| !hasColumn(st.getConnection(), "channel_events", "channel_seq")
 				|| !hasColumn(st.getConnection(), "channel_events", "housekeeping")
-				|| !hasColumn(st.getConnection(), "cluster_voters", "reconcile"))
+				|| !hasColumn(st.getConnection(), "cluster_voters", "reconcile")
+				|| !hasColumn(st.getConnection(), "cluster_voters", "pending_change")
+				|| !hasColumn(st.getConnection(), "cluster_voters", "last_contact_ms"))
 			return false;
 		for (var entry : STALE_OPERATIONS.entrySet())
 			for (String op : entry.getValue())
@@ -2459,6 +2550,12 @@ public class TigerTeamStore implements AutoCloseable {
 						)
 						""");
 				ensureColumn(conn, "cluster_voters", "reconcile", "INTEGER");
+				ensureColumn(conn, "cluster_voters", "pending_change", "TEXT");
+				ensureColumn(conn, "cluster_voters", "last_contact_ms", "INTEGER");
+				st.execute(
+						"CREATE TRIGGER IF NOT EXISTS voter_generation_CHANGE AFTER UPDATE OF pending_change ON cluster_voters"
+								+ " WHEN OLD.pending_change IS NOT NEW.pending_change"
+								+ " BEGIN UPDATE cluster_meta SET voter_generation=voter_generation+1 WHERE id=1; END");
 				for (String op : List.of("INSERT", "DELETE")) {
 					st.execute("CREATE TRIGGER IF NOT EXISTS voter_generation_" + op + " AFTER " + op
 							+ " ON cluster_voters BEGIN UPDATE cluster_meta SET voter_generation=voter_generation+1 WHERE id=1; END");
@@ -7325,6 +7422,7 @@ public class TigerTeamStore implements AutoCloseable {
 		long expiresAt = nowMs + Math.max(500L, leaseDurationMs);
 		String nowIso = Instant.ofEpochMilli(nowMs).toString();
 		List<StoreMutation> emitted = new ArrayList<>();
+		boolean voterChanges = false;
 
 		synchronized (writeLock) {
 			try {
@@ -7345,7 +7443,11 @@ public class TigerTeamStore implements AutoCloseable {
 						boolean own = storageInstanceId.equals(voterStorageId);
 						if (!own || (mode == ClusterMode.HUB && nodeId.equals(localActivityNode))) {
 							String current = readVoterUrl(conn, voterStorageId, own ? null : nodeId, nowMs);
-							if (current == null
+							if (current == null && !own) {
+								// It works as a Spoke at once. It gets a vote when it has a complete copy.
+								changed = ownsVoters(conn) && ClusterVoters.complete(conn, req) && voters().admit(conn,
+										voterStorageId, nodeId, voterUrl, req.reconcile(), nowMs);
+							} else if (current == null
 									|| (!current.isEmpty() && (!loopbackUrl(voterUrl) || loopbackUrl(current)))) {
 								changed = upsertClusterVoterInTx(conn, voterStorageId, nodeId, voterUrl, nowIso,
 										req.reconcile());
@@ -7404,6 +7506,9 @@ public class TigerTeamStore implements AutoCloseable {
 								timing.executeUpdate();
 							}
 					}
+					if (!voterStorageId.isEmpty() && ownsVoters(conn))
+						voterChanges = voters().heard(conn, req, voterStorageId, nowMs);
+					changed |= voterChanges;
 
 					for (ChannelAgentRef disc : disconnected) {
 						if (disc != null && disc.channel() != null && disc.agentId() != null) {
@@ -7481,6 +7586,8 @@ public class TigerTeamStore implements AutoCloseable {
 		fireMutations(emitted);
 		if (mode == ClusterMode.SPOKE)
 			taskHub.reported(req.storageInstanceId(), req.taskState());
+		if (voterChanges)
+			taskHub.votersChanged();
 	}
 
 	public void markNodeOffline(String rawDeadNodeId, String reason, long nowMs) {
@@ -7523,6 +7630,7 @@ public class TigerTeamStore implements AutoCloseable {
 			leases = new LeaseWindow(UUID.randomUUID().toString(), Map.copyOf(credits));
 			hubSinceMs = nowMs;
 			lastSweepMs = nowMs;
+			voters().promoted(nowMs);
 		}
 	}
 
@@ -7530,6 +7638,7 @@ public class TigerTeamStore implements AutoCloseable {
 		synchronized (writeLock) {
 			hubSinceMs = Long.MAX_VALUE;
 			lastSweepMs = Long.MAX_VALUE;
+			voters().stopped();
 		}
 	}
 
@@ -7620,10 +7729,15 @@ public class TigerTeamStore implements AutoCloseable {
 	}
 
 	public int expireStaleLeases(long nowMs, String localHubNodeId) {
+		return expireStaleLeases(nowMs, System.nanoTime(), localHubNodeId);
+	}
+
+	int expireStaleLeases(long nowMs, long nanos, String localHubNodeId) {
 		String nowIso = Instant.ofEpochMilli(nowMs).toString();
 		String hubNode = localHubNodeId != null ? localHubNodeId.trim() : "";
 		List<StoreMutation> emitted = new ArrayList<>();
 		int transitions = 0;
+		boolean voterChanges;
 
 		synchronized (writeLock) {
 			try {
@@ -7693,8 +7807,10 @@ public class TigerTeamStore implements AutoCloseable {
 					// Advisory locks: lapsed leases and locks whose owner is no longer a member.
 					transitions += sweepLocksInTx(conn, nowMs, nowIso, emitted);
 
+					voterChanges = ownsVoters(conn) && voters().sweep(conn, nowMs, nanos,
+							ClusterVoters.DAY_MS * Math.max(0, config.voterTtlDays()));
 					boolean taskChanges = taskHub.sweep(conn, nowMs, emitted, false);
-					if (transitions > 0 || taskChanges)
+					if (transitions > 0 || voterChanges || taskChanges)
 						bumpState(conn);
 					tx.finish();
 					if (taskChanges)
@@ -7706,6 +7822,8 @@ public class TigerTeamStore implements AutoCloseable {
 		}
 
 		fireMutations(emitted);
+		if (voterChanges)
+			taskHub.votersChanged();
 		return transitions;
 	}
 
@@ -8821,8 +8939,7 @@ public class TigerTeamStore implements AutoCloseable {
 		if (snapshot.voters() != null) {
 			for (ClusterVoter v : snapshot.voters()) {
 				if (v != null && v.storageInstanceId() != null && !v.storageInstanceId().isBlank()) {
-					upsertClusterVoterInTx(conn, v.storageInstanceId(), v.nodeId(), v.clusterUrl(),
-							v.updatedAt() != null ? v.updatedAt() : importNowIso, v.reconcile());
+					installVoter(conn, v, v.updatedAt() != null ? v.updatedAt() : importNowIso);
 				}
 			}
 		}

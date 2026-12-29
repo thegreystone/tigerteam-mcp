@@ -69,6 +69,7 @@ final class TigerTeamTaskHub {
 	private volatile Runnable signal = () -> {
 	};
 	private int reported, quorum, participants;
+	private boolean enough;
 	private Map<String, Object> conflicts = Map.of();
 
 	TigerTeamTaskHub(TigerTeamStore store) {
@@ -157,9 +158,27 @@ final class TigerTeamTaskHub {
 		publish(ready);
 	}
 
+	/**
+	 * Without this, the Hub would wait for ever for the tasks of a machine that is no voter any
+	 * more.
+	 */
+	void votersChanged() {
+		if (established || epoch == 0)
+			return;
+		List<StoreMutation> ready;
+		synchronized (store.writeLock) {
+			if (established || epoch == 0)
+				return;
+			ready = consider();
+		}
+		publish(ready);
+	}
+
 	private void assess(Connection c) throws SQLException {
 		var voters = TigerTeamStore.readVoters(c);
-		quorum = voters.size() / 2 + 1;
+		var sets = ClusterVoters.Sets.of(voters);
+		java.util.Set<String> heard = new java.util.HashSet<>(java.util.Set.of(store.storageInstanceId()));
+		quorum = sets.quorum();
 		if (participants > 0)
 			quorum = Math.min(quorum, participants);
 		reported = 0;
@@ -174,10 +193,12 @@ final class TigerTeamTaskHub {
 			if (!reports.containsKey(id))
 				continue;
 			reported++;
+			heard.add(id);
 			var theirs = reports.get(id);
 			if (TigerTeamTaskReplication.conflict(theirs, ours))
 				ahead.put(id, obj("node", v.nodeId(), "local", ours, "reported", theirs));
 		}
+		enough = sets.majority(heard) || participants > 0 && reported >= participants;
 		conflicts = ahead;
 	}
 
@@ -186,7 +207,7 @@ final class TigerTeamTaskHub {
 		try (var tx = store.beginWrite()) {
 			var c = tx.connection;
 			assess(c);
-			if (reported < quorum || !conflicts.isEmpty()) {
+			if (!enough || !conflicts.isEmpty()) {
 				return null;
 			}
 			establish(c, events);
@@ -352,7 +373,7 @@ final class TigerTeamTaskHub {
 				boolean resolve = op.equals("updateTask") && "USE_HUB_TASKS".equals(str(a, "action"));
 				if (resolve) {
 					assess(c);
-					if (established || reported < quorum || conflicts.isEmpty() || !a.containsKey("taskHistoryId")
+					if (established || !enough || conflicts.isEmpty() || !a.containsKey("taskHistoryId")
 							|| !before.history().equals(str(a, "taskHistoryId"))
 							|| TigerTeamTasks.number(a, "expectedRevision") != before.stamp().taskRevision())
 						throw new IllegalArgumentException(
