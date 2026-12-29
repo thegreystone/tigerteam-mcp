@@ -35,6 +35,7 @@ import io.quarkus.runtime.annotations.RegisterForReflection;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * Immutable domain types for channels, roles, agents, document ACLs, revisions, events, and hub
@@ -411,7 +412,14 @@ public final class TigerTeamModel {
 	public record NodeHeartbeatRequest(String nodeId, ClusterMode mode, long epoch, String baseUrl, String os,
 			String arch, List<ChannelAgentRef> activeAgents, List<ChannelAgentRef> disconnectedAgents,
 			String storageInstanceId, String clusterUrl, String serverVersion, int protocolVersion, String clusterId,
-			TaskStamp taskState) {
+			TaskStamp taskState, @JsonInclude(JsonInclude.Include.NON_NULL) Integer reconcile) {
+		public NodeHeartbeatRequest(String nodeId, ClusterMode mode, long epoch, String baseUrl, String os, String arch,
+				List<ChannelAgentRef> activeAgents, List<ChannelAgentRef> disconnectedAgents, String storageInstanceId,
+				String clusterUrl, String serverVersion, int protocolVersion, String clusterId, TaskStamp taskState) {
+			this(nodeId, mode, epoch, baseUrl, os, arch, activeAgents, disconnectedAgents, storageInstanceId,
+					clusterUrl, serverVersion, protocolVersion, clusterId, taskState, null);
+		}
+
 		public NodeHeartbeatRequest(String nodeId, ClusterMode mode, long epoch, String baseUrl, String os, String arch,
 				List<ChannelAgentRef> activeAgents, List<ChannelAgentRef> disconnectedAgents, String storageInstanceId,
 				String clusterUrl, String serverVersion, int protocolVersion, String clusterId) {
@@ -446,8 +454,113 @@ public final class TigerTeamModel {
 		}
 	}
 
+	/**
+	 * @param reconcile
+	 *            what this store last reported, see {@link ClusterMerge#SUPPORT}. Null for a
+	 *            version without it.
+	 */
 	@RegisterForReflection
-	public record ClusterVoter(String storageInstanceId, String nodeId, String clusterUrl, String updatedAt) {
+	public record ClusterVoter(String storageInstanceId, String nodeId, String clusterUrl, String updatedAt,
+			@JsonInclude(JsonInclude.Include.NON_NULL) Integer reconcile) {
+		public ClusterVoter(String storageInstanceId, String nodeId, String clusterUrl, String updatedAt) {
+			this(storageInstanceId, nodeId, clusterUrl, updatedAt, null);
+		}
+	}
+
+	/**
+	 * What one store says about its history. Two of these decide which history continues.
+	 *
+	 * @param epoch
+	 *            the epoch of the rows
+	 * @param floor
+	 *            the highest epoch that this store or one it can reach has served, imported, voted
+	 *            for or marked as pending
+	 * @param canLead
+	 *            false if an interrupted import left this store without a proven copy
+	 * @param liveVoters
+	 *            the voters that count for the majority now, including this store
+	 * @param reachable
+	 *            the other stores that this one can call now
+	 * @param changes
+	 *            agent events and quiet progress after the split from the other side. Null before
+	 *            the split is known.
+	 */
+	@RegisterForReflection
+	public record HistorySide(String storageId, String nodeId, String url, ClusterMode mode, Long epoch, Long floor,
+			List<ClusterTerm> terms, Long seq, Long progress, Long taskRevision, Boolean canLead, Boolean majority,
+			Integer liveVoters, List<ClusterVoter> reachable, Long changes) {
+		public HistorySide {
+			epoch = epoch == null ? 0L : epoch;
+			floor = floor == null ? 0L : floor;
+			terms = terms == null ? List.of() : terms;
+			seq = seq == null ? 0L : seq;
+			progress = progress == null ? 0L : progress;
+			taskRevision = taskRevision == null ? 0L : taskRevision;
+			canLead = Boolean.TRUE.equals(canLead);
+			majority = Boolean.TRUE.equals(majority);
+			liveVoters = liveVoters == null ? 0 : liveVoters;
+			reachable = reachable == null ? List.of() : reachable;
+		}
+	}
+
+	/**
+	 * One step between two stores that compare or join their histories, see {@link ClusterMerge}.
+	 *
+	 * @param vote
+	 *            whether the round needs the vote of the side that gives way
+	 */
+	@RegisterForReflection
+	public record ReconcileRequest(String clusterId, String step, HistorySide side, MergePermission round, Boolean vote,
+			String hubUrl, SplitReport report) {
+		public ReconcileRequest(String clusterId, String step, HistorySide side, MergePermission round, Boolean vote,
+				String hubUrl) {
+			this(clusterId, step, side, round, vote, hubUrl, null);
+		}
+	}
+
+	/**
+	 * How many changes per channel a machine had to replace, and where it saved them.
+	 *
+	 * @param atLeast
+	 *            the channels that can have more changes than their number says
+	 */
+	@RegisterForReflection
+	public record SplitReport(String node, String file, String savedAt, Map<String, Integer> changes,
+			Set<String> atLeast) {
+	}
+
+	@RegisterForReflection
+	public record ReconcileReply(boolean ok, String reason, HistorySide side, MergePermission round) {
+	}
+
+	/** The one round in which a store may take the place of a Hub that still serves. */
+	@RegisterForReflection
+	public record MergePermission(String roundId, String winnerStorageId, long targetEpoch) {
+	}
+
+	/**
+	 * Part of a health answer.
+	 *
+	 * @param permission
+	 *            on a Hub that is about to yield
+	 * @param roundId
+	 *            the round that started the current term of this Hub, if one did
+	 * @param majority
+	 *            whether most voters are in contact with this Hub, null for a Spoke
+	 */
+	@RegisterForReflection
+	@JsonInclude(JsonInclude.Include.NON_NULL)
+	public record ReconcileState(int version, long floor, String termId, String roundId, MergePermission permission,
+			Boolean majority, Integer live) {
+	}
+
+	/**
+	 * @param electorate
+	 *            the storage IDs that must all agree. Null if the candidate has a live majority of
+	 *            its own voters, which then decides as usual.
+	 */
+	@RegisterForReflection
+	public record MergeBallot(MergePermission round, List<String> electorate) {
 	}
 
 	@RegisterForReflection
@@ -457,7 +570,19 @@ public final class TigerTeamModel {
 
 	@RegisterForReflection
 	public record VoteRequest(String clusterId, String candidateNodeId, String candidateStorageId, String candidateUrl,
-			long candidateEpoch, long lastLogEpoch, long lastLogSeq, boolean abdicationHandoff) {
+			long candidateEpoch, long lastLogEpoch, long lastLogSeq, boolean abdicationHandoff,
+			@JsonInclude(JsonInclude.Include.NON_NULL) Integer reconcile,
+			@JsonInclude(JsonInclude.Include.NON_NULL) MergeBallot merge) {
+		public VoteRequest(String clusterId, String candidateNodeId, String candidateStorageId, String candidateUrl,
+				long candidateEpoch, long lastLogEpoch, long lastLogSeq, boolean abdicationHandoff) {
+			this(clusterId, candidateNodeId, candidateStorageId, candidateUrl, candidateEpoch, lastLogEpoch, lastLogSeq,
+					abdicationHandoff, null, null);
+		}
+
+		VoteRequest at(long epoch) {
+			return new VoteRequest(clusterId, candidateNodeId, candidateStorageId, candidateUrl, epoch, lastLogEpoch,
+					lastLogSeq, abdicationHandoff, reconcile, merge);
+		}
 	}
 
 	@RegisterForReflection
@@ -710,7 +835,15 @@ public final class TigerTeamModel {
 	public record HubHealth(String nodeId, ClusterMode mode, long epoch, long globalLastSeq, String localUrl,
 			String activeHubUrl, String os, String arch, String dataDir, String startedAt, String clusterId,
 			String storageInstanceId, int protocolVersion, int minProtocolVersion, TaskStamp taskState,
-			Long stateVersion) {
+			Long stateVersion, @JsonInclude(JsonInclude.Include.NON_NULL) ReconcileState reconcile) {
+		public HubHealth(String nodeId, ClusterMode mode, long epoch, long globalLastSeq, String localUrl,
+				String activeHubUrl, String os, String arch, String dataDir, String startedAt, String clusterId,
+				String storageInstanceId, int protocolVersion, int minProtocolVersion, TaskStamp taskState,
+				Long stateVersion) {
+			this(nodeId, mode, epoch, globalLastSeq, localUrl, activeHubUrl, os, arch, dataDir, startedAt, clusterId,
+					storageInstanceId, protocolVersion, minProtocolVersion, taskState, stateVersion, null);
+		}
+
 		public HubHealth(String nodeId, ClusterMode mode, long epoch, long globalLastSeq, String localUrl,
 				String activeHubUrl, String os, String arch, String dataDir, String startedAt, String clusterId,
 				String storageInstanceId, int protocolVersion, int minProtocolVersion, TaskStamp taskState) {
@@ -751,12 +884,29 @@ public final class TigerTeamModel {
 			long heartbeatErrors, String lastError, String lastErrorAt) {
 	}
 
+	/** A saved history on this machine that no longer continues. */
+	@RegisterForReflection
+	public record HistoryCopy(String file, long sizeBytes, String savedAt) {
+	}
+
 	@RegisterForReflection
 	public record ClusterStatus(String nodeId, ClusterMode mode, long epoch, long globalLastSeq, String localUrl,
 			String lanTlsUrl, boolean lanEnabled, String activeHubNodeId, String activeHubUrl,
 			int heartbeatIntervalSeconds, int leaseTimeoutSeconds, List<NodeLeaseInfo> nodes, boolean mdnsEnabled,
 			List<TigerTeamMdnsService.DiscoveredPeer> mdnsPeers, int protocolVersion, int minProtocolVersion,
-			Boolean hasMajority, String backupError, String nodesSource, ReplicationMetrics replication) {
+			Boolean hasMajority, String backupError, String nodesSource, ReplicationMetrics replication,
+			@JsonInclude(JsonInclude.Include.NON_NULL) String notice,
+			@JsonInclude(JsonInclude.Include.NON_EMPTY) List<HistoryCopy> historyCopies) {
+		public ClusterStatus(String nodeId, ClusterMode mode, long epoch, long globalLastSeq, String localUrl,
+				String lanTlsUrl, boolean lanEnabled, String activeHubNodeId, String activeHubUrl,
+				int heartbeatIntervalSeconds, int leaseTimeoutSeconds, List<NodeLeaseInfo> nodes, boolean mdnsEnabled,
+				List<TigerTeamMdnsService.DiscoveredPeer> mdnsPeers, int protocolVersion, int minProtocolVersion,
+				Boolean hasMajority, String backupError, String nodesSource, ReplicationMetrics replication) {
+			this(nodeId, mode, epoch, globalLastSeq, localUrl, lanTlsUrl, lanEnabled, activeHubNodeId, activeHubUrl,
+					heartbeatIntervalSeconds, leaseTimeoutSeconds, nodes, mdnsEnabled, mdnsPeers, protocolVersion,
+					minProtocolVersion, hasMajority, backupError, nodesSource, replication, null, null);
+		}
+
 		public ClusterStatus(String nodeId, ClusterMode mode, long epoch, long globalLastSeq, String localUrl,
 				String lanTlsUrl, boolean lanEnabled, String activeHubNodeId, String activeHubUrl,
 				int heartbeatIntervalSeconds, int leaseTimeoutSeconds, List<NodeLeaseInfo> nodes, boolean mdnsEnabled,

@@ -63,6 +63,7 @@ class TigerTeamWatchTest {
 	private volatile boolean failWait, failAfterTail;
 	private volatile boolean unadopted, delayQuietResponses;
 	private volatile long tail = 106;
+	private volatile Long resets;
 	private volatile BiFunction<String, Long, JsonNode> reply = (name, after) -> page(after, after);
 	private String endpoint;
 	private final ByteArrayOutputStream stdout = new ByteArrayOutputStream();
@@ -123,6 +124,8 @@ class TigerTeamWatchTest {
 						unadopted = false;
 					} else if (!legacy)
 						status.put("clusterId", "test-cluster");
+					if (resets != null)
+						status.put("historyResets", resets);
 					inner = status;
 				} else if (tool.equals("listChannels")) {
 					inner = Map.of("channels",
@@ -245,6 +248,37 @@ class TigerTeamWatchTest {
 		assertTrue(calls.getFirst().path("relevantToMeOnly").asBoolean());
 		assertFalse(calls.getFirst().path("includeMessageBodies").asBoolean(true));
 		assertEquals("DELETE", methods.getLast());
+	}
+
+	@Test
+	void replacedEventsAreReadAgainAfterARestartToo() {
+		resets = 2L;
+		// The new history is shorter than the old cursor. That is no divergence.
+		tail = 104;
+		reply = (name, after) -> {
+			if (after == 120)
+				return page(120, 104, event(104, "gemini")).put("historyResets", 2).put("historyReset", true)
+						.put("historyResetAfterSeq", 100).put("historyResetTruncated", true);
+			return page(after, 104, event(102, "gemini"), event(104, "gemini")).put("historyResets", 2);
+		};
+		assertEquals(0, run("--once", "--after", "120", "--history-resets", "1", "--max-wait", "7"), stderr::toString);
+		JsonNode batch = JSON.readTree(stdout.toByteArray());
+		assertEquals("100", batch.path("afterSeq").asString());
+		assertEquals("104", batch.path("lastSeq").asString());
+		assertEquals("2", batch.path("historyResets").asString());
+		assertTrue(batch.path("historyReset").asBoolean());
+		assertTrue(batch.path("historyResetTruncated").asBoolean());
+		assertEquals(2, batch.path("events").size());
+		assertEquals(List.of(120L, 100L), calls.stream().map(a -> a.path("afterSeq").asLong()).toList());
+		assertEquals(List.of(1L, 2L), calls.stream().map(a -> a.path("knownResets").asLong()).toList());
+	}
+
+	@Test
+	void aGatewayWithoutResetsGetsNoNewArgument() {
+		reply = (name, after) -> page(after, 106, event(105, "gemini"));
+		assertEquals(0, run("--once", "--after", "100", "--history-resets", "3", "--max-wait", "7"), stderr::toString);
+		assertFalse(calls.getFirst().has("knownResets"));
+		assertEquals(2, run("--once", "--after", "100", "--history-resets", "-1"));
 	}
 
 	@Test

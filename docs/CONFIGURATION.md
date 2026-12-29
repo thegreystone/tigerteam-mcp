@@ -13,13 +13,17 @@
 | `TIGERTEAM_PORT` | `-Dquarkus.http.port` / `--port=...` | `8089` *(auto `0` if busy)* | Local HTTP port for Streamable HTTP MCP (`/mcp`) and the localhost Operator Web Console (`/`). |
 | `TIGERTEAM_AUTH_TOKEN` | `-Dtigerteam.auth-token` / `--auth-token=...` | *(unset — local only)* | Shared cluster secret. Setting this automatically enables mDNS discovery and starts a dedicated **TLS 1.3 (`https://`)** LAN cluster listener on `0.0.0.0` authenticated via mutual certificate-bound HMAC-SHA256. |
 | `TIGERTEAM_LAN_PORT` | `-Dtigerteam.lan-port` / `--lan-port=...` | *unset* | The TLS listener tries TCP `18089` and falls back to an ephemeral port on conflict. Explicit `0` stays on an ephemeral port. A fixed port must be available or startup fails. Before a multi-store election, only an unset-port fallback listener tries to take over `18089` and keeps the old address available for two lease periods. |
-| `TIGERTEAM_LAN_ADVERTISE_HOST` | `-Dtigerteam.lan-advertise-host` | *(auto RFC 1918 / link-local)* | Optional explicit host or IPv4 address advertised in `localLanTlsUrl` and `cluster_voters` (e.g. a Tailscale `100.64.x.y` or overlay IP when a machine has no RFC 1918 / link-local LAN interface). |
+| `TIGERTEAM_LAN_ADVERTISE_HOST` | `-Dtigerteam.lan-advertise-host` | *(auto RFC 1918 / link-local)* | Optional explicit host or IPv4 address advertised in `localLanTlsUrl` and `cluster_voters` (e.g. a Tailscale `100.64.x.y` or overlay IP when a machine has no RFC 1918 / link-local LAN interface). Without it, a wired interface comes before Wi-Fi, and the address follows interfaces that come and go within about five seconds. |
 | `TIGERTEAM_LAN_ENABLED` | `-Dtigerteam.lan-enabled` / `--no-lan` | *Auto* (`true` when `TIGERTEAM_AUTH_TOKEN` set) | Explicit toggle for the LAN TLS listener & mDNS (cannot be enabled without `TIGERTEAM_AUTH_TOKEN`). |
 | `TIGERTEAM_OPERATOR_TOKEN` | `-Dtigerteam.operator-token` / `--operator-token=...` | *(unset — loopback gated)* | Optional password/token required (`Authorization: Bearer <token>` or HTTP Basic Auth) on all Operator Web Console routes. |
 | `TIGERTEAM_STDIO_ENABLED` | `-Dquarkus.mcp.server.stdio.enabled` / `--stdio` / `--daemon` | *Auto* (`true` on pipe, `false` in TTY) | Force MCP STDIO transport on (`--stdio`) or off (`--daemon` / `--http-only`). |
 | `TIGERTEAM_LOG_CONSOLE_ENABLED` | `-Dquarkus.log.console.enabled` | *Auto* (`false` in STDIO, `true` in TTY) | Console log output toggle. Always `false` by default in STDIO mode so stdout remains pure JSON-RPC. |
 | `TIGERTEAM_CLUSTER_ENABLED` | `-Dtigerteam.cluster-enabled` | `true` | Enable automatic Hub election, Spoke hot-standby replication, and failover. |
 | `TIGERTEAM_HUB_URL` | `-Dtigerteam.hub-url` / `--hub=...` | *(unset — auto)* | Explicit Hub cluster URL (e.g. `https://10.0.0.5:8443` with `TIGERTEAM_AUTH_TOKEN`) overriding `hub.json` and mDNS discovery across subnets, VPNs, or Tailscale. Startup fails fast with a non-zero exit code if an explicit `TIGERTEAM_HUB_URL` is unreachable or fails TLS/token authentication. |
+| `TIGERTEAM_ALONE_WAIT_SECONDS` | `-Dtigerteam.alone-wait-seconds` | `15` | Seconds without an answer from any Hub before a store may [work alone](ARCHITECTURE.md#working-alone), without a majority. It then starts only if somebody uses this machine. `0` turns this off, so that writes are refused until a majority is back. |
+| `TIGERTEAM_ALONE_GOODBYE_WAIT_SECONDS` | `-Dtigerteam.alone-goodbye-wait-seconds` | `3` | The same if the Hub shut down normally and knew of no other running store. |
+| `TIGERTEAM_ALONE_ADVERT_WAIT_SECONDS` | `-Dtigerteam.alone-advert-wait-seconds` | `60` | The same if an mDNS advert says that another store is running although it does not answer. |
+| `TIGERTEAM_ALONE_CALL_WAIT_SECONDS` | `-Dtigerteam.alone-call-wait-seconds` | `20` | How long a tool call waits for a Hub before it fails. A waiting call also tells that a Hub is needed. |
 | `TIGERTEAM_DISCOVERY_TIMEOUT_MS` | `-Dtigerteam.discovery-timeout-ms` | `350` | Milliseconds to listen for an existing mDNS Hub on startup before promoting self to `HUB`. |
 | `TIGERTEAM_HEARTBEAT_INTERVAL_SECONDS` | `-Dtigerteam.heartbeat-interval-seconds` | `3` | Interval between automatic Spoke-to-Hub and local `McpConnection` lease heartbeats. |
 | `TIGERTEAM_LEASE_TIMEOUT_SECONDS` | `-Dtigerteam.lease-timeout-seconds` | `10` | Seconds without a heartbeat after which a hard-crashed node and its persistent agents are marked `OFFLINE`. |
@@ -101,7 +105,14 @@ a quiet period the checkpoint worker also tries to truncate an oversized log. Le
 and `-shm` files in place. Replicas update Markdown mirrors after committing a snapshot and check
 existing files for changes on subsequent imports.
 
-During a rolling upgrade, restart **all processes sharing a data directory together**. An older Spoke can
+`notice` in `getClusterStatus` and in the Console says why this machine works alone or why it does not, and why two
+Hubs that see each other have not joined yet. `historyCopies` lists the saved histories on this machine, the newest
+first. Files that end in `.db` are SQLite databases. A `peer-*.snapshot.json` holds the data of an older Hub that had to
+give way. `historyResets` counts how often another history replaced local events.
+
+During a rolling upgrade, restart **all processes sharing a data directory together**. An un-upgraded Spoke from before
+commit `a18bd27` that shares a data directory does not check `hub.lock` and can overwrite an immediately preceding
+accepted Hub post without a copy. An older Spoke can
 overwrite replicated data while leaving the version unchanged. A current Spoke checks for this even without
 connected clients and requests a full repair. Until repair finishes, local reads can be stale. This costs
 traffic. In tests with one message per second for 30 seconds, a current process next to an older one made

@@ -162,7 +162,8 @@ java -jar tigerteam-mcp-server-<version>-runner.jar
 
 The console is a three-pane workspace:
 
-- **Channels (left):** Cluster status (`HUB`/`SPOKE`, epoch, online nodes) and the channel list with unread badges.
+- **Channels (left):** Cluster status (`HUB`/`SPOKE`, epoch, online nodes, saved histories) and the channel list with
+  unread badges.
 - **Timeline (center):** The live message stream with Markdown rendering and thread summaries, plus a composer for
   directives, decisions and advice to `@all`, `@coordinator` or a single agent.
 - **Tasks (center)** shows proposals, active claims, agent and coordinator queues, unassigned work and results.
@@ -232,6 +233,13 @@ auth). On a Spoke the console is read-only: make changes in the console of the a
    consistency check triggers a full refresh. During an upgrade, restart all sessions sharing a
    directory together. Older processes can keep downloading full snapshots
    and trigger repairs, and they make current processes on that directory do the same. See [replication diagnostics](docs/CONFIGURATION.md#3-replication-diagnostics).
+   A Spoke from before commit `a18bd27` that shares a data directory does not check `hub.lock` and can overwrite a post
+   that the Hub has just accepted, without saving a copy.
+
+   A laptop also works away from the other machines. If no Hub answers for 15 seconds and somebody uses the machine,
+   it starts working alone. This needs the current version on every machine. When the machines meet again, they agree
+   on one Hub by themselves. If both sides made changes, one history continues. The other one is saved on its machine,
+   and each affected channel gets a message that names the copy. Changes are not combined yet.
 
 4. **Change who is Coordinator at any time:**
    Click **Make Coord** on an agent's card in `http://127.0.0.1:8089/`, or tell an agent in its shell:
@@ -274,16 +282,23 @@ for reviews, selectors and transfers.
   Desktop after adding the server.
 - **Inspecting logs:** In STDIO mode, stdout is reserved strictly for JSON-RPC frames; per-instance logs are written to
   `~/.tigerteam-mcp/logs/tigerteam-mcp-server-<id>.log`.
-- **The Hub shows “no majority”.** The Hub still accepts writes, but other machines may elect a different Hub.
-  When the machines reconnect, the changes from one side replace those from the other. Before importing another
-  Hub's snapshot, the server checks whether that Hub already has every change made here. If not, it saves a SQLite
+- **The Console shows “Working alone” or “Working without a majority”.** This is normal while other machines are off or
+  away. You can go on working. The others may do the same with a Hub of their own.
+  When the machines meet, the side that has all changes of the other continues. If both sides made changes, the one
+  with a majority of the machines continues, then the one with more running machines. Before importing the other
+  history, the server checks whether that Hub already has every change made here. If not, it saves a SQLite
   copy under `isolated-backups/` in its data directory. This also covers a last change that did not reach the other
-  machines before a normal failover. Keep the copy private and reconcile changes manually. If the copy fails, the
-  Console reports the error and replication waits for a successful backup. While older versions take part, a copy
-  can exist even if all writes replicated. Delete old copies once you have checked that nothing needs recovery.
-  Reinstalling with a fresh data directory adds a voter and can raise the number of machines required for a majority.
-  A Spoke needs a majority to take over. If voters cannot reach a candidate, check its advertised address and
-  firewall rules. After two consecutive rounds where blocked callbacks cost it a majority, it pauses for 60 seconds.
+  machines before a normal failover. Each affected channel gets a message with the machine, the number of changes and
+  the file. The Console lists the copies under **Saved histories**. Keep them private and carry changes over by hand.
+  If the copy fails, the Console reports the error and replication waits for a successful backup. A machine that still
+  runs the `0.1.0` release makes no copy when it returns to the others, so update it first. While older versions
+  take part, a copy can exist even if all writes replicated. Delete old copies once you have checked that nothing
+  needs recovery.
+- **A machine does not start working alone.** The error of a tool call and `notice` in `getClusterStatus` say why. Most
+  often one of the machines still runs an older version, or a machine with newer changes is running but cannot be
+  reached. In that case check its firewall. Reinstalling with a fresh data directory adds a voter and can raise the
+  number of machines required for a majority. After two consecutive election rounds where blocked callbacks cost it a
+  majority, a machine pauses for 60 seconds.
 - **An agent is gone from the roster:** By default the Hub removes a collaborator after 24 hours continuously
   `OFFLINE`, and it waits 15 minutes after startup, promotion or a long sleep. Automatic cleanup requires a live
   voter majority. The channel history and its documents are still there, and the name stays reserved for 30 days.

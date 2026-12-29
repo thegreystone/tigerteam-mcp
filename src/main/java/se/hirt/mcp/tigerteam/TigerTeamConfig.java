@@ -119,6 +119,25 @@ public interface TigerTeamConfig {
 	@WithDefault("350")
 	int discoveryTimeoutMs();
 
+	/**
+	 * Seconds without a Hub after which this store may serve without a majority, if somebody needs
+	 * it. Zero turns this off.
+	 */
+	@WithDefault("15")
+	int aloneWaitSeconds();
+
+	/** The same time after a Hub said goodbye that saw no other store than this one. */
+	@WithDefault("3")
+	int aloneGoodbyeWaitSeconds();
+
+	/** The same time if an advert on the network shows a known store that does not answer. */
+	@WithDefault("60")
+	int aloneAdvertWaitSeconds();
+
+	/** Seconds that a call waits for a Hub before it fails. */
+	@WithDefault("20")
+	int aloneCallWaitSeconds();
+
 	/** Interval in seconds between automatic Spoke-to-Hub / local session lease heartbeats. */
 	@WithDefault("3")
 	int heartbeatIntervalSeconds();

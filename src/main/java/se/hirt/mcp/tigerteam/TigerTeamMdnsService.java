@@ -147,8 +147,8 @@ public final class TigerTeamMdnsService implements AutoCloseable {
 	private final int port;
 	private final boolean includeLoopback;
 	private final boolean loopbackOnly;
-	private final List<BoundInterface> sockets = new ArrayList<>();
-	private final List<Thread> receiverThreads = new ArrayList<>();
+	// The preferred interface comes first. Senders read this while a refresh replaces entries.
+	private volatile List<BoundInterface> sockets = List.of();
 	private final Map<String, DiscoveredPeer> peersByNodeId = new ConcurrentHashMap<>();
 	private final Map<String, Integer> peerInterfacePriority = new ConcurrentHashMap<>();
 	private final Map<String, CopyOnWriteArrayList<String>> candidateUrlsByNodeId = new ConcurrentHashMap<>();
@@ -171,6 +171,24 @@ public final class TigerTeamMdnsService implements AutoCloseable {
 		this.loopbackOnly = loopbackOnly;
 	}
 
+	interface Interfaces {
+		List<NicAddress> get() throws IOException;
+	}
+
+	private volatile Interfaces interfaces = this::eligibleInterfaces;
+
+	private List<NicAddress> eligibleInterfaces() throws IOException {
+		return discoverEligibleInterfaces(includeLoopback, loopbackOnly);
+	}
+
+	void setInterfacesForTest(Interfaces source) {
+		interfaces = source;
+	}
+
+	List<String> boundAddresses() {
+		return sockets.stream().map(BoundInterface::address).toList();
+	}
+
 	public void addPeerListener(Consumer<DiscoveredPeer> listener) {
 		peerListeners.add(Objects.requireNonNull(listener, "listener"));
 	}
@@ -179,52 +197,118 @@ public final class TigerTeamMdnsService implements AutoCloseable {
 		if (running) {
 			return;
 		}
-		List<NicAddress> nics = discoverEligibleInterfaces(includeLoopback, loopbackOnly);
+		List<NicAddress> nics = interfaces.get();
 		if (nics.isEmpty()) {
-			LOG.warn("No multicast-capable IPv4 network interfaces found for mDNS");
+			LOG.warn("No multicast-capable IPv4 network interfaces found for mDNS yet");
+			// One can appear later, see refreshInterfaces.
+			running = true;
 			return;
 		}
+		var bound = new ArrayList<BoundInterface>();
 		for (NicAddress nic : nics) {
-			DatagramChannel ch = null;
-			try {
-				// Use an explicit IPv4 AF_INET DatagramChannel rather than dual-stack MulticastSocket so loopback
-				// multicast (e.g. macOS lo0 with default java.net.preferIPv4Stack=false) delivers IPv4 224.0.0.251.
-				ch = DatagramChannel.open(StandardProtocolFamily.INET);
-				ch.setOption(StandardSocketOptions.SO_REUSEADDR, true);
-				if (ch.supportedOptions().contains(StandardSocketOptions.SO_REUSEPORT)) {
-					try {
-						ch.setOption(StandardSocketOptions.SO_REUSEPORT, true);
-					} catch (UnsupportedOperationException | IOException ignored) {
-					}
-				}
-				ch.bind(new InetSocketAddress(port));
-				ch.setOption(StandardSocketOptions.IP_MULTICAST_TTL, 255);
-				ch.setOption(StandardSocketOptions.IP_MULTICAST_LOOP, true);
-				ch.setOption(StandardSocketOptions.IP_MULTICAST_IF, nic.networkInterface());
-				MembershipKey key = ch.join(multicastGroup, nic.networkInterface());
-				BoundInterface bound = new BoundInterface(nic.networkInterface(), nic.ipv4(), ch, key, nic.priority());
-				sockets.add(bound);
-			} catch (IOException | RuntimeException e) {
-				if (ch != null) {
-					try {
-						ch.close();
-					} catch (IOException ignored) {
-					}
-				}
-				LOG.debugf("Skipping mDNS bind on interface %s (%s): %s", nic.networkInterface().getName(),
-						nic.ipv4().getHostAddress(), e.getMessage());
-			}
+			var socket = bind(nic);
+			if (socket != null)
+				bound.add(socket);
 		}
-		if (sockets.isEmpty()) {
+		if (bound.isEmpty()) {
 			throw new IOException("Could not bind mDNS DatagramChannel on port " + port + " across any interface");
 		}
-
+		sockets = List.copyOf(bound);
 		running = true;
-		for (BoundInterface bound : sockets) {
-			Thread t = new Thread(() -> receiveLoop(bound), "tigerteam-mdns-rx-" + bound.networkInterface().getName());
-			t.setDaemon(true);
-			receiverThreads.add(t);
-			t.start();
+		bound.forEach(this::receive);
+	}
+
+	private void receive(BoundInterface bound) {
+		Thread t = new Thread(() -> receiveLoop(bound), "tigerteam-mdns-rx-" + bound.networkInterface().getName());
+		t.setDaemon(true);
+		t.start();
+	}
+
+	/**
+	 * Follows a change of the network: a cable, another Wi-Fi, or an interface that was off at the
+	 * start.
+	 *
+	 * @return whether the address of a real interface changed. Those of containers come and go.
+	 */
+	synchronized boolean refreshInterfaces() {
+		if (!running)
+			return false;
+		List<NicAddress> nics;
+		try {
+			nics = interfaces.get();
+		} catch (IOException e) {
+			LOG.debug("Cannot list the network interfaces", e);
+			return false;
+		}
+		var old = new ArrayList<>(sockets);
+		if (nics.stream().map(NicAddress::address).toList().equals(old.stream().map(BoundInterface::address).toList()))
+			return false;
+		var next = new ArrayList<BoundInterface>();
+		var added = new ArrayList<BoundInterface>();
+		for (NicAddress nic : nics) {
+			var kept = old.stream().filter(b -> b.address().equals(nic.address())).findFirst().orElse(null);
+			var socket = kept != null ? kept : bind(nic);
+			if (socket == null)
+				continue;
+			next.add(socket);
+			if (kept == null)
+				added.add(socket);
+		}
+		boolean changed = !real(next).equals(real(old));
+		sockets = List.copyOf(next);
+		old.removeAll(next);
+		old.forEach(TigerTeamMdnsService::release);
+		added.forEach(this::receive);
+		return changed;
+	}
+
+	private static List<BoundInterface> real(List<BoundInterface> all) {
+		return all.stream().filter(b -> b.priority() <= 2).toList();
+	}
+
+	private BoundInterface bind(NicAddress nic) {
+		DatagramChannel ch = null;
+		try {
+			// Use an explicit IPv4 AF_INET DatagramChannel rather than dual-stack MulticastSocket so loopback
+			// multicast (e.g. macOS lo0 with default java.net.preferIPv4Stack=false) delivers IPv4 224.0.0.251.
+			ch = DatagramChannel.open(StandardProtocolFamily.INET);
+			ch.setOption(StandardSocketOptions.SO_REUSEADDR, true);
+			if (ch.supportedOptions().contains(StandardSocketOptions.SO_REUSEPORT)) {
+				try {
+					ch.setOption(StandardSocketOptions.SO_REUSEPORT, true);
+				} catch (UnsupportedOperationException | IOException ignored) {
+				}
+			}
+			ch.bind(new InetSocketAddress(port));
+			ch.setOption(StandardSocketOptions.IP_MULTICAST_TTL, 255);
+			ch.setOption(StandardSocketOptions.IP_MULTICAST_LOOP, true);
+			ch.setOption(StandardSocketOptions.IP_MULTICAST_IF, nic.networkInterface());
+			MembershipKey key = ch.join(multicastGroup, nic.networkInterface());
+			return new BoundInterface(nic.networkInterface(), nic.ipv4(), ch, key, nic.priority());
+		} catch (IOException | RuntimeException e) {
+			if (ch != null) {
+				try {
+					ch.close();
+				} catch (IOException ignored) {
+				}
+			}
+			LOG.debugf("Skipping mDNS bind on interface %s (%s): %s", nic.networkInterface().getName(),
+					nic.ipv4().getHostAddress(), e.getMessage());
+			return null;
+		}
+	}
+
+	private static void release(BoundInterface bound) {
+		try {
+			if (bound.membershipKey().isValid()) {
+				bound.membershipKey().drop();
+			}
+		} catch (Exception ignored) {
+		}
+		try {
+			// This also ends the thread that receives here.
+			bound.channel().close();
+		} catch (IOException ignored) {
 		}
 	}
 
@@ -344,23 +428,9 @@ public final class TigerTeamMdnsService implements AutoCloseable {
 		setAdvertisedVoter(null);
 		voterHints.clear();
 		running = false;
-		for (BoundInterface bound : sockets) {
-			try {
-				if (bound.membershipKey().isValid()) {
-					bound.membershipKey().drop();
-				}
-			} catch (Exception ignored) {
-			}
-			try {
-				bound.channel().close();
-			} catch (IOException ignored) {
-			}
-		}
-		sockets.clear();
-		for (Thread t : receiverThreads) {
-			t.interrupt();
-		}
-		receiverThreads.clear();
+		var old = sockets;
+		sockets = List.of();
+		old.forEach(TigerTeamMdnsService::release);
 	}
 
 	private void sendToMulticastGroup(BoundInterface bound, byte[] packet) throws IOException {
@@ -902,6 +972,29 @@ public final class TigerTeamMdnsService implements AutoCloseable {
 		return -1;
 	}
 
+	static boolean isWirelessInterfaceName(String ifaceName, String displayName) {
+		String n = ifaceName == null ? "" : ifaceName.trim().toLowerCase(Locale.ROOT);
+		String d = displayName == null ? "" : displayName.toLowerCase(Locale.ROOT);
+		return n.startsWith("wl") || n.startsWith("wireless") || n.startsWith("ath") || d.contains("wi-fi")
+				|| d.contains("wifi") || d.contains("wireless") || d.contains("wlan") || d.contains("802.11");
+	}
+
+	/**
+	 * Orders interfaces for the advertised address: by the kind of address, wired before Wi-Fi,
+	 * then by name. macOS does not tell the kinds apart, there en0 comes before en1. The system's
+	 * own order is no help, because it differs between systems.
+	 */
+	static final java.util.Comparator<NicName> NIC_ORDER = java.util.Comparator.comparingInt(NicName::priority)
+			.thenComparing(n -> isWirelessInterfaceName(n.name(), n.displayName()))
+			.thenComparingInt(n -> n.name().length()).thenComparing(NicName::name);
+
+	record NicName(int priority, String name, String displayName) {
+	}
+
+	private static NicName nicName(NetworkInterface nic, int priority) {
+		return new NicName(priority, String.valueOf(nic.getName()), nic.getDisplayName());
+	}
+
 	static ClassifiedIpv4 selectBestIpv4ForInterface(
 		Iterable<InetAddress> addresses, boolean isLoopbackInterface, boolean looksVirtual) {
 		ClassifiedIpv4 best = null;
@@ -922,6 +1015,7 @@ public final class TigerTeamMdnsService implements AutoCloseable {
 	static String selectPreferredLanIpv4() {
 		try {
 			ClassifiedIpv4 best = null;
+			NicName bestName = null;
 			Enumeration<NetworkInterface> ifaces = NetworkInterface.getNetworkInterfaces();
 			if (ifaces == null) {
 				return "127.0.0.1";
@@ -934,11 +1028,12 @@ public final class TigerTeamMdnsService implements AutoCloseable {
 					boolean looksVirtual = isVirtualInterfaceName(nif.getName(), nif.getDisplayName());
 					ClassifiedIpv4 cand = selectBestIpv4ForInterface(Collections.list(nif.getInetAddresses()), false,
 							looksVirtual);
-					if (cand != null && cand.priority() < 5 && (best == null || cand.priority() < best.priority())) {
+					if (cand == null || cand.priority() >= 5)
+						continue;
+					var name = nicName(nif, cand.priority());
+					if (best == null || NIC_ORDER.compare(name, bestName) < 0) {
 						best = cand;
-						if (best.priority() == 1) {
-							break;
-						}
+						bestName = name;
 					}
 				} catch (IOException ignored) {
 				}
@@ -985,7 +1080,8 @@ public final class TigerTeamMdnsService implements AutoCloseable {
 		if (loopbackOnly) {
 			return List.copyOf(loopback);
 		}
-		lanCandidates.sort((a, b) -> Integer.compare(a.priority(), b.priority()));
+		lanCandidates.sort(
+				java.util.Comparator.comparing(nic -> nicName(nic.networkInterface(), nic.priority()), NIC_ORDER));
 		List<NicAddress> ordered = new ArrayList<>(lanCandidates.size() + loopback.size());
 		ordered.addAll(lanCandidates);
 		if (isEligibleInterface(true, false, true, includeLoopback, false) || ordered.isEmpty()) {
@@ -1016,11 +1112,17 @@ public final class TigerTeamMdnsService implements AutoCloseable {
 		}
 	}
 
-	private record NicAddress(NetworkInterface networkInterface, Inet4Address ipv4, int priority) {
+	record NicAddress(NetworkInterface networkInterface, Inet4Address ipv4, int priority) {
+		String address() {
+			return networkInterface.getName() + "=" + ipv4.getHostAddress();
+		}
 	}
 
 	private record BoundInterface(NetworkInterface networkInterface, Inet4Address ipv4, DatagramChannel channel,
 			MembershipKey membershipKey, int priority) {
+		String address() {
+			return networkInterface.getName() + "=" + ipv4.getHostAddress();
+		}
 	}
 
 	private record SrvData(int port, String targetHost) {

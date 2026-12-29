@@ -61,6 +61,7 @@ import se.hirt.mcp.tigerteam.TigerTeamModel.PollResult;
 import se.hirt.mcp.tigerteam.TigerTeamStore.StoreMutation;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -77,6 +78,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
+import java.util.function.LongConsumer;
 
 /**
  * Coordinates real-time MCP events across connected harnesses and browser operators:
@@ -113,8 +115,17 @@ public class TigerTeamEventHub {
 	private final Map<String, ResourceInfo> registeredResources = new ConcurrentHashMap<>();
 	private final Map<String, CopyOnWriteArrayList<EventWaiter>> waitersByChannel = new ConcurrentHashMap<>();
 	private final CopyOnWriteArrayList<Consumer<ChannelEvent>> sseSubscribers = new CopyOnWriteArrayList<>();
+	private final CopyOnWriteArrayList<LongConsumer> resetSubscribers = new CopyOnWriteArrayList<>();
 	private final CopyOnWriteArrayList<Consumer<ChannelAgentRef>> disconnectListeners = new CopyOnWriteArrayList<>();
 	private final Map<String, Long> lastObservedSeqByChannel = new ConcurrentHashMap<>();
+	private static final int MAX_READERS = 2000;
+	private final Map<String, Reader> readers = Collections.synchronizedMap(new LinkedHashMap<>(16, 0.75f, true) {
+		@Override
+		protected boolean removeEldestEntry(Map.Entry<String, Reader> eldest) {
+			return size() > MAX_READERS;
+		}
+	});
+	private volatile long appliedResets;
 
 	private ScheduledExecutorService scheduler;
 
@@ -163,6 +174,9 @@ public class TigerTeamEventHub {
 		McpConnection connection, McpLog log, String channel, String agentId, String reconnectToken, long joinedAtSeq) {
 		String normChannel = TigerTeamStore.normalizeChannelName(channel);
 		String validAgent = TigerTeamStore.validateAgentId(agentId, false);
+		// A reset from before this join must not lower its position later.
+		if (joinedAtSeq > 0)
+			applyHistoryResets();
 		rememberAgentToken(normChannel, validAgent, reconnectToken, joinedAtSeq);
 		if (connection == null || connection.id() == null) {
 			return;
@@ -367,6 +381,16 @@ public class TigerTeamEventHub {
 		return () -> sseSubscribers.remove(subscriber);
 	}
 
+	/** The number of history replacements handled so far. */
+	long appliedResets() {
+		return appliedResets;
+	}
+
+	Runnable subscribeResets(LongConsumer subscriber) {
+		resetSubscribers.add(subscriber);
+		return () -> resetSubscribers.remove(subscriber);
+	}
+
 	public Set<String> activeChannelAgentKeys() {
 		reapClosedSessions();
 		Set<String> active = ConcurrentHashMap.newKeySet();
@@ -493,9 +517,104 @@ public class TigerTeamEventHub {
 	Uni<PollResult> waitForEvents(
 		String rawChannel, long afterSeq, int limit, int timeoutSeconds, Set<EventType> typeFilter,
 		String mentionTargetAgentId, Cancellation cancellation, Progress progress, Activity activity) {
+		return waitForEvents(cursor(null, rawChannel, null, true, null, afterSeq), limit, timeoutSeconds, typeFilter,
+				mentionTargetAgentId, cancellation, progress, activity).map(EventPage::poll);
+	}
+
+	/**
+	 * The place where a reader continues. In each channel, a session's polling is one reader and
+	 * its waiting calls are another, because both can have cursors of their own. A watcher sends
+	 * its own counter. Each reader gets every reset exactly once.
+	 * <p>
+	 * Nobody else's calls count as proof that a reader knows a reset, not even if the numbers are
+	 * the same. An event that comes twice is visible, a missing one is not.
+	 *
+	 * @param seen
+	 *            the last reset that this reader knows. Null if its cursor may be from before any.
+	 * @param counter
+	 *            the last reset at the time of the check
+	 * @param rewound
+	 *            true if {@code start} is lower than the reader's own cursor
+	 * @param truncated
+	 *            true if the reader also misses events before {@code start}
+	 */
+	record ReadCursor(String channel, String reader, Long seen, long counter, long start, boolean rewound,
+			boolean truncated) {
+	}
+
+	record EventPage(PollResult poll, ReadCursor cursor) {
+	}
+
+	private record Reader(Long seen, long lastSeq, long counter) {
+	}
+
+	ReadCursor cursor(
+		McpConnection connection, String rawChannel, String viewer, boolean waiting, Long known, long afterSeq) {
 		String channel = TigerTeamStore.normalizeChannelName(rawChannel);
-		PollResult immediate = store.pollEventsWithCursor(channel, afterSeq, limit, typeFilter, mentionTargetAgentId);
-		if (!immediate.events().isEmpty()) {
+		String reader = known != null || connection == null ? null : reader(connection, channel, viewer);
+		if (reader != null)
+			reader = (waiting ? "wait::" : "poll::") + reader;
+		var resets = store.historyResets();
+		long counter = HistoryResets.counter(resets);
+		Reader last = reader == null ? null : readers.get(reader);
+		Long seen = known != null ? known : last == null ? null : last.seen();
+		// It continues exactly where its last answer from the current history ended.
+		if (last != null && last.counter() == counter && last.lastSeq() == afterSeq)
+			seen = counter;
+		var cursor = rewind(channel, reader, resets, seen, afterSeq);
+		if (cursor != null)
+			return cursor;
+		if (seen == null && resets.stream().allMatch(reset -> afterSeq > reset.previousTail()))
+			seen = counter;
+		return new ReadCursor(channel, reader, seen, counter, afterSeq, false, false);
+	}
+
+	/** Null if nothing identifies the reader. Then only its own counter can tell what it knows. */
+	private static String reader(McpConnection connection, String channel, String viewer) {
+		if (connection.id() != null && !connection.isTransient())
+			return sessionKey(connection.id(), channel);
+		// A client without a session gets a new connection for every call. Its agent has one name.
+		return viewer == null || viewer.isBlank() ? null : sessionKey("transient", channel) + "::" + viewer.trim();
+	}
+
+	private ReadCursor rewind(
+		String channel, String reader, List<HistoryResets.Reset> resets, Long seen, long afterSeq) {
+		long shared = HistoryResets.start(resets, seen, afterSeq);
+		if (shared >= afterSeq)
+			return null;
+		long start = store.limitReset(channel, shared, afterSeq);
+		long counter = HistoryResets.counter(resets);
+		return new ReadCursor(channel, reader, counter, counter, start, true, start > shared);
+	}
+
+	long historyResets() {
+		return HistoryResets.counter(store.historyResets());
+	}
+
+	void answered(ReadCursor cursor, PollResult poll) {
+		if (cursor.reader() != null)
+			readers.put(cursor.reader(), new Reader(cursor.seen(), poll.scannedThroughSeq(), cursor.counter()));
+	}
+
+	/** The next answer for a waiting call, or null if it has to wait on. */
+	private EventPage next(EventWaiter waiter) {
+		// Read the resets first. A replacement in between is then found at the next answer.
+		var resets = store.historyResets();
+		var cursor = rewind(waiter.channel, waiter.cursor.reader(), resets, waiter.cursor.counter(), waiter.afterSeq);
+		PollResult poll = store.pollEventsWithCursor(waiter.channel, cursor == null ? waiter.afterSeq : cursor.start(),
+				waiter.limit, waiter.typeFilter, waiter.mentionTargetAgentId);
+		return cursor != null ? new EventPage(poll, cursor)
+				: poll.events().isEmpty() ? null : new EventPage(poll, waiter.cursor);
+	}
+
+	Uni<EventPage> waitForEvents(
+		ReadCursor cursor, int limit, int timeoutSeconds, Set<EventType> typeFilter, String mentionTargetAgentId,
+		Cancellation cancellation, Progress progress, Activity activity) {
+		String channel = cursor.channel();
+		long afterSeq = cursor.start();
+		EventPage immediate = new EventPage(
+				store.pollEventsWithCursor(channel, afterSeq, limit, typeFilter, mentionTargetAgentId), cursor);
+		if (!immediate.poll().events().isEmpty() || cursor.rewound()) {
 			return Uni.createFrom().item(immediate);
 		}
 
@@ -505,8 +624,8 @@ public class TigerTeamEventHub {
 		}
 
 		return Uni.createFrom().emitter(emitter -> {
-			EventWaiter waiter = new EventWaiter(channel, afterSeq, limit, typeFilter, mentionTargetAgentId,
-					cancellation, emitter);
+			EventWaiter waiter = new EventWaiter(cursor, limit, typeFilter, mentionTargetAgentId, cancellation,
+					emitter);
 			CopyOnWriteArrayList<EventWaiter> channelWaiters = waitersByChannel.computeIfAbsent(channel,
 					k -> new CopyOnWriteArrayList<>());
 			if (activity != null) {
@@ -523,8 +642,8 @@ public class TigerTeamEventHub {
 			});
 
 			// Re-check immediately after registration so no event between the initial check and add() is missed.
-			PollResult postReg = store.pollEventsWithCursor(channel, afterSeq, limit, typeFilter, mentionTargetAgentId);
-			if (!postReg.events().isEmpty() && waiter.tryComplete(postReg)) {
+			EventPage postReg = next(waiter);
+			if (postReg != null && waiter.tryComplete(postReg)) {
 				channelWaiters.remove(waiter);
 				return;
 			}
@@ -533,7 +652,7 @@ public class TigerTeamEventHub {
 					clampedTimeout);
 			ScheduledFuture<?> timeoutTask = scheduler.schedule(() -> {
 				if (!waiter.isDone()) {
-					PollResult finalPoll = safeFinalPoll(waiter);
+					EventPage finalPoll = safeFinalPoll(waiter);
 					if (waiter.tryComplete(finalPoll)) {
 						channelWaiters.remove(waiter);
 					}
@@ -545,12 +664,16 @@ public class TigerTeamEventHub {
 		});
 	}
 
-	private PollResult safeFinalPoll(EventWaiter waiter) {
+	private EventPage safeFinalPoll(EventWaiter waiter) {
 		try {
-			return store.pollEventsWithCursor(waiter.channel, waiter.afterSeq, waiter.limit, waiter.typeFilter,
-					waiter.mentionTargetAgentId);
+			EventPage page = next(waiter);
+			if (page != null)
+				return page;
+			// Nothing matched. Move the cursor past the events that the filters left out.
+			return new EventPage(store.pollEventsWithCursor(waiter.channel, waiter.afterSeq, waiter.limit,
+					waiter.typeFilter, waiter.mentionTargetAgentId), waiter.cursor);
 		} catch (Exception e) {
-			return new PollResult(List.of(), Math.max(0L, waiter.afterSeq));
+			return new EventPage(new PollResult(List.of(), Math.max(0L, waiter.afterSeq)), waiter.cursor);
 		}
 	}
 
@@ -603,6 +726,7 @@ public class TigerTeamEventHub {
 
 	private void initializeCursorsAndResourcesFromStore() {
 		try {
+			appliedResets = HistoryResets.counter(store.historyResets());
 			for (ChannelSummary ch : store.listChannels()) {
 				lastObservedSeqByChannel.put(ch.name(), ch.lastEventSeq());
 				if (resourceManager == null) {
@@ -789,9 +913,8 @@ public class TigerTeamEventHub {
 				continue;
 			}
 			try {
-				PollResult matching = store.pollEventsWithCursor(channel, w.afterSeq, w.limit, w.typeFilter,
-						w.mentionTargetAgentId);
-				if (!matching.events().isEmpty() && w.tryComplete(matching)) {
+				EventPage matching = next(w);
+				if (matching != null && w.tryComplete(matching)) {
 					waiters.remove(w);
 				}
 			} catch (Exception e) {
@@ -811,7 +934,29 @@ public class TigerTeamEventHub {
 		}
 	}
 
+	/**
+	 * An import can replace events that this process has already handled. Continue at the last one
+	 * that is still valid, and lower the join positions with it. Numbers above it start again.
+	 */
+	private synchronized void applyHistoryResets() {
+		var resets = store.historyResets();
+		long shared = HistoryResets.start(resets, appliedResets, Long.MAX_VALUE);
+		appliedResets = HistoryResets.counter(resets);
+		if (shared == Long.MAX_VALUE)
+			return;
+		lastObservedSeqByChannel.replaceAll(
+				(channel, seq) -> seq <= shared ? seq : Math.min(seq, store.limitReset(channel, shared, seq)));
+		knownAgentTokens.replaceAll(
+				(key, known) -> known.joinedAtSeq() <= shared ? known : new KnownToken(known.token(), shared));
+		sessionsByKey
+				.replaceAll((key, session) -> session.joinedAtSeq() <= shared ? session : session.joinedAt(shared));
+		LOG.infof("The Hub's history replaced local events after %d. Readers continue there.", shared);
+		waitersByChannel.keySet().forEach(this::wakeChannelWaiters);
+		resetSubscribers.forEach(subscriber -> subscriber.accept(appliedResets));
+	}
+
 	private synchronized void deliverUnseenStoreEvents(boolean pushMcpLogs) {
+		applyHistoryResets();
 		boolean listChanged = false;
 		for (ChannelSummary ch : store.listChannels()) {
 			long prev = lastObservedSeqByChannel.getOrDefault(ch.name(), 0L);
@@ -849,6 +994,7 @@ public class TigerTeamEventHub {
 					cursor = Math.max(cursor, ev.seq());
 				}
 			}
+			// Replies to a call can advance this value meanwhile, but only a reset may lower it.
 			lastObservedSeqByChannel.merge(ch.name(), Math.max(cursor, targetSeq), Math::max);
 			wakeChannelWaiters(ch.name());
 		}
@@ -862,6 +1008,11 @@ public class TigerTeamEventHub {
 	}
 
 	private void pollCrossProcessChangesIfNeeded() {
+		try {
+			applyHistoryResets();
+		} catch (Exception e) {
+			LOG.debug("Cannot check for replaced events", e);
+		}
 		boolean anyActiveWaiters = waitersByChannel.values().stream().anyMatch(list -> !list.isEmpty());
 		if (!anyActiveWaiters && sseSubscribers.isEmpty() && sessionsByKey.isEmpty()) {
 			return;
@@ -900,6 +1051,9 @@ public class TigerTeamEventHub {
 
 	private record BoundSession(McpConnection connection, McpLog log, String channel, String agentId,
 			boolean persistent, String reconnectToken, Activity activity, long joinedAtSeq) {
+		BoundSession joinedAt(long seq) {
+			return new BoundSession(connection, log, channel, agentId, persistent, reconnectToken, activity, seq);
+		}
 	}
 
 	private record KnownToken(String token, long joinedAtSeq) {
@@ -912,21 +1066,23 @@ public class TigerTeamEventHub {
 	}
 
 	private static final class EventWaiter {
+		final ReadCursor cursor;
 		final String channel;
 		final long afterSeq;
 		final int limit;
 		final Set<EventType> typeFilter;
 		final String mentionTargetAgentId;
 		final Cancellation cancellation;
-		private final UniEmitter<? super PollResult> emitter;
+		private final UniEmitter<? super EventPage> emitter;
 		private final AtomicBoolean completed = new AtomicBoolean();
 		private volatile ScheduledFuture<?> heartbeatFuture;
 		private volatile ScheduledFuture<?> timeoutFuture;
 
-		EventWaiter(String channel, long afterSeq, int limit, Set<EventType> typeFilter, String mentionTargetAgentId,
-				Cancellation cancellation, UniEmitter<? super PollResult> emitter) {
-			this.channel = channel;
-			this.afterSeq = afterSeq;
+		EventWaiter(ReadCursor cursor, int limit, Set<EventType> typeFilter, String mentionTargetAgentId,
+				Cancellation cancellation, UniEmitter<? super EventPage> emitter) {
+			this.cursor = cursor;
+			this.channel = cursor.channel();
+			this.afterSeq = cursor.start();
 			this.limit = limit;
 			this.typeFilter = typeFilter;
 			this.mentionTargetAgentId = mentionTargetAgentId;
@@ -946,7 +1102,7 @@ public class TigerTeamEventHub {
 			return completed.get();
 		}
 
-		boolean tryComplete(PollResult result) {
+		boolean tryComplete(EventPage result) {
 			if (!completed.compareAndSet(false, true)) {
 				return false;
 			}

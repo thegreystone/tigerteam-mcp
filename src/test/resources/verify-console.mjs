@@ -2435,9 +2435,12 @@ console.log('[PASS] TT-9: copy feedback stays with the copied GUID (late answer,
   assert.ok(card('lead') && card('here'));
   const dividers = h.elementsById.get('timelineItems').querySelectorAll('.sys-divider');
   assert.equal(dividers.length, 2, 'both removals visible outside collapsed activity');
-  h.api.setClusterStatusForTest({ mode: 'HUB', hasMajority: false });
+  h.api.setClusterStatusForTest({ mode: 'HUB', hasMajority: false, notice: 'Working alone.' });
   const warning = h.elementsById.get('quorumBanner');
-  assert.match(warning.textContent, /no majority/);
+  assert.equal(warning.textContent, 'Working alone.');
+  assert.match(h.elementsById.get('clusterModePill').className, /warn/);
+  h.api.setClusterStatusForTest({ mode: 'HUB', notice: 'Working alone.', backupError: 'Backup failed.' });
+  assert.equal(warning.textContent, 'Backup failed. Working alone.');
   h.api.setClusterStatusForTest({ mode: 'HUB', hasMajority: true });
   assert.equal(warning.textContent, '');
   h.api.setClusterStatusForTest({ mode: 'SPOKE', backupError: 'Backup failed' });
@@ -2797,6 +2800,84 @@ console.log('[PASS] TT-9d: reserved names, confirmed release, refresh after even
     await t.showTask('T-99');
     assert.ok(host.textContent.includes('T-99')&&!el('newTask').disabled);
     console.log('[PASS] TT-10b live drawer, stable focus, retained edits and reasons, local lookup errors');
+}
+
+// Another Hub's history replaces what the page shows.
+{
+  let resets = 0;
+  let shared;
+  let events = [msgEv(10, 1, 'ch', 'gemini', 'CHAT', 'both'), msgEv(11, 2, 'ch', 'gemini', 'CHAT', 'only here')];
+  let docText = 'old text';
+  let copies = [];
+  const asked = [];
+  const doc = () => ({ name: 'PLAN.md', version: 3, updatedBy: 'gemini', updatedAt: '2026-12-21T21:00:00Z' });
+  const h = createHarness(async (url) => {
+    if (url.startsWith('/api/channels?') || url === '/api/channels') {
+      asked.push(url);
+      return jsonResp(200, {
+        channels: [{ name: 'ch', lastEventSeq: events.at(-1).seq, lastChannelSeq: events.at(-1).channelSeq },
+          { name: 'other', lastEventSeq: 12, lastChannelSeq: 6 }],
+        cluster: { mode: 'HUB', historyCopies: copies },
+        historyResets: resets,
+        ...(shared === undefined ? {} : { resetAfterSeq: shared, resetChannelSeqs: { ch: 1, other: 4 } })
+      });
+    }
+    if (url.includes('?recentEventLimit=60')) return jsonResp(200, { ...snapshotBody('ch', events), documents: [doc()] });
+    if (url.includes('/events?afterSeq=')) {
+      return jsonResp(200, { events: [], lastSeq: 11, hasMore: false, historyResets: resets });
+    }
+    if (url.includes('/docs?name=')) return jsonResp(200, { summary: doc(), content: docText });
+    if (url.endsWith('/docs')) return jsonResp(200, { documents: [doc()] });
+    if (url.endsWith('/threads')) return jsonResp(200, { threads: [] });
+    if (url.includes('/threads/')) return jsonResp(200, { root: events[0], replies: [], hasMore: false });
+    return jsonResp(200, { agents: [], locks: [], revisions: [] });
+  });
+  h.storage.set('tigerteam.readCursor.other', JSON.stringify({ lastReadSeq: 12, lastReadChannelSeq: 6 }));
+  await h.api.loadChannels();
+  await flushMicrotasks(20);
+  h.api.handleSseOpen();
+  h.api.handleHistoryState({ historyResets: 0 });
+  await flushMicrotasks(20);
+  assert.equal(h.elementsById.get('savedCopies').style.display, 'none');
+  await h.api.openThreadDrawer(11);
+  h.elementsById.get('threadMsgBody').value = 'unsent reply';
+  h.elementsById.get('msgBody').value = 'unsent message';
+  assert.equal(h.api.getState().currentDocVersion, 3);
+
+  resets = 1;
+  shared = 10;
+  events = [events[0], msgEv(11, 2, 'ch', 'codex', 'CHAT', 'from the other Hub')];
+  docText = 'their text';
+  copies = [{ file: 'before-one.db', sizeBytes: 1048576, savedAt: '2026-12-28T10:00:00Z' }];
+  const before = asked.length;
+  h.api.handleHistoryState({ historyResets: 1 });
+  await flushMicrotasks(60);
+  assert.ok(asked.length > before);
+  let state = h.api.getState();
+  assert.equal(state.eventsBySeq.get(11).details.body, 'from the other Hub', 'the same number is another message now');
+  assert.equal(state.openThreadSeq, null, 'the thread of a replaced message closes');
+  assert.equal(h.elementsById.get('msgBody').value, 'unsent message\n\nunsent reply', 'the text is kept');
+  assert.match(h.elementsById.get('mainComposerErr').textContent, /unsent reply/);
+  assert.equal(h.elementsById.get('docEditor').value, 'their text', 'the same version number has another text');
+  const other = JSON.parse(h.storage.get('tigerteam.readCursor.other'));
+  assert.deepEqual(other, { lastReadSeq: 10, lastReadChannelSeq: 4 }, 'new events below the old position are unread');
+  assert.equal(h.storage.get('tigerteam.historyResets'), '1');
+  assert.equal(h.elementsById.get('savedCopiesList').textContent, 'before-one.db');
+
+  // A draft on a document stays, and saving it needs a decision.
+  h.elementsById.get('docEditor').value = 'my draft';
+  await h.api.openThreadDrawer(10);
+  resets = 2;
+  shared = 10;
+  await h.api.reconcileCatchUp(state.currentSelectionGen, state.currentSseGen);
+  await flushMicrotasks(60);
+  state = h.api.getState();
+  assert.equal(asked.at(-1), '/api/channels?knownResets=1');
+  assert.equal(state.openThreadSeq, 10, 'a thread that both histories share stays open');
+  assert.equal(h.elementsById.get('docEditor').value, 'my draft');
+  assert.match(h.elementsById.get('docConflictBanner').textContent, /another Hub/);
+  assert.equal(state.catchUpIncomplete, false);
+  console.log('[PASS] A replaced history reloads the page state, keeps drafts and lowers read positions');
 }
 
 console.log('ALL CONSOLE VERIFICATION SUITES PASSED!');

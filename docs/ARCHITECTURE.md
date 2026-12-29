@@ -60,7 +60,7 @@ Before Quarkus starts, `TigerTeamMain` inspects how the process was launched and
 3. **Discovery & election order:**
    - **Explicit `TIGERTEAM_HUB_URL` / `--hub=...`:** Direct strict probe on startup (requiring `https://` + `TIGERTEAM_AUTH_TOKEN` for non-loopback hosts and verifying `clusterId` compatibility). If an explicitly configured `TIGERTEAM_HUB_URL` cannot be reached or authenticated on startup, the process logs a clear error and terminates with a non-zero exit code rather than silently starting a separate Hub; if a Spoke later promotes during a Hub outage, periodic maintenance re-probes `TIGERTEAM_HUB_URL` when it returns.
    - **Local rendezvous file (`~/.tigerteam-mcp/hub.json`) + OS kernel `FileLock` (`~/.tigerteam-mcp/hub.lock`):** Fast `< 5 ms` same-machine loopback discovery. Simultaneous local startups contend on the OS-level `hub.lock` file lock so only one local process can elect itself `HUB` while concurrent starters wait for its `hub.json` and attach as `SPOKE`s.
-   - **RFC 6762 Multicast DNS (`224.0.0.251:5353`, `_tigerteam-mcp._tcp.local.`):** Advertises the Hub's `https://<lan-ip>:<lan-port>` TLS endpoint (setting `IP_MULTICAST_IF` per bound interface) when `TIGERTEAM_AUTH_TOKEN` is set.
+   - **RFC 6762 Multicast DNS (`224.0.0.251:5353`, `_tigerteam-mcp._tcp.local.`):** Advertises the Hub's `https://<lan-ip>:<lan-port>` TLS endpoint (setting `IP_MULTICAST_IF` per bound interface) when `TIGERTEAM_AUTH_TOKEN` is set. Private addresses come first, and at equal rank a wired interface comes before Wi-Fi. Every five seconds the server compares its interfaces. It opens or closes sockets for those that changed and announces its new address in `hub.json`, health answers, adverts and the voter list. A Spoke accepts another address of the same Hub in the same epoch once the old one no longer answers.
    - **Voter discovery.** Each LAN node also announces `_tigerteam-voter._tcp.local.`. At discovery and before a campaign, a Spoke checks hints against known voter stores using signed health, matching the cluster, store and advertised node. Remote loopback hints are discarded. Discovery cannot add a voter. Full cold-boot discovery requires upgraded peers and working multicast.
    - **Port changes.** If the port setting is unset and the default was busy, the fallback listener tries to bind `18089` before a campaign. Explicit zero stays ephemeral. If successful, it publishes the new port and URL together before pre-vote and serves both addresses for two lease periods. Snapshot imports compare voter identities and URLs even if the event sequence is unchanged.
    - **Election.** A fresh store can bootstrap a new cluster. A verified replica must belong to the voter set and secure the local `hub.lock` before casting its ballot. In a multi-store cluster it needs proof of reachability and votes from a majority of distinct stores, counting itself.
@@ -82,7 +82,7 @@ Before Quarkus starts, `TigerTeamMain` inspects how the process was launched and
   - An empty voter list in a delta triggers a full snapshot before the installer can change local quorum membership. A malformed answer or failed delta import also triggers a snapshot in the same round. A locked local database (`SQLITE_BUSY` or `SQLITE_LOCKED`) says nothing about the delta, so the replica worker tries again later without a snapshot. Transport errors get one retry before fallback. An interruption or a change of leader cancels the old request.
   - **Before voting**, the candidate checks each peer's signed health against the expected cluster and storage IDs. A peer checks the candidate's cluster, storage and node IDs by calling back. A failed pre-vote consumes no term. A real ballot can advance the term even if the election fails. The candidate checks its membership generation, voter endpoints, verified log and persisted ballot again before promotion.
   - **While a majority is live**, the Hub refuses competing ballots except for handoff. Each voter store counts once. The Hub counts its own store and, for one lease period after election, the stores that granted its ballot. After that, each other store needs a live heartbeat received by this Hub. A sibling heartbeat cannot replace the Hub's voter endpoint. The node that owns a voter endpoint can change it during a live lease. A sibling must wait for the lease to expire. Loopback cannot displace a LAN address. Heartbeats have a dedicated thread. Discovery probes run separately with a 700 ms limit and back off by node and URL from 5 to 60 seconds.
-  - **During a partition**, a Spoke without quorum refuses writes. The current Hub keeps accepting writes even after losing its majority. Another partition may elect a Hub. Replication is asynchronous and conflicting histories do not merge automatically. On the isolated Hub, each application write sets a durable local marker in the same transaction, even for a lock renewal that emits no event. Heartbeats, disconnects, lease sweeps and rebasing replicated lock deadlines leave that marker alone.
+  - **During a partition**, the current Hub keeps accepting writes even after losing its majority. Another partition may elect a Hub, and a machine that is needed can [work alone](#working-alone). Replication is asynchronous. When the Hubs meet, [one history continues](#when-hubs-meet) and the changes of the other are saved, not combined. On the isolated Hub, each application write sets a durable local marker in the same transaction, even for a lock renewal that emits no event. Heartbeats, disconnects, lease sweeps and rebasing replicated lock deadlines leave that marker alone.
   - **On rejoining**, a store checks the cluster ID and snapshot term. If the incoming history lacks any of its changes, it runs SQLite `VACUUM INTO` before replacing its data (see [Comparing two histories](#comparing-two-histories)). The durable marker decides instead if either side has no usable terms. The backup copies committed WAL contents into `<data-dir>/isolated-backups/tigerteam-<time>-<uuid>.db`. The copy is owner-only on POSIX filesystems. A concurrent writer or failed backup stops the import. A rollback discards the tentative copy. The marker is cleared in the transaction that replaces the data. Treat the copy as sensitive and compare it with the active Hub for manual reconciliation. The backup cannot recover an unreplicated write lost in a hard crash.
   - Mutating Spoke-to-Hub RPCs commit their `requestId` deduplication pointer (`processed_requests`, storing zero plaintext tokens or response blobs) **atomically inside the same SQLite transaction** as the mutation and replicate those records in `ClusterSnapshot`, preventing duplicate messages or false `expectedVersion` conflicts even when retried across Hub promotion. Non-Hub nodes fence `/api/cluster/rpc` with HTTP `409`, and `/api/cluster/rpc` requires per-agent `reconnectToken` proof (`agentToken`) whenever acting on behalf of a claimed channel member.
 - **Event ordering** — The global `channel_events.seq` drives paging, replication and lock generations. The Hub assigns a per-channel `channel_seq` in the same transaction as each insert. The non-unique index on `(channel, channel_seq)` permits repeated zeros from older writers. Startup and the next append repair missing ordinals in global order. A snapshot contains complete append-only history, so a replica can reconstruct missing ordinals when importing from an older Hub. Pruning would require a preserved starting ordinal or a change to the minimum supported protocol.
@@ -134,8 +134,108 @@ Each task records its last change as `lastChange` (`termId`, `taskRevision`), in
 queue sets `queueChange` on its tasks instead. A task that moves to another queue loses that mark. Changes that the
 server makes by itself leave both fields alone. They are missing if an older version wrote the task last.
 
-Elections still use the epoch and event number. The order in which one of two histories continues is defined in
-`ClusterHistory.compare` but does not decide anything yet.
+### When Hubs meet
+
+Two Hubs of one cluster see each other through adverts, announcements, voter addresses, or a Spoke that tells its own
+Hub about another one. A Spoke stays with a Hub that answers, even if the other one has a higher epoch. It changes
+only after the two Hubs have agreed, or if its own Hub is gone. A Spoke without a Hub that finds several prefers one
+with a majority.
+
+**Who continues.** `ClusterHistory.compare` answers the same on both sides:
+
+1. The history that contains the other one. Nothing is lost.
+2. If both have changes of their own: the Hub with a live majority, then the one with more live voters, then the longer
+   history since the split, then the later term, then the smaller storage ID.
+
+A higher epoch alone no longer wins.
+
+**The round** (`ClusterMerge`, `POST /api/cluster/reconcile`, signed):
+
+1. `EXCHANGE`: both sides send their terms, positions and counters. Each compares.
+2. The winner starts with `PREPARE`. If only the loser can reach the winner, it sends `YIELD`, holds its own changes
+   and then sends `GRANT`.
+3. The loser checks the result by itself and holds new changes for at most five seconds. They wait, they do not fail.
+   Its answer contains its vote. Before it answers, it asks the winner for its health. If it changed its Hub, voted for
+   a later epoch or agreed to a later round during that time, it refuses.
+4. The winner asks for votes in an epoch above every one that any side has seen. With a live majority its own voters
+   decide. Without one, every store that answers on either side has to agree. If any answer names a higher epoch, the
+   round ends, also if the answer is a refusal and there are enough other votes. The next round goes above that epoch.
+5. It asks all participants once more. Without a majority, it also sends `LOOK` to the loser, which confirms its consent
+   and names the stores that it reaches now. The round ends if a participant no longer answers or if another store has
+   appeared on either side. If only the loser can call, the list from its `GRANT` has to do. Then the winner commits
+   within five seconds after the start of the round, which is before the loser's consent. The new term checks this time
+   once more when it holds the database's writer lock.
+6. The loser waits for the proof: the winner's health answer names the round and the new epoch. Then it follows, and its
+   waiting changes go to the new Hub. It does not follow if it has agreed to a later round, has voted for a later epoch
+   or cannot read its database. From its last check until it follows, it refuses every other round.
+7. The import saves a copy first if the loser had changes of its own.
+
+If anything fails, nothing has changed. The loser is still Hub and accepts changes again. The next try waits 2 seconds,
+then longer, up to 60. A stored vote raises only the epoch floor (`voted_for_epoch`), not the epoch in which a Hub
+serves, so a failed round interrupts no one.
+
+A Spoke can win too. It holds `hub.lock` from its own vote until the round ends, and only if it voted. While it holds
+the lock, it cannot import.
+
+**Tasks.** The tasks of a replaced history give way with it, and the copy keeps them. That covers the loser and the
+Spokes that follow it. If any other voter has newer tasks than the winner, tasks stay read-only until the operator
+decides, as after every vote.
+
+**Telling the channels.** The store that made the copy sends the number of its changes per channel to the new Hub
+(`SAVED`) and repeats this until it is confirmed. The Hub writes one `HISTORY_SPLIT` message per channel and file.
+A quiet progress report has no event, so `lastChange` of the tasks shows its channel. One counter covers the quiet
+reports of all channels. If tasks changed in several channels, their numbers are lower limits (`atLeast`).
+
+**Readers.** Events after the split point can have numbers that a reader has already passed. `history_resets` is a local
+table with one row per import that replaced such events. `pollEvents`, `waitForEvents`, the watcher and the Console use
+it to go back to the split point ([protocol guide](PROTOCOL_AND_ROLES.md#event-cursors-and-smaller-responses)). Session
+bindings compare departures with the lowered number, so that an old removal cannot end a newer session.
+
+### Working alone
+
+A store without a majority can serve if somebody needs it. It accepts that a second history may appear. `WorkingAlone`
+checks these conditions every second:
+
+1. **Nothing speaks against it.** The store has a vote and a complete copy. Every other voter last reported a version
+   that knows the rounds above, because an older one would later replace the longer history without a copy. No signed
+   request in the last 90 seconds came from a store that cannot be reached and either is a Hub with a majority or has
+   changes that are missing here.
+2. **It has searched long enough.** Normally that is 15 seconds since a Hub last answered. It is 3 seconds if the Hub
+   said goodbye and knew of no other running store. It is 60 seconds if an advert that is newer than the loss names
+   another store. Adverts are not signed, so a false one can only delay. The time starts again after sleep and after a
+   network change.
+3. **Somebody needs it.** A tool call is waiting, a local agent has a session, someone uses the Console, or another
+   machine asks (see below). An idle background server does not start a Hub. The search may already be over when the
+   first call arrives, and then that call waits only for the vote.
+
+It then asks every store that answers. All of them have to agree, not only a majority. The epoch rises as in any
+election. Tasks work as usual: the stores that took part are enough to confirm them.
+
+**Firewalls.** A store that cannot be reached cannot be Hub, but the other machine would not know about its changes. So a
+candidate reports its history to voters that it can reach and that cannot reach it (`CONTACT`). If such a store needs a
+Hub, it asks the reachable one to serve (`NEEDED`). If the hidden store has changes that nobody else has, nobody
+serves, and `notice` names the machine whose firewall has to be checked.
+
+Forwarded tool calls wait up to 20 seconds for a Hub. If there is none, the error ends with the reason. All times can
+be changed in the [configuration](CONFIGURATION.md#1-environment-variables--system-properties).
+
+### Hubs of older versions
+
+They know neither terms nor rounds and always follow the higher epoch. A cluster with an older voter behaves as before:
+no store starts to work alone. If a Hub of this version meets an older one, the majority decides, then the number of
+events, then the epoch.
+
+- **The older one gives way.** This Hub first saves the snapshot of the other one as
+  `isolated-backups/peer-<node>-<time>.snapshot.json`. Then it gets votes for an epoch above the other's. Without the
+  file it does not go on.
+- **The older one has the lower epoch.** It follows by itself as soon as it hears of this Hub, usually before anybody can
+  save its data. Versions since commit `e907913` make their own copy then. The `0.1.0` release makes none, so changes
+  that only it had are lost. Update such machines first.
+- **The older one continues.** This Hub follows it, if its epoch is higher. With a lower epoch it cannot continue,
+  because it would follow this Hub in any case.
+- **Only an advert of version `0.1.0` is heard.** Nothing can be saved. A Hub with a majority goes above the advertised
+  epoch by itself, but only for a node name known from this cluster, by at most 100, and once in ten minutes. The
+  log has a warning.
 
 ### Whose rows a replica holds
 
@@ -182,6 +282,8 @@ head start. If a reported (epoch, revision) is newer or tied with a different di
 stores. Let the fresher store lead or have the coordinator explicitly confirm the local history using
 `updateTask` with `action=USE_HUB_TASKS`, `taskHistoryId` and the global `expectedRevision`. This choice can discard
 the other branch. It does not merge tasks. Establishment assigns a new history ID and rechecks dependencies.
+When two Hubs join, the comparison of their histories decides about the tasks too, so tasks are writable at once.
+Tasks that only the replaced history had are in its copy.
 An established Hub can continue through a partition. Each side can then grant a competing claim.
 
 The Console reads tasks from local SQLite, including on Spokes. A single transaction produces the task list,
@@ -207,6 +309,7 @@ Determining quickly when an agent or MCP server instance is no longer available 
 | Failure Mode | Detection Mechanism | Latency | Result |
 |--------------|---------------------|---------|--------|
 | Agent terminal / harness exits cleanly | `TigerTeamEventHub` 1s `McpConnection.Status.CLOSED` sweep + Spoke `@PreDestroy` `POST /api/cluster/disconnect-node` | **`< 100 ms – 1 s`** | Agent marked `OFFLINE`; emits `MEMBER_OFFLINE` |
+| Last other machine stops or is out of reach, and somebody works here | no Hub answers, search over | **3 s** after a normal exit, else **15 s** | Store works alone at a higher epoch, or says in `notice` why not |
 | Hub exits cleanly | mDNS `TTL=0` goodbye + SSE stream EOF | **`< 50 ms – 350 ms`** | Surviving Spoke promotes to `HUB` at `epoch + 1` |
 | Remote machine / Spoke hard crash (`kill -9`, power/Wi-Fi loss) | `3s` Spoke-to-Hub unicast `POST /api/cluster/heartbeat` lease expires after `10s` (`tigerteam.lease-timeout-seconds`) | **`≤ 10 s`** | Node marked `online=false`; emits `NODE_OFFLINE` + `MEMBER_OFFLINE` |
 | Idle open terminal waiting on user review | Local/Spoke heartbeat auto-renews lease for every open persistent `McpConnection` every `3s` (zero LLM tokens) | **Never false-trips** | Agent remains `ONLINE` |

@@ -75,7 +75,7 @@ import java.util.Set;
  */
 @ApplicationScoped
 public class TigerTeamTools {
-	private static final String EVENT_HELP = " Only global seq is a cursor. A positive channelSeq or lastChannelSeq counts events in one channel. Zero means empty or unknown (for example on a legacy Hub). To fetch a full body, call pollEvents(channel, afterSeq=event.seq-1, limit=1) with default options. Threaded replies carry details.threadSeq; call pollEvents(channel, afterSeq=0, threadSeq=N) to read a full thread.";
+	private static final String EVENT_HELP = " Only global seq is a cursor. A positive channelSeq or lastChannelSeq counts events in one channel. Zero means empty or unknown (for example on a legacy Hub). To fetch a full body, call pollEvents(channel, afterSeq=event.seq-1, limit=1) with default options. Threaded replies carry details.threadSeq; call pollEvents(channel, afterSeq=0, threadSeq=N) to read a full thread. historyReset=true means that the history of another Hub replaced events you may have seen: the answer starts again after historyResetAfterSeq, so events there can be new to you. With historyResetTruncated=true, also read the channel state.";
 
 	@Inject
 	TigerTeamClusterService cluster;
@@ -135,12 +135,13 @@ public class TigerTeamTools {
 		return "tigerteam-mcp-server " + applicationVersion;
 	}
 
-	@Tool(description = "Returns this node's cluster status (HUB or SPOKE), active Hub URL/epoch, live node heartbeat leases, and LAN peers discovered via mDNS (_tigerteam-mcp._tcp.local.).", annotations = @Tool.Annotations(readOnlyHint = true, destructiveHint = false, idempotentHint = true))
+	@Tool(description = "Returns this node's cluster status (HUB or SPOKE), active Hub URL/epoch, live node heartbeat leases, and LAN peers discovered via mDNS (_tigerteam-mcp._tcp.local.). 'notice' says why this node works without a majority or has no Hub, 'historyCopies' lists saved copies of replaced histories, and 'historyResets' counts replacements of local events.", annotations = @Tool.Annotations(readOnlyHint = true, destructiveHint = false, idempotentHint = true))
 	public String getClusterStatus(McpConnection connection) {
 		eventHub.recordGlobalToolCall(connection, null);
 		try {
 			tools.jackson.databind.node.ObjectNode status = mapper.valueToTree(cluster.getClusterStatus());
 			status.put("clusterId", cluster.adoptedClusterId());
+			status.put("historyResets", eventHub.historyResets());
 			return toJson(status);
 		} catch (Exception e) {
 			throw failure("getClusterStatus failed", e);
@@ -1091,6 +1092,14 @@ public class TigerTeamTools {
 				maxBodyPreviewChars, null, true, connection);
 	}
 
+	public String pollEvents(
+		String channel, long afterSeq, Integer limit, String eventTypes, Boolean relevantToMeOnly, String agentId,
+		Boolean includeMessageBodies, Integer maxBodyPreviewChars, Long threadSeq, Boolean includeThreadReplies,
+		McpConnection connection) {
+		return pollEvents(channel, afterSeq, limit, eventTypes, relevantToMeOnly, agentId, includeMessageBodies,
+				maxBodyPreviewChars, threadSeq, includeThreadReplies, null, connection);
+	}
+
 	@Tool(description = "Polls channel events strictly after 'afterSeq' without waiting. Returns events in ascending sequence order along with 'lastSeq' to pass into the next pollEvents or waitForEvents call."
 			+ EVENT_HELP, annotations = @Tool.Annotations(readOnlyHint = true, destructiveHint = false, idempotentHint = true))
 	public String pollEvents(
@@ -1113,24 +1122,55 @@ public class TigerTeamTools {
 		@ToolArg(description = "Optional global event seq of a thread root (or reply, normalized to its canonical root) to read only that thread's root and replies", required = false)
 		Long threadSeq,
 		@ToolArg(description = "Include non-broadcast thread replies in the channel stream (default true). When false, returns only top-level events and broadcast replies (note: combining includeThreadReplies=false with relevantToMeOnly=true skips non-broadcast thread replies mentioning the caller while advancing lastSeq past them; keep default true for agent listeners).", required = false, defaultValue = "true")
-		Boolean includeThreadReplies, McpConnection connection) {
+		Boolean includeThreadReplies,
+		@ToolArg(description = "Only for clients that keep their cursor across sessions: the historyResets value of the previous answer", required = false)
+		Long knownResets, McpConnection connection) {
 		try {
 			Set<EventType> types = parseEventTypes(eventTypes);
 			boolean onlyMe = relevantToMeOnly != null && relevantToMeOnly;
 			String targetAgent = eventAudience(channel, agentId, connection, onlyMe).target();
 			int max = limit != null ? limit : 50;
 			boolean withReplies = !Boolean.FALSE.equals(includeThreadReplies);
-			PollResult poll = cluster.pollEventsWithCursor(channel, afterSeq, max, types, targetAgent, threadSeq,
+			var cursor = eventHub.cursor(connection, channel, agentId, false, knownResets, afterSeq);
+			PollResult poll = cluster.pollEventsWithCursor(channel, cursor.start(), max, types, targetAgent, threadSeq,
 					withReplies,
 					new TigerTeamEventView(!Boolean.FALSE.equals(includeMessageBodies), maxBodyPreviewChars));
-			List<ChannelEvent> events = poll.events();
-			long lastSeq = poll.scannedThroughSeq();
-			return toJson(Map.of("channel", TigerTeamStore.normalizeChannelName(channel), "afterSeq", afterSeq,
-					"lastSeq", lastSeq, "lastChannelSeq", poll.scannedThroughChannelSeq(), "count", events.size(),
-					"events", events));
+			eventHub.answered(cursor, poll);
+			return toJson(eventPage(cursor, afterSeq, poll, poll.events(), null));
 		} catch (Exception e) {
 			throw failure("pollEvents failed", e);
 		}
+	}
+
+	private static Map<String, Object> eventPage(
+		TigerTeamEventHub.ReadCursor cursor, long afterSeq, PollResult poll, List<ChannelEvent> events,
+		Boolean timedOut) {
+		Map<String, Object> page = new LinkedHashMap<>();
+		page.put("channel", cursor.channel());
+		page.put("afterSeq", afterSeq);
+		page.put("lastSeq", poll.scannedThroughSeq());
+		page.put("lastChannelSeq", poll.scannedThroughChannelSeq());
+		if (cursor.counter() > 0)
+			page.put("historyResets", cursor.counter());
+		if (cursor.rewound()) {
+			page.put("historyReset", true);
+			page.put("historyResetAfterSeq", cursor.start());
+			if (cursor.truncated())
+				page.put("historyResetTruncated", true);
+		}
+		if (timedOut != null)
+			page.put("timedOut", timedOut);
+		page.put("count", events.size());
+		page.put("events", events);
+		return page;
+	}
+
+	public Uni<ToolResponse> waitForEvents(
+		String channel, long afterSeq, Integer timeoutSeconds, Integer limit, String eventTypes,
+		Boolean relevantToMeOnly, String agentId, Boolean includeMessageBodies, Integer maxBodyPreviewChars,
+		McpConnection connection, McpLog mcpLog, Cancellation cancellation, Progress progress) {
+		return waitForEvents(channel, afterSeq, timeoutSeconds, limit, eventTypes, relevantToMeOnly, agentId,
+				includeMessageBodies, maxBodyPreviewChars, null, connection, mcpLog, cancellation, progress);
 	}
 
 	public Uni<ToolResponse> waitForEvents(
@@ -1161,8 +1201,9 @@ public class TigerTeamTools {
 		@ToolArg(description = "Include details.body (default true). False omits it and optionally returns a preview.", required = false, defaultValue = "true")
 		Boolean includeMessageBodies,
 		@ToolArg(description = "Optional body or preview length including the ellipsis. Zero omits bodies. Omit for full length.", required = false)
-		Integer maxBodyPreviewChars, McpConnection connection, McpLog mcpLog, Cancellation cancellation,
-		Progress progress) {
+		Integer maxBodyPreviewChars,
+		@ToolArg(description = "Only for clients that keep their cursor across sessions: the historyResets value of the previous answer", required = false)
+		Long knownResets, McpConnection connection, McpLog mcpLog, Cancellation cancellation, Progress progress) {
 		final Set<EventType> types;
 		final TigerTeamEventView view;
 		final EventAudience audience;
@@ -1185,23 +1226,18 @@ public class TigerTeamTools {
 		var wait = Uni.createFrom().deferred(() -> {
 			if (cluster.mode() == TigerTeamModel.ClusterMode.SPOKE)
 				cluster.syncBeforeWait(timeout);
-			return eventHub.waitForEvents(normChannel, afterSeq, max, timeout, types, audience.target(), cancellation,
-					progress, audience.activity());
+			return eventHub.waitForEvents(
+					eventHub.cursor(connection, normChannel, agentId, true, knownResets, afterSeq), max, timeout, types,
+					audience.target(), cancellation, progress, audience.activity());
 		});
 		return Uni.createFrom().deferred(
 				() -> io.vertx.core.Context.isOnEventLoopThread() || cluster.mode() == TigerTeamModel.ClusterMode.SPOKE
 						? wait.runSubscriptionOn(Infrastructure.getDefaultWorkerPool()) : wait)
-				.map(poll -> {
-					List<ChannelEvent> events = view.apply(poll.events());
-					Map<String, Object> payload = new LinkedHashMap<>();
-					payload.put("channel", normChannel);
-					payload.put("afterSeq", afterSeq);
-					payload.put("lastSeq", poll.scannedThroughSeq());
-					payload.put("lastChannelSeq", poll.scannedThroughChannelSeq());
-					payload.put("timedOut", events.isEmpty());
-					payload.put("count", events.size());
-					payload.put("events", events);
-					return ToolResponse.success(toJson(payload));
+				.map(page -> {
+					List<ChannelEvent> events = view.apply(page.poll().events());
+					eventHub.answered(page.cursor(), page.poll());
+					return ToolResponse.success(toJson(eventPage(page.cursor(), afterSeq, page.poll(), events,
+							events.isEmpty() && !page.cursor().rewound())));
 				}).onFailure().transform(t -> (t instanceof Exception ex) ? failure("waitForEvents failed", ex)
 						: new ToolCallException("waitForEvents failed: " + t.getMessage(), t));
 	}

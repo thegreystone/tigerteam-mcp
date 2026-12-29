@@ -130,6 +130,69 @@ class TigerTeamMdnsAndFailoverTest {
 	Vertx vertx;
 
 	@Test
+	void wiredInterfacesComeBeforeWirelessOnes() {
+		record Nic(String name, String display) {
+		}
+		var nics = List.of(new Nic("wlan0", "Intel Wi-Fi 6"), new Nic("eth3", "Intel(R) Wi-Fi 6E AX211"),
+				new Nic("wlp3s0", null), new Nic("eth10", "Realtek 2.5GbE"), new Nic("eth2", "Realtek 2.5GbE"));
+		var order = nics.stream().map(nic -> new TigerTeamMdnsService.NicName(1, nic.name(), nic.display()))
+				.sorted(TigerTeamMdnsService.NIC_ORDER).map(TigerTeamMdnsService.NicName::name).toList();
+		assertEquals(List.of("eth2", "eth10", "eth3", "wlan0", "wlp3s0"), order);
+		assertTrue(
+				TigerTeamMdnsService.NIC_ORDER.compare(new TigerTeamMdnsService.NicName(1, "wlan0", ""),
+						new TigerTeamMdnsService.NicName(2, "eth0", "")) < 0,
+				"a private address counts more than the cable");
+		assertFalse(TigerTeamMdnsService.isWirelessInterfaceName("en0", "Ethernet"));
+	}
+
+	@Test
+	void aNodeLooksAgainWhenAnInterfaceAppears() throws Exception {
+		var address = (java.net.Inet4Address) java.net.InetAddress.getByName("127.0.0.1");
+		var loopback = java.net.NetworkInterface.getByInetAddress(address);
+		var present = new java.util.concurrent.atomic.AtomicReference<List<TigerTeamMdnsService.NicAddress>>(List.of());
+		try (var node = startLanNode(voterTestRoot().resolve("nic"), null, Optional.of(0));
+				var mdns = new TigerTeamMdnsService("224.0.0.251", 25998, true, true)) {
+			mdns.setInterfacesForTest(present::get);
+			mdns.start();
+			var service = TigerTeamClusterService.class.getDeclaredField("mdnsService");
+			var unreachable = TigerTeamClusterService.class.getDeclaredField("lastUnreachableHubUrl");
+			var follow = TigerTeamClusterService.class.getDeclaredMethod("followNetworkChange");
+			service.setAccessible(true);
+			unreachable.setAccessible(true);
+			follow.setAccessible(true);
+			service.set(node.nodeCluster, mdns);
+			unreachable.set(node.nodeCluster, "https://192.0.2.1:1");
+			follow.invoke(node.nodeCluster);
+			assertEquals("https://192.0.2.1:1", unreachable.get(node.nodeCluster), "nothing changed");
+			present.set(List.of(new TigerTeamMdnsService.NicAddress(loopback, address, 1)));
+			follow.invoke(node.nodeCluster);
+			assertEquals("", unreachable.get(node.nodeCluster));
+		}
+	}
+
+	@Test
+	void mdnsFollowsInterfacesThatComeAndGo() throws Exception {
+		var loopback = java.net.NetworkInterface.getByInetAddress(java.net.InetAddress.getByName("127.0.0.1"));
+		var nic = new TigerTeamMdnsService.NicAddress(loopback,
+				(java.net.Inet4Address) java.net.InetAddress.getByName("127.0.0.1"), 1);
+		var present = new java.util.concurrent.atomic.AtomicReference<>(List.of(nic));
+		try (var mdns = new TigerTeamMdnsService("224.0.0.251", 25999, true, true)) {
+			mdns.setInterfacesForTest(present::get);
+			mdns.start();
+			assertEquals(1, mdns.boundAddresses().size());
+			assertFalse(mdns.refreshInterfaces(), "nothing changed");
+			present.set(List.of());
+			assertTrue(mdns.refreshInterfaces());
+			assertTrue(mdns.boundAddresses().isEmpty());
+			present.set(List.of(nic));
+			assertTrue(mdns.refreshInterfaces());
+			assertEquals(1, mdns.boundAddresses().size());
+			present.set(List.of(new TigerTeamMdnsService.NicAddress(loopback, nic.ipv4(), 4)));
+			assertFalse(mdns.refreshInterfaces(), "same address");
+		}
+	}
+
+	@Test
 	void voterAdvertisementsDoNotEnterTheHubCacheOrAcceptRemoteLoopback() throws Exception {
 		var ip = (Inet4Address) InetAddress.getByName("192.168.1.110");
 		var loopback = (Inet4Address) InetAddress.getByName("127.0.0.1");
@@ -1225,6 +1288,10 @@ class TigerTeamMdnsAndFailoverTest {
 			long ep6 = hub1.nodeStore.allocateNextHubEpoch(6L);
 			assertEquals(6L, ep6);
 			hub1.close();
+			// Without a change of its own, the old Hub would also accept spokeB as the next one.
+			try (TestClusterNode stopped = openStoreOnly(hubDir)) {
+				stopped.nodeStore.postMessage("p12-ch", "coord", "CHAT", null, "Only on the old Hub", List.of());
+			}
 
 			try (TestClusterNode hub2 = startTestClusterNode(hubDir, null, secret, true, hubPort, 0L)) {
 				awaitMode(hub2.nodeCluster, ClusterMode.HUB, 5_000L);
@@ -3199,6 +3266,26 @@ class TigerTeamMdnsAndFailoverTest {
 			}
 
 			@Override
+			public int aloneWaitSeconds() {
+				return 0;
+			}
+
+			@Override
+			public int aloneGoodbyeWaitSeconds() {
+				return 0;
+			}
+
+			@Override
+			public int aloneAdvertWaitSeconds() {
+				return 0;
+			}
+
+			@Override
+			public int aloneCallWaitSeconds() {
+				return 0;
+			}
+
+			@Override
 			public boolean clusterEnabled() {
 				return true;
 			}
@@ -3288,6 +3375,7 @@ class TigerTeamMdnsAndFailoverTest {
 			if (nodeCluster != null) {
 				try {
 					nodeCluster.onStop(null);
+					nodeCluster.awaitStoppedForTest();
 				} catch (Exception ignored) {
 				}
 			}
@@ -3304,7 +3392,18 @@ class TigerTeamMdnsAndFailoverTest {
 				}
 			}
 			nodeStore.close();
+			closed.add(nodeStore.dataDirPath());
 		}
+	}
+
+	private static final java.util.Set<Path> closed = java.util.concurrent.ConcurrentHashMap.newKeySet();
+
+	/** Two nodes can share a folder, so this runs when all are closed. */
+	@org.junit.jupiter.api.AfterEach
+	void deleteDatabases() throws Exception {
+		for (Path dir : closed)
+			ClusterTestNodes.deleteDatabase(dir);
+		closed.clear();
 	}
 
 	private Response signedLoopbackClusterPost(String path, Object payload) {

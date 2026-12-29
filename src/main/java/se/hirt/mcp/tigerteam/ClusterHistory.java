@@ -166,6 +166,8 @@ final class ClusterHistory {
 				st.executeUpdate("UPDATE cluster_meta SET replica_stale=1 WHERE id=1");
 			}
 			st.execute("CREATE TABLE IF NOT EXISTS history_copies (history TEXT PRIMARY KEY, file TEXT NOT NULL)");
+			HistoryResets.init(c);
+			SavedHistories.init(c);
 			// Every import that replaces rows writes this position, and nothing else does. An older version
 			// sharing this file does not name the Hub afterwards.
 			st.execute(

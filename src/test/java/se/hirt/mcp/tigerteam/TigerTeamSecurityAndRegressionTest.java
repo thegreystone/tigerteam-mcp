@@ -145,6 +145,12 @@ class TigerTeamSecurityAndRegressionTest {
 		local.eventHub.config = waitConfig;
 		local.eventHub.store = new TigerTeamStore() {
 			@Override
+			List<HistoryResets.Reset> historyResets() {
+				assertFalse(io.vertx.core.Context.isOnEventLoopThread());
+				return List.of();
+			}
+
+			@Override
 			public TigerTeamModel.PollResult pollEventsWithCursor(
 				String channel, long after, int limit, Set<EventType> filter, String target) {
 				polls.add(io.vertx.core.Context.isOnEventLoopThread());
@@ -1670,6 +1676,26 @@ class TigerTeamSecurityAndRegressionTest {
 			@Override
 			public Optional<String> lanAdvertiseHost() {
 				return Optional.empty();
+			}
+
+			@Override
+			public int aloneWaitSeconds() {
+				return 0;
+			}
+
+			@Override
+			public int aloneGoodbyeWaitSeconds() {
+				return 0;
+			}
+
+			@Override
+			public int aloneAdvertWaitSeconds() {
+				return 0;
+			}
+
+			@Override
+			public int aloneCallWaitSeconds() {
+				return 0;
 			}
 
 			@Override

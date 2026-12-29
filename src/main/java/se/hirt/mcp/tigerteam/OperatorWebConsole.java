@@ -145,8 +145,19 @@ public class OperatorWebConsole {
 				return;
 			}
 			runBlocking(ctx, () -> {
-				List<ChannelSummary> channels = store.listChannels();
-				writeJson(ctx, 200, Map.of("channels", channels, "cluster", cluster.getClusterStatus()));
+				long known = parseNonNegativeLongParam(ctx.request().getParam("knownResets"), "knownResets", 0L);
+				// Read the resets first. The live stream reports one that comes later.
+				var resets = store.historyResets();
+				Map<String, Object> resp = new LinkedHashMap<>();
+				resp.put("channels", store.listChannels());
+				resp.put("cluster", cluster.getClusterStatus());
+				resp.put("historyResets", HistoryResets.counter(resets));
+				long shared = HistoryResets.start(resets, known, Long.MAX_VALUE);
+				if (shared != Long.MAX_VALUE) {
+					resp.put("resetAfterSeq", shared);
+					resp.put("resetChannelSeqs", store.channelSeqsAt(shared));
+				}
+				writeJson(ctx, 200, resp);
 			});
 		});
 
@@ -411,6 +422,7 @@ public class OperatorWebConsole {
 					long afterSeq = parseNonNegativeLongParam(afterRaw, "afterSeq", 0L);
 					int limit = parsePositiveBoundedIntParam(ctx.request().getParam("limit"), "limit", 100, 200);
 					Long threadSeq = threadSeqRaw != null ? parsePositiveLongParam(threadSeqRaw, "threadSeq") : null;
+					long historyResets = eventHub.historyResets();
 					PollResult poll = store.pollEventsWithCursor(normChannel, afterSeq, limit + 1, types, null,
 							threadSeq, includeThreadReplies);
 					List<ChannelEvent> all = poll.events();
@@ -429,6 +441,7 @@ public class OperatorWebConsole {
 					Map<String, Object> resp = new LinkedHashMap<>();
 					resp.put("channel", normChannel);
 					resp.put("mode", "after");
+					resp.put("historyResets", historyResets);
 					resp.put("afterSeq", afterSeq);
 					resp.put("lastSeq", lastSeq);
 					resp.put("lastChannelSeq", lastChannelSeq);
@@ -515,13 +528,26 @@ public class OperatorWebConsole {
 			} catch (Exception ignored) {
 			}
 		});
-		resp.closeHandler(v -> unsubscribe.run());
-		resp.exceptionHandler(t -> unsubscribe.run());
-		if (resp.closed()) {
+		Runnable forgetResets = eventHub.subscribeResets(counter -> writeResets(resp, counter));
+		Runnable end = () -> {
 			unsubscribe.run();
+			forgetResets.run();
+		};
+		resp.closeHandler(v -> end.run());
+		resp.exceptionHandler(t -> end.run());
+		if (resp.closed()) {
+			end.run();
 			return;
 		}
 		resp.write(": connected\n\n");
+		// A page that was away learns here whether its events are still valid.
+		if (eventHub.appliedResets() > 0)
+			writeResets(resp, eventHub.appliedResets());
+	}
+
+	private static void writeResets(HttpServerResponse resp, long counter) {
+		if (!resp.closed())
+			resp.write("event: history\ndata: {\"historyResets\":" + counter + "}\n\n");
 	}
 
 	private boolean authorizeOperator(RoutingContext ctx, boolean stateChanging) {
@@ -534,6 +560,7 @@ public class OperatorWebConsole {
 				ctx.request().getHeader("Forwarded"), configuredOpToken.orElse(null), stateChanging);
 		if (decision.allowed()) {
 			ctx.put("taskOperatorMethod", configuredOpToken.isPresent() ? "token" : "loopback-no-token");
+			cluster.alone().demand();
 			return true;
 		}
 		if (decision.challengeBasicAuth()) {
@@ -680,6 +707,7 @@ public class OperatorWebConsole {
 	}
 
 	private void requireLocalHubForOperatorWrite() {
+		cluster.awaitChangesAllowed();
 		if (cluster.mode() != ClusterMode.HUB) {
 			throw new IllegalStateException(
 					"This node is a SPOKE; perform operator mutations on the active Hub console ("

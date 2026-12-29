@@ -97,6 +97,9 @@ class TigerTeamWebWorkspaceTest {
 	TigerTeamClusterService cluster;
 
 	@Inject
+	TigerTeamEventHub eventHub;
+
+	@Inject
 	ObjectMapper mapper;
 
 	@Test
@@ -325,6 +328,39 @@ class TigerTeamWebWorkspaceTest {
 			sseResp.body().close();
 			readerThread.join(1000);
 		}
+	}
+
+	@Test
+	void aPageLearnsThatAnotherHistoryReplacedItsEvents() throws Exception {
+		String ch = "ws-reset-ch";
+		store.joinChannel(ch, "coord", "Coord", "agy", null, null, "COORDINATOR", false, null);
+		var shared = store.postMessage(ch, "coord", "CHAT", null, "both have this", List.of());
+		store.postMessage(ch, "coord", "CHAT", null, "the other one", List.of());
+		long before = eventHub.historyResets();
+		var client = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1).build();
+		HttpResponse<java.io.InputStream> stream = client.send(
+				HttpRequest.newBuilder(rootUri.resolve("/api/events/stream")).GET().build(),
+				HttpResponse.BodyHandlers.ofInputStream());
+		try (var lines = new BufferedReader(new InputStreamReader(stream.body(), StandardCharsets.UTF_8))) {
+			try (var c = store.openConnection()) {
+				HistoryResets.add(c, shared.seq(), shared.seq() + 5);
+			}
+			eventHub.onReplicatedSnapshotApplied();
+			String expected = "data: {\"historyResets\":" + (before + 1) + "}";
+			assertTrue(CompletableFuture.supplyAsync(() -> lines.lines().anyMatch(expected::equals)).get(5,
+					TimeUnit.SECONDS));
+		}
+		var channels = mapper.readTree(RestAssured.given().get("/api/channels?knownResets=" + before).then()
+				.statusCode(200).extract().asString());
+		assertEquals(before + 1, channels.path("historyResets").asLong());
+		assertEquals(shared.seq(), channels.path("resetAfterSeq").asLong());
+		assertEquals(shared.channelSeq(), channels.path("resetChannelSeqs").path(ch).asLong());
+		var current = mapper.readTree(RestAssured.given().get("/api/channels?knownResets=" + (before + 1)).then()
+				.statusCode(200).extract().asString());
+		assertTrue(current.path("resetAfterSeq").isMissingNode());
+		var events = mapper.readTree(RestAssured.given().get("/api/channels/" + ch + "/events?afterSeq=0").then()
+				.statusCode(200).extract().asString());
+		assertEquals(before + 1, events.path("historyResets").asLong());
 	}
 
 	@Test

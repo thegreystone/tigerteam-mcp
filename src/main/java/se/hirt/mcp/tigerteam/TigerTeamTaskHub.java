@@ -68,7 +68,7 @@ final class TigerTeamTaskHub {
 	private volatile String issue = "";
 	private volatile Runnable signal = () -> {
 	};
-	private int reported, quorum;
+	private int reported, quorum, participants;
 	private Map<String, Object> conflicts = Map.of();
 
 	TigerTeamTaskHub(TigerTeamStore store) {
@@ -121,10 +121,20 @@ final class TigerTeamTaskHub {
 	}
 
 	void promote(long newEpoch, Map<String, TaskStamp> votes) {
+		promote(newEpoch, votes, 0);
+	}
+
+	/**
+	 * @param participants
+	 *            all stores that could be reached, with this one, if the Hub starts without a
+	 *            majority, otherwise 0
+	 */
+	void promote(long newEpoch, Map<String, TaskStamp> votes, int participants) {
 		List<StoreMutation> ready;
 		synchronized (store.writeLock) {
 			stop();
 			epoch = newEpoch;
+			this.participants = participants;
 			issue = "";
 			store.publishTaskState(newEpoch, issue);
 			promoted = System.currentTimeMillis();
@@ -150,6 +160,8 @@ final class TigerTeamTaskHub {
 	private void assess(Connection c) throws SQLException {
 		var voters = TigerTeamStore.readVoters(c);
 		quorum = voters.size() / 2 + 1;
+		if (participants > 0)
+			quorum = Math.min(quorum, participants);
 		reported = 0;
 		var ours = TigerTeamTaskReplication.stamp(c);
 		Map<String, Object> ahead = new LinkedHashMap<>();

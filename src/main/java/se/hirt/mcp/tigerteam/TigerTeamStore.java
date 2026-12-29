@@ -619,6 +619,14 @@ public class TigerTeamStore implements AutoCloseable {
 			return new PersistedReplicaState(0L, 0L, 0L, 0L, 0L, "", 0L, 0L, false, false);
 		}
 
+		/**
+		 * The highest epoch that this store has seen or voted for. Zero if it could not be read.
+		 */
+		public long floor() {
+			return Math.max(Math.max(localHubEpoch, lastImportedEpoch),
+					Math.max(Math.max(verifiedLogEpoch, votedForEpoch), pendingSyncEpoch));
+		}
+
 		public long authoritativeLogEpoch() {
 			return verifiedLogEpoch;
 		}
@@ -981,6 +989,10 @@ public class TigerTeamStore implements AutoCloseable {
 	}
 
 	public void upsertClusterVoter(String voterStorageId, String voterNodeId, String clusterUrl) {
+		upsertClusterVoter(voterStorageId, voterNodeId, clusterUrl, null);
+	}
+
+	void upsertClusterVoter(String voterStorageId, String voterNodeId, String clusterUrl, Integer reconcile) {
 		if (voterStorageId == null || voterStorageId.isBlank() || voterNodeId == null || voterNodeId.isBlank()
 				|| clusterUrl == null || clusterUrl.isBlank()) {
 			return;
@@ -989,7 +1001,8 @@ public class TigerTeamStore implements AutoCloseable {
 		synchronized (writeLock) {
 			try (var tx = beginWrite()) {
 				var conn = tx.connection;
-				if (upsertClusterVoterInTx(conn, voterStorageId.trim(), voterNodeId.trim(), clusterUrl.trim(), nowIso))
+				if (upsertClusterVoterInTx(conn, voterStorageId.trim(), voterNodeId.trim(), clusterUrl.trim(), nowIso,
+						reconcile))
 					bumpState(conn);
 				tx.finish();
 			} catch (SQLException e) {
@@ -1000,6 +1013,15 @@ public class TigerTeamStore implements AutoCloseable {
 
 	// A lease is evidence only on the Hub that received it. Imported node rows and
 	// heartbeats from a previous leadership interval cannot supply a majority.
+	/** Voters whose lease is valid now, with this store. */
+	int liveVoters(long nowMs) {
+		try (Connection conn = openConnection()) {
+			return voterPresence(conn, nowMs).live();
+		} catch (SQLException e) {
+			throw new IllegalStateException("Cannot read the voter leases", e);
+		}
+	}
+
 	boolean hasLiveVoterMajority(long nowMs) {
 		try (Connection conn = openConnection()) {
 			return hasLiveVoterMajority(conn, nowMs);
@@ -1009,9 +1031,26 @@ public class TigerTeamStore implements AutoCloseable {
 	}
 
 	boolean hasLiveVoterMajority(Connection conn, long nowMs) throws SQLException {
+		return voterPresence(conn, nowMs).majority();
+	}
+
+	private record VoterPresence(int voters, int live) {
+		boolean majority() {
+			return voters == 0 || live > voters / 2;
+		}
+	}
+
+	private VoterPresence voterPresence(Connection conn, long nowMs) throws SQLException {
+		try (Statement st = conn.createStatement();
+				ResultSet rs = st.executeQuery("SELECT COUNT(*) FROM cluster_voters")) {
+			rs.next();
+			return new VoterPresence(rs.getInt(1), liveVoterIds(conn, nowMs).size());
+		}
+	}
+
+	private Set<String> liveVoterIds(Connection conn, long nowMs) throws SQLException {
 		LeaseWindow window = leases;
-		int voters = 0;
-		int live = 0;
+		Set<String> live = new LinkedHashSet<>();
 		try (PreparedStatement ps = conn.prepareStatement("""
 				SELECT v.storage_instance_id, EXISTS (
 				    SELECT 1 FROM cluster_nodes n WHERE n.lease_storage_id=v.storage_instance_id
@@ -1022,20 +1061,260 @@ public class TigerTeamStore implements AutoCloseable {
 			ps.setLong(2, nowMs);
 			try (ResultSet rs = ps.executeQuery()) {
 				while (rs.next()) {
-					voters++;
 					String id = rs.getString(1);
 					if (storageInstanceId.equals(id) || rs.getBoolean(2)
 							|| window.credits().getOrDefault(id, 0L) > nowMs)
-						live++;
+						live.add(id);
 				}
 			}
 		}
-		return voters == 0 || live > voters / 2;
+		return live;
+	}
+
+	/**
+	 * This store's history as another one needs it for a comparison.
+	 *
+	 * @param epoch
+	 *            the epoch of the rows
+	 * @param changes
+	 *            changes that the other history does not have, or null without another one
+	 */
+	record LocalHistory(ClusterHistory.Tail tail, long epoch, long floor, boolean canLead, boolean majority, int live,
+			Long changes) {
+	}
+
+	LocalHistory localHistory(ClusterHistory.Tail other, boolean serving) {
+		try (Connection conn = openConnection()) {
+			conn.setAutoCommit(false);
+			try {
+				var state = readPersistedReplicaState(conn);
+				if (!state.readSucceeded())
+					throw new SQLException("Missing cluster metadata");
+				var tail = ClusterHistory.tail(conn);
+				var presence = voterPresence(conn, System.currentTimeMillis());
+				var voters = readVoters(conn);
+				boolean member = voters.isEmpty()
+						|| voters.stream().anyMatch(v -> storageInstanceId.equals(v.storageInstanceId()));
+				Long changes = other == null ? null : changesAfter(conn, ClusterHistory.split(tail, other), tail);
+				return new LocalHistory(tail, state.lastImportedEpoch(), replicaHead(conn).floor(),
+						serving || member && state.hasDurableVerifiedState(), serving && presence.majority(),
+						serving ? presence.live() : 1, changes);
+			} finally {
+				rollbackWriter(conn);
+			}
+		} catch (SQLException e) {
+			throw new IllegalStateException("Cannot read the local history", e);
+		}
+	}
+
+	private SavedHistories.Changes changedChannels(
+		Connection conn, ClusterHistory.Tail local, ClusterHistory.Split split) throws SQLException {
+		Map<String, Integer> changes = new LinkedHashMap<>();
+		try (PreparedStatement ps = conn.prepareStatement(
+				"""
+						SELECT seq, channel, event_type, actor_id, target_id, summary, details_json, mentions_json, created_at, channel_seq, housekeeping
+						FROM channel_events WHERE seq > ? AND housekeeping IS NOT 1
+						""")) {
+			ps.setLong(1, split.seq());
+			try (ResultSet rs = ps.executeQuery()) {
+				while (rs.next()) {
+					ChannelEvent event = readEvent(rs);
+					if (!ClusterHistory.housekeeping(event))
+						changes.merge(event.channel(), 1, Integer::sum);
+				}
+			}
+		}
+		Set<String> atLeast = Set.of();
+		long quiet = local.progress() - split.progress();
+		if (quiet > 0) {
+			var channels = channelsWithChangedTasks(conn, local, split);
+			// One counter covers the quiet reports of all channels. So their number is only known for one channel.
+			if (channels.size() == 1)
+				changes.merge(channels.iterator().next(), (int) Math.min(quiet, Integer.MAX_VALUE), Integer::sum);
+			else {
+				channels.forEach(channel -> changes.putIfAbsent(channel, 1));
+				atLeast = channels;
+			}
+		}
+		return new SavedHistories.Changes(changes, atLeast);
+	}
+
+	/** A quiet progress report leaves no event. Only its task shows the channel. */
+	private Set<String> channelsWithChangedTasks(Connection conn, ClusterHistory.Tail local, ClusterHistory.Split split)
+			throws SQLException {
+		var later = new LinkedHashSet<String>();
+		for (var term : local.terms()) {
+			if (term.termId().equals(split.termId()))
+				later.clear();
+			else
+				later.add(term.termId());
+		}
+		var channels = new LinkedHashSet<String>();
+		try (Statement st = conn.createStatement(); ResultSet rs = st.executeQuery("""
+				SELECT channel, json_extract(payload,'$.lastChange.termId'),
+					json_extract(payload,'$.lastChange.taskRevision') FROM channel_tasks ORDER BY channel
+				""")) {
+			while (rs.next()) {
+				String term = rs.getString(2);
+				if (term != null && (later.contains(term)
+						|| term.equals(split.termId()) && rs.getLong(3) > split.taskRevision()))
+					channels.add(rs.getString(1));
+			}
+		}
+		return channels;
+	}
+
+	List<TigerTeamModel.SplitReport> waitingSplitReports(String node) {
+		try (Connection conn = openConnection()) {
+			return SavedHistories.waiting(conn, node);
+		} catch (SQLException e) {
+			throw new IllegalStateException("Cannot read the list of saved histories", e);
+		}
+	}
+
+	void splitReportTold(String file) {
+		synchronized (writeLock) {
+			try (var tx = beginWrite()) {
+				SavedHistories.told(tx.connection, file);
+				tx.finish();
+			} catch (SQLException e) {
+				throw new IllegalStateException("Cannot update the list of saved histories", e);
+			}
+		}
+	}
+
+	/**
+	 * As Hub, tells each channel which changes of another machine it does not have. The same report
+	 * again has no effect. It never counts as a change, because the server writes it.
+	 */
+	void tellChannels(TigerTeamModel.SplitReport report) {
+		List<StoreMutation> emitted = new ArrayList<>();
+		String now = Instant.now().toString();
+		synchronized (writeLock) {
+			try (var tx = beginWrite()) {
+				Connection conn = tx.connection;
+				for (var entry : report.changes().entrySet()) {
+					String channel = normalizeChannelName(entry.getKey());
+					if (entry.getValue() == null || entry.getValue() <= 0
+							|| !splitUnknown(conn, channel, report.file()))
+						continue;
+					var details = SavedHistories.details(report, entry.getKey());
+					emitted.add(new StoreMutation(
+							insertEvent(conn, channel, EventType.MESSAGE_POSTED, "system", null,
+									String.valueOf(details.get("subject")), details, List.of(), now, true),
+							false, null));
+				}
+				tx.commitHubChange();
+			} catch (SQLException e) {
+				throw new IllegalStateException("Cannot tell the channels about a split", e);
+			}
+		}
+		fireMutations(emitted);
+	}
+
+	/** Whether the channel exists and has no message about this copy. */
+	private boolean splitUnknown(Connection conn, String channel, String file) throws SQLException {
+		try (PreparedStatement ps = conn.prepareStatement("""
+				SELECT 1 FROM channels WHERE name=? AND NOT EXISTS (
+					SELECT 1 FROM channel_events WHERE channel=? AND actor_id='system' AND event_type='MESSAGE_POSTED'
+					AND json_extract(details_json,'$.kind')=? AND json_extract(details_json,'$.file')=?)
+				""")) {
+			ps.setString(1, channel);
+			ps.setString(2, channel);
+			ps.setString(3, SavedHistories.KIND);
+			ps.setString(4, file);
+			try (ResultSet rs = ps.executeQuery()) {
+				return rs.next();
+			}
+		}
+	}
+
+	List<TigerTeamModel.HistoryCopy> historyCopies() {
+		return SavedHistories.list(dataDirPath);
+	}
+
+	/** Voters without a valid lease. */
+	List<ClusterVoter> absentVoters(long nowMs) {
+		try (Connection conn = openConnection()) {
+			var live = liveVoterIds(conn, nowMs);
+			return readVoters(conn).stream().filter(v -> !live.contains(v.storageInstanceId())).toList();
+		} catch (SQLException e) {
+			throw new IllegalStateException("Cannot read the voter leases", e);
+		}
+	}
+
+	/** Counts agent events and accepted progress after the split. */
+	private long changesAfter(Connection conn, ClusterHistory.Split split, ClusterHistory.Tail local)
+			throws SQLException {
+		long changes = Math.max(0, local.progress() - split.progress());
+		try (PreparedStatement ps = conn
+				.prepareStatement("SELECT COUNT(*) FROM channel_events WHERE seq > ? AND housekeeping = 0")) {
+			ps.setLong(1, split.seq());
+			try (ResultSet rs = ps.executeQuery()) {
+				rs.next();
+				changes += rs.getLong(1);
+			}
+		}
+		// Rows from a version without the mark.
+		try (PreparedStatement ps = conn.prepareStatement(
+				"""
+						SELECT seq, channel, event_type, actor_id, target_id, summary, details_json, mentions_json, created_at, channel_seq, housekeeping
+						FROM channel_events WHERE seq > ? AND housekeeping IS NULL
+						""")) {
+			ps.setLong(1, split.seq());
+			try (ResultSet rs = ps.executeQuery()) {
+				while (rs.next()) {
+					if (!ClusterHistory.housekeeping(readEvent(rs)))
+						changes++;
+				}
+			}
+		}
+		return changes;
+	}
+
+	/**
+	 * Starts a new term of this store. Its own vote must already hold the epoch, and any vote for a
+	 * later one stops it.
+	 *
+	 * @param deadline
+	 *            the last {@link System#nanoTime()} at which it may start, checked by the only
+	 *            writer
+	 */
+	void raiseHubEpoch(long target, String hubNodeId, long deadline) {
+		synchronized (writeLock) {
+			try (var tx = beginWrite()) {
+				var conn = tx.connection;
+				var state = readPersistedReplicaState(conn);
+				if (replicaHead(conn).floor() != target || state.votedForEpoch() != target
+						|| !hubNodeId.equals(state.votedForNodeId()))
+					throw new IllegalStateException("Epoch " + target + " is no longer reserved for " + hubNodeId);
+				if (System.nanoTime() - deadline > 0)
+					throw new IllegalStateException(ClusterMerge.TOO_LONG);
+				ClusterHistory.begin(conn, target, storageInstanceId);
+				try (PreparedStatement ps = conn.prepareStatement("""
+						UPDATE cluster_meta SET local_hub_epoch=?, verified_log_epoch=?, last_imported_epoch=?,
+						pending_sync_epoch=0, state_version=state_version+1 WHERE id=1
+						""")) {
+					for (int i = 1; i <= 3; i++)
+						ps.setLong(i, target);
+					ps.executeUpdate();
+				}
+				tx.finish();
+			} catch (SQLException e) {
+				throw new IllegalStateException("Cannot start epoch " + target, e);
+			}
+		}
 	}
 
 	record ReplicaHead(long epoch, long version, String tasks, String error, boolean marked, long localHub,
 			long verified, long imported, long pending, long seq, long tail, boolean isolated, String clusterId,
-			String taskHistory, TigerTeamModel.TaskStamp taskStamp, String term, long quietProgress, String source) {
+			String taskHistory, TigerTeamModel.TaskStamp taskStamp, String term, long quietProgress, String source,
+			long voted) {
+		/** No Hub can start an epoch at or below this one with the consent of this store. */
+		long floor() {
+			return Math.max(Math.max(Math.max(localHub, verified), Math.max(imported, pending)), voted);
+		}
+
 		boolean incomplete() {
 			return "INCOMPLETE".equals(tasks);
 		}
@@ -1088,7 +1367,7 @@ public class TigerTeamStore implements AutoCloseable {
 								SELECT replica_tasks_epoch,state_version,replica_tasks_state,replica_task_error,replica_stale,
 								local_hub_epoch,verified_log_epoch,last_imported_epoch,pending_sync_epoch,last_imported_seq,
 								(SELECT COALESCE(MAX(seq),0) FROM channel_events),isolated_writes,cluster_id,task_history_id,task_epoch,task_revision,task_digest,
-								(SELECT CASE WHEN epoch=last_imported_epoch AND replica_source=epoch||':'||hub_storage_id THEN term_id END FROM cluster_terms ORDER BY position DESC LIMIT 1),quiet_progress,replica_source
+								(SELECT CASE WHEN epoch=last_imported_epoch AND replica_source=epoch||':'||hub_storage_id THEN term_id END FROM cluster_terms ORDER BY position DESC LIMIT 1),quiet_progress,replica_source,voted_for_epoch
 								FROM cluster_meta WHERE id=1
 								""")) {
 			if (!r.next())
@@ -1097,7 +1376,7 @@ public class TigerTeamStore implements AutoCloseable {
 					r.getLong(6), r.getLong(7), r.getLong(8), r.getLong(9), r.getLong(10), r.getLong(11),
 					r.getBoolean(12), r.getString(13), r.getString(14),
 					new TigerTeamModel.TaskStamp(r.getLong(15), r.getLong(16), r.getString(17)), r.getString(18),
-					r.getLong(19), r.getString(20));
+					r.getLong(19), r.getString(20), r.getLong(21));
 		}
 	}
 
@@ -1237,29 +1516,6 @@ public class TigerTeamStore implements AutoCloseable {
 	}
 
 	/**
-	 * Whether the local rows hold an agent event or accepted progress that came after the split.
-	 */
-	private boolean changedAfter(Connection conn, ClusterHistory.Split split, ClusterHistory.Tail local)
-			throws SQLException {
-		if (local.progress() > split.progress())
-			return true;
-		try (PreparedStatement ps = conn.prepareStatement(
-				"""
-						SELECT seq, channel, event_type, actor_id, target_id, summary, details_json, mentions_json, created_at, channel_seq, housekeeping
-						FROM channel_events WHERE seq > ? ORDER BY seq
-						""")) {
-			ps.setLong(1, split.seq());
-			try (ResultSet rs = ps.executeQuery()) {
-				while (rs.next()) {
-					if (!ClusterHistory.housekeeping(readEvent(rs)))
-						return true;
-				}
-			}
-		}
-		return false;
-	}
-
-	/**
 	 * Whether the incoming rows really reach as far as their terms say. A gap would lose events.
 	 */
 	private static boolean complete(Connection conn, ClusterHistory.Split split, ClusterSnapshot incoming)
@@ -1271,6 +1527,107 @@ public class TigerTeamStore implements AutoCloseable {
 			try (ResultSet rs = ps.executeQuery()) {
 				return rs.next() && rs.getLong(1) <= theirs;
 			}
+		}
+	}
+
+	// The last event that local readers received from each Hub. A replica can be behind them.
+	private final Map<String, Long> deliveredTails = new java.util.concurrent.ConcurrentHashMap<>();
+
+	/**
+	 * Call this when a local reader received an answer that a remote Hub gave from its own rows.
+	 */
+	void delivered(String hubStorageId, long hubEpoch, long throughSeq) {
+		if (hubStorageId != null && !hubStorageId.isBlank())
+			deliveredTails.merge(ClusterHistory.source(hubStorageId, hubEpoch), throughSeq, Math::max);
+	}
+
+	/**
+	 * Records a reset if local readers may have seen events that the incoming history does not
+	 * have.
+	 */
+	private void recordReset(
+		Connection conn, ClusterHistory.Tail local, ClusterSnapshot incoming, List<ChannelEvent> ordered,
+		boolean isolated) throws SQLException {
+		var other = ClusterHistory.tail(incoming);
+		String source = ClusterHistory.source(incoming.hubStorageInstanceId(), incoming.hubEpoch());
+		long tail = local.seq();
+		for (var entry : deliveredTails.entrySet())
+			if (!entry.getKey().equals(source))
+				tail = Math.max(tail, entry.getValue());
+		long shared = isolated ? 0
+				: ClusterHistory.split(new ClusterHistory.Tail(local.terms(), tail, 0, 0), other).seq();
+		if (shared == 0)
+			shared = commonEvents(conn, ordered);
+		if (tail > shared)
+			HistoryResets.add(conn, shared, tail);
+	}
+
+	/**
+	 * Without a common term only the rows can tell how far two histories are equal. The content
+	 * belongs to it: two Hubs can give the same number to different messages in one millisecond.
+	 */
+	private long commonEvents(Connection conn, List<ChannelEvent> ordered) throws SQLException {
+		long shared = 0;
+		int next = 0;
+		try (Statement st = conn.createStatement();
+				ResultSet rs = st.executeQuery("SELECT * FROM channel_events ORDER BY seq")) {
+			while (rs.next() && next < ordered.size()) {
+				var event = ordered.get(next++);
+				var own = readEvent(rs);
+				if (event.seq() != own.seq() || !event.channel().equals(own.channel()) || event.type() != own.type()
+						|| !Objects.equals(event.actorId(), own.actorId())
+						|| !Objects.equals(event.createdAt(), own.createdAt())
+						|| !Objects.equals(event.summary(), own.summary())
+						|| !Objects.equals(event.details(), own.details()))
+					break;
+				shared = event.seq();
+			}
+		}
+		return shared;
+	}
+
+	List<HistoryResets.Reset> historyResets() {
+		try (Connection conn = openConnection()) {
+			return HistoryResets.read(conn);
+		} catch (SQLException e) {
+			throw new IllegalStateException("Cannot read history resets", e);
+		}
+	}
+
+	/**
+	 * Moves {@code start} forward if more than {@link HistoryResets#MAX_EVENTS} events lie before
+	 * the cursor.
+	 */
+	/** The number inside each channel of its last event up to {@code seq}. */
+	Map<String, Long> channelSeqsAt(long seq) {
+		try (Connection conn = openConnection();
+				PreparedStatement ps = conn.prepareStatement(
+						"SELECT channel, MAX(channel_seq) FROM channel_events WHERE seq<=? GROUP BY channel")) {
+			ps.setLong(1, seq);
+			Map<String, Long> out = new LinkedHashMap<>();
+			try (ResultSet rs = ps.executeQuery()) {
+				while (rs.next())
+					out.put(rs.getString(1), rs.getLong(2));
+			}
+			return out;
+		} catch (SQLException e) {
+			throw new IllegalStateException("Cannot read the shared events", e);
+		}
+	}
+
+	long limitReset(String channel, long start, long cursor) {
+		try (Connection conn = openConnection();
+				PreparedStatement ps = conn.prepareStatement(
+						"SELECT seq FROM channel_events WHERE channel=? AND seq>? AND seq<=? ORDER BY seq DESC LIMIT 1 OFFSET "
+								+ HistoryResets.MAX_EVENTS)) {
+			ps.setString(1, channel);
+			ps.setLong(2, start);
+			ps.setLong(3, cursor);
+			try (ResultSet rs = ps.executeQuery()) {
+				return rs.next() ? rs.getLong(1) : start;
+			}
+		} catch (SQLException e) {
+			throw new IllegalStateException("Cannot read history resets", e);
 		}
 	}
 
@@ -1300,6 +1657,7 @@ public class TigerTeamStore implements AutoCloseable {
 		private boolean committed;
 		// The incoming history or an earlier copy has everything of ours. Nothing needs a copy, not even the tasks.
 		private boolean contained;
+		private boolean isolatedRows;
 
 		boolean prepareIfNeeded(Connection conn, ClusterSnapshot incoming) throws SQLException {
 			var local = ClusterHistory.tail(conn);
@@ -1311,11 +1669,12 @@ public class TigerTeamStore implements AutoCloseable {
 					throw new SQLException("Missing cluster metadata");
 				isolated = rs.getInt(1) != 0;
 			}
+			isolatedRows |= isolated;
 			// While two Hubs share an epoch, processes on this file may replace the same rows again and again.
 			String history = local.known() && !isolated ? ClusterHistory.name(conn, local) : null;
 			if (local.known() && other.known()) {
 				var split = ClusterHistory.split(local, other);
-				contained = !changedAfter(conn, split, local) && complete(conn, split, incoming)
+				contained = changesAfter(conn, split, local) == 0 && complete(conn, split, incoming)
 						|| history != null && ClusterHistory.copied(conn, history);
 				if (contained) {
 					try (Statement st = conn.createStatement()) {
@@ -1331,7 +1690,7 @@ public class TigerTeamStore implements AutoCloseable {
 			rollbackWriter(conn);
 			try (var observer = openConnection()) {
 				long version = dataVersion(observer);
-				Path copies = dataDirPath.resolve("isolated-backups");
+				Path copies = dataDirPath.resolve(SavedHistories.FOLDER);
 				Files.createDirectories(copies);
 				restrictDirectoryToOwnerOnly(copies);
 				copy = copies.resolve("tigerteam-" + System.currentTimeMillis() + "-" + UUID.randomUUID() + ".db");
@@ -1350,6 +1709,8 @@ public class TigerTeamStore implements AutoCloseable {
 				}
 				if (history != null)
 					ClusterHistory.copied(conn, history, copy);
+				if (local.known() && other.known())
+					SavedHistories.add(conn, copy, changedChannels(conn, local, ClusterHistory.split(local, other)));
 				backupError = null;
 				return true;
 			} catch (Exception e) {
@@ -1445,25 +1806,28 @@ public class TigerTeamStore implements AutoCloseable {
 	}
 
 	private static boolean upsertClusterVoterInTx(
-		Connection conn, String voterStorageId, String voterNodeId, String clusterUrl, String updatedAt)
-			throws SQLException {
+		Connection conn, String voterStorageId, String voterNodeId, String clusterUrl, String updatedAt,
+		Integer reconcile) throws SQLException {
 		if (voterStorageId == null || voterStorageId.isBlank() || voterNodeId == null || voterNodeId.isBlank()
 				|| clusterUrl == null || clusterUrl.isBlank()) {
 			return false;
 		}
 		try (PreparedStatement ps = conn.prepareStatement("""
-				INSERT INTO cluster_voters (storage_instance_id, node_id, cluster_url, updated_at)
-				VALUES (?, ?, ?, ?)
+				INSERT INTO cluster_voters (storage_instance_id, node_id, cluster_url, updated_at, reconcile)
+				VALUES (?, ?, ?, ?, ?)
 				ON CONFLICT(storage_instance_id) DO UPDATE SET
 					node_id = excluded.node_id,
 					cluster_url = excluded.cluster_url,
-					updated_at = excluded.updated_at
+					updated_at = excluded.updated_at,
+					reconcile = excluded.reconcile
 					WHERE node_id<>excluded.node_id OR cluster_url<>excluded.cluster_url
+					   OR reconcile IS NOT excluded.reconcile
 				""")) {
 			ps.setString(1, voterStorageId);
 			ps.setString(2, voterNodeId);
 			ps.setString(3, clusterUrl);
 			ps.setString(4, updatedAt);
+			ps.setObject(5, reconcile);
 			return ps.executeUpdate() > 0;
 		}
 	}
@@ -1575,18 +1939,22 @@ public class TigerTeamStore implements AutoCloseable {
 	static List<ClusterVoter> readVoters(Connection conn) throws SQLException {
 		List<ClusterVoter> out = new ArrayList<>();
 		try (PreparedStatement ps = conn.prepareStatement("""
-				SELECT storage_instance_id, node_id, cluster_url, updated_at
+				SELECT storage_instance_id, node_id, cluster_url, updated_at, reconcile
 				FROM cluster_voters
 				ORDER BY storage_instance_id ASC
 				"""); ResultSet rs = ps.executeQuery()) {
 			while (rs.next()) {
-				out.add(new ClusterVoter(rs.getString(1), rs.getString(2), rs.getString(3), rs.getString(4)));
+				int reconcile = rs.getInt(5);
+				// Ask before the next column is read. An older version has no value here.
+				boolean older = rs.wasNull();
+				out.add(new ClusterVoter(rs.getString(1), rs.getString(2), rs.getString(3), rs.getString(4),
+						older ? null : reconcile));
 			}
 			return out;
 		}
 	}
 
-	private record VoterEndpoint(String storage, String node, String url) {
+	private record VoterEndpoint(String storage, String node, String url, Integer reconcile) {
 	}
 
 	private static Set<VoterEndpoint> voterEndpoints(List<ClusterVoter> voters) {
@@ -1594,7 +1962,7 @@ public class TigerTeamStore implements AutoCloseable {
 		if (voters != null) {
 			for (ClusterVoter v : voters) {
 				if (v != null)
-					endpoints.add(new VoterEndpoint(v.storageInstanceId(), v.nodeId(), v.clusterUrl()));
+					endpoints.add(new VoterEndpoint(v.storageInstanceId(), v.nodeId(), v.clusterUrl(), v.reconcile()));
 			}
 		}
 		return endpoints;
@@ -1898,12 +2266,13 @@ public class TigerTeamStore implements AutoCloseable {
 				"cluster_nodes", "channel_tasks", "channel_task_counters", "channel_task_requests", "task_request_id",
 				"idx_channel_events_channel_cseq", "idx_channel_events_channel_seq", "idx_member_offline_event",
 				"voter_generation_INSERT", "voter_generation_DELETE", ReservedMembers.TABLE, ClusterHistory.TABLE,
-				ClusterHistory.COPIES, ClusterHistory.SOURCE_TRIGGER)))
+				ClusterHistory.COPIES, ClusterHistory.SOURCE_TRIGGER, HistoryResets.TABLE, SavedHistories.TABLE)))
 			return false;
 		if (!hasColumn(st.getConnection(), "channel_members", "last_tool_call_at")
 				|| !hasColumn(st.getConnection(), "channel_members", "waiting_until_ms")
 				|| !hasColumn(st.getConnection(), "channel_events", "channel_seq")
-				|| !hasColumn(st.getConnection(), "channel_events", "housekeeping"))
+				|| !hasColumn(st.getConnection(), "channel_events", "housekeeping")
+				|| !hasColumn(st.getConnection(), "cluster_voters", "reconcile"))
 			return false;
 		for (var entry : STALE_OPERATIONS.entrySet())
 			for (String op : entry.getValue())
@@ -2089,6 +2458,7 @@ public class TigerTeamStore implements AutoCloseable {
 							updated_at TEXT NOT NULL
 						)
 						""");
+				ensureColumn(conn, "cluster_voters", "reconcile", "INTEGER");
 				for (String op : List.of("INSERT", "DELETE")) {
 					st.execute("CREATE TRIGGER IF NOT EXISTS voter_generation_" + op + " AFTER " + op
 							+ " ON cluster_voters BEGIN UPDATE cluster_meta SET voter_generation=voter_generation+1 WHERE id=1; END");
@@ -6977,7 +7347,8 @@ public class TigerTeamStore implements AutoCloseable {
 							String current = readVoterUrl(conn, voterStorageId, own ? null : nodeId, nowMs);
 							if (current == null
 									|| (!current.isEmpty() && (!loopbackUrl(voterUrl) || loopbackUrl(current)))) {
-								changed = upsertClusterVoterInTx(conn, voterStorageId, nodeId, voterUrl, nowIso);
+								changed = upsertClusterVoterInTx(conn, voterStorageId, nodeId, voterUrl, nowIso,
+										req.reconcile());
 							}
 						}
 					}
@@ -7927,6 +8298,7 @@ public class TigerTeamStore implements AutoCloseable {
 					// Rows of unknown origin must be replaced before they may carry the Hub's terms.
 					boolean sameRows = before.from(snapshot.hubStorageInstanceId(), snapshot.hubEpoch())
 							&& (before.term() == null || incomingTerm == null || incomingTerm.equals(before.term()));
+					var local = ClusterHistory.tail(conn);
 					ClusterHistory.install(conn, snapshot, tasksFollow);
 					if (!before.stale() && sameRows && !before.incomplete() && !incomplete
 							&& before.epoch() == snapshot.hubEpoch()
@@ -7982,6 +8354,10 @@ public class TigerTeamStore implements AutoCloseable {
 						return SnapshotImportOutcome.ALREADY_CURRENT;
 					}
 
+					List<ChannelEvent> ordered = new ArrayList<>(snapshot.events());
+					ordered.sort(java.util.Comparator.comparingLong(ChannelEvent::seq));
+					if (!adoptingExistingClusterIntoEmptyStore)
+						recordReset(conn, local, snapshot, ordered, backup.isolatedRows);
 					var previousMirrors = mirrorHashes(conn);
 					try (Statement st = conn.createStatement()) {
 						st.execute("DELETE FROM channel_locks");
@@ -8004,8 +8380,6 @@ public class TigerTeamStore implements AutoCloseable {
 					installChannels(conn, snapshot);
 					installMembers(conn, snapshot, false);
 					installDocuments(conn, snapshot);
-					List<ChannelEvent> ordered = new ArrayList<>(snapshot.events());
-					ordered.sort(java.util.Comparator.comparingLong(ChannelEvent::seq));
 					installEvents(conn, ordered, false);
 					installSmallTables(conn, snapshot);
 
@@ -8067,6 +8441,7 @@ public class TigerTeamStore implements AutoCloseable {
 
 					var installed = finishImport(conn, snapshot, incomplete, seqVerified);
 					tx.finish();
+					deliveredTails.clear();
 					// Let the keeper copy WAL frames while we update the Markdown mirrors.
 					if (checkpoints != null)
 						checkpoints.execute(this::checkpoint);
@@ -8447,7 +8822,7 @@ public class TigerTeamStore implements AutoCloseable {
 			for (ClusterVoter v : snapshot.voters()) {
 				if (v != null && v.storageInstanceId() != null && !v.storageInstanceId().isBlank()) {
 					upsertClusterVoterInTx(conn, v.storageInstanceId(), v.nodeId(), v.clusterUrl(),
-							v.updatedAt() != null ? v.updatedAt() : importNowIso);
+							v.updatedAt() != null ? v.updatedAt() : importNowIso, v.reconcile());
 				}
 			}
 		}

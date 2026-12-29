@@ -359,6 +359,11 @@
             <summary id="clusterNodesSummary">Nodes (1 online)</summary>
             <div id="clusterNodesList" style="margin-top:5px;display:flex;flex-direction:column;gap:3px"></div>
           </details>
+          <details id="savedCopies" style="display:none">
+            <summary id="savedCopiesSummary"></summary>
+            <div class="muted" style="margin-top:5px">Changes from before two Hubs joined. Folder <code>isolated-backups</code> in the data directory:</div>
+            <div id="savedCopiesList" style="margin-top:5px;display:flex;flex-direction:column;gap:3px;overflow-wrap:anywhere"></div>
+          </details>
         </div>
 
         <div>
@@ -675,6 +680,9 @@
   let catchUpIncomplete = false;
   const eventsBySeq = new Map();
   let verifiedCursorSeq = 0;
+  let channelsLoadSeq = 0;
+  // How often another history had replaced local events when this page was loaded. Null before the first answer.
+  let pageResets = null;
   let verifiedChannelSeq = 0;
   let maxSeenLiveSeq = 0;
   let unverifiedLiveCount = 0;
@@ -924,6 +932,37 @@
       };
     } catch (_e) {
       return { lastReadSeq: 0, lastReadChannelSeq: 0 };
+    }
+  }
+
+  function savedHistoryResets() {
+    try {
+      return Math.max(0, Number(localStorage.getItem('tigerteam.historyResets')) || 0);
+    } catch (_e) {
+      return 0;
+    }
+  }
+
+  // Another Hub's history replaced events that were read here. The new ones below the old position are unread.
+  function lowerSavedReadCursors(data) {
+    const counter = Number(data.historyResets) || 0;
+    const saved = savedHistoryResets();
+    if (saved === counter) return;
+    try {
+      if (saved < counter && data.resetAfterSeq !== undefined) {
+        const shared = data.resetChannelSeqs || {};
+        for (const c of channelsCache) {
+          const cursor = readSavedCursor(c.name);
+          if (cursor.lastReadSeq <= data.resetAfterSeq) continue;
+          localStorage.setItem('tigerteam.readCursor.' + c.name, JSON.stringify({
+            lastReadSeq: data.resetAfterSeq,
+            lastReadChannelSeq: Math.min(cursor.lastReadChannelSeq, Number(shared[c.name]) || 0)
+          }));
+        }
+      }
+      localStorage.setItem('tigerteam.historyResets', String(counter));
+    } catch (_e) {
+      // Ignore storage quota errors
     }
   }
 
@@ -1795,6 +1834,11 @@
         }
         const data = await res.json();
         if (!isCatchUpOwner(myId, selGen, sGen)) return;
+        if (pageResets !== null && data.historyResets !== undefined && data.historyResets !== pageResets) {
+          failBanner = 'Another Hub’s history replaced events shown here — click Reload channel';
+          loadChannels();
+          break;
+        }
 
         const pageEvents = Array.isArray(data.events) ? data.events : [];
         for (const ev of pageEvents) {
@@ -3081,19 +3125,70 @@
   // ── Left Sidebar: Cluster Mesh & Channels ──
 
   async function loadChannels() {
+    const seq = ++channelsLoadSeq;
     try {
-      const data = await api('/api/channels');
+      const known = Math.min(savedHistoryResets(), pageResets ?? Infinity);
+      const data = await api('/api/channels' + (known > 0 ? '?knownResets=' + known : ''));
       clusterStatus = data.cluster || clusterStatus;
       channelsCache = Array.isArray(data.channels) ? data.channels : [];
+      let replaced = false;
+      if (seq === channelsLoadSeq && data.historyResets !== undefined) {
+        replaced = pageResets !== null && pageResets !== data.historyResets;
+        pageResets = data.historyResets;
+        lowerSavedReadCursors(data);
+      }
       renderClusterCardAndSpokeBanner();
       renderChannelList();
       updateMutationControlsForMode();
+      if (replaced && currentChannel) {
+        const replyMoved = leaveReplacedHistory(Number(data.resetAfterSeq) || 0);
+        await selectChannel(currentChannel, true);
+        if (replyMoved) {
+          showInlineError('mainComposerErr', 'The thread you answered is not in the current history. Your unsent reply is in this box now.');
+        }
+      }
       if (!currentChannel && channelsCache.length > 0) {
         await selectChannel(channelsCache[0].name, true);
       }
     } catch (_e) {
       // Keep last known channels list
     }
+  }
+
+  function handleHistoryState(state) {
+    if (pageResets !== null && state && state.historyResets !== pageResets) loadChannels();
+  }
+
+  // The same number can now name another message, and the same document version another text.
+  function leaveReplacedHistory(sharedSeq) {
+    let replyMoved = false;
+    if (openThreadSeq > sharedSeq) {
+      const reply = hasUnsentThreadDraft() ? byId('threadMsgBody').value : '';
+      openThreadSeq = null;
+      resetThreadComposerToDefaults(DEFAULT_THREAD_KIND);
+      if (reply) {
+        const box = byId('msgBody');
+        box.value = box.value ? box.value + '\n\n' + reply : reply;
+        mainDraftGen++;
+        replyMoved = true;
+      }
+    } else if (composerTargetSeq > sharedSeq) {
+      resetComposerTarget();
+    }
+    if (loadedDocName && viewingHistoricalVersion === null) currentDocVersion = 0;
+    if (work.bound) resetTasks(true);
+    return replyMoved;
+  }
+
+  function renderSavedCopies() {
+    const copies = Array.isArray(clusterStatus.historyCopies) ? clusterStatus.historyCopies : [];
+    byId('savedCopies').style.display = copies.length ? 'block' : 'none';
+    byId('savedCopiesSummary').textContent = 'Saved histories (' + copies.length + ')';
+    byId('savedCopiesList').replaceChildren(...copies.map(c => {
+      const row = makeEl('div', 'muted', c.file);
+      row.title = 'Saved ' + c.savedAt + ', ' + (c.sizeBytes / 1048576).toFixed(1) + ' MB';
+      return row;
+    }));
   }
 
   function renderClusterCardAndSpokeBanner() {
@@ -3106,9 +3201,8 @@
 
     const spoke = isSpokeMode();
     const isolated = !spoke && clusterStatus.hasMajority === false;
-    setBannerText('quorumBanner', clusterStatus.backupError || (isolated
-      ? 'Hub has no majority. Writes continue here and may be lost on reconnection. A local backup is required before importing another Hub’s snapshot.'
-      : null));
+    setBannerText('quorumBanner', [clusterStatus.backupError, clusterStatus.notice].filter(Boolean).join(' '));
+    renderSavedCopies();
     if (modePill) {
       modePill.textContent = spoke ? 'SPOKE' : 'HUB';
       modePill.className = 'pill ' + ((spoke || isolated) ? 'warn' : 'ok');
@@ -4026,7 +4120,9 @@
     } else if (editorDirty && remoteDocVersion !== null && currentDocVersion !== null && remoteDocVersion > currentDocVersion) {
       banner.style.display = 'block';
       banner.appendChild(makeEl('div', null,
-        'Newer version v' + remoteDocVersion + ' arrived while editing your draft (base v' + currentDocVersion + '). Your draft was preserved.'));
+        currentDocVersion > 0
+          ? 'Newer version v' + remoteDocVersion + ' arrived while editing your draft (base v' + currentDocVersion + '). Your draft was preserved.'
+          : 'This document now comes from another Hub’s history (v' + remoteDocVersion + '). Your draft was preserved.'));
       const actions = makeEl('div', 'row');
       actions.style.marginTop = '6px';
       const reloadBtn = makeEl('button', null, 'Reload v' + remoteDocVersion + ' (discard draft)');
@@ -5701,6 +5797,13 @@ function bindTasks(){
         // Ignore malformed frame
       }
     });
+    es.addEventListener('history', (e) => {
+      try {
+        handleHistoryState(JSON.parse(e.data));
+      } catch (_err) {
+        // Ignore malformed frame
+      }
+    });
     loadChannels();
     scheduleNextAgentsPoll(3000);
     scheduleNextLocksPoll(3000);
@@ -5734,6 +5837,8 @@ function bindTasks(){
       handleSseOpen,
       handleSseError,
       handleLiveEvent,
+      handleHistoryState,
+      loadChannels,
       openThreadDrawer,
       loadMoreThreadReplies,
       clickPermissionAction,
