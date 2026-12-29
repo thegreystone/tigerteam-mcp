@@ -75,7 +75,7 @@ import java.util.Set;
  */
 @ApplicationScoped
 public class TigerTeamTools {
-	private static final String EVENT_HELP = " Only global seq is a cursor. A positive channelSeq or lastChannelSeq counts events in one channel. Zero means empty or unknown (for example on a legacy Hub). To fetch a full body, call pollEvents(channel, afterSeq=event.seq-1, limit=1) with default options. Threaded replies carry details.threadSeq; call pollEvents(channel, afterSeq=0, threadSeq=N) to read a full thread. historyReset=true means that the history of another Hub replaced events you may have seen: the answer starts again after historyResetAfterSeq, so events there can be new to you. With historyResetTruncated=true, also read the channel state.";
+	private static final String EVENT_HELP = " Only global seq is a cursor. A positive channelSeq or lastChannelSeq counts events in one channel. Zero means empty or unknown (for example on a legacy Hub). To fetch a full body, call pollEvents(channel, afterSeq=event.seq-1, limit=1, knownResets=the historyResets of getClusterStatus on the same server) with default options. If the answer has historyReset, repeat the same call with its historyResets. Threaded replies carry details.threadSeq; call pollEvents(channel, afterSeq=0, threadSeq=N) to read a full thread. historyReset=true means that the history of another Hub replaced events you may have seen: the answer starts again after historyResetAfterSeq, so events there can be new to you. With historyResetTruncated=true, also read the channel state.";
 
 	@Inject
 	TigerTeamClusterService cluster;
@@ -135,13 +135,14 @@ public class TigerTeamTools {
 		return "tigerteam-mcp-server " + applicationVersion;
 	}
 
-	@Tool(description = "Returns this node's cluster status (HUB or SPOKE), active Hub URL/epoch, live node heartbeat leases, and LAN peers discovered via mDNS (_tigerteam-mcp._tcp.local.). 'notice' says why this node works without a majority or has no Hub, 'historyCopies' lists saved copies of replaced histories, and 'historyResets' counts replacements of local events.", annotations = @Tool.Annotations(readOnlyHint = true, destructiveHint = false, idempotentHint = true))
+	@Tool(description = "Returns this node's cluster status (HUB or SPOKE), active Hub URL/epoch, live node heartbeat leases, and LAN peers discovered via mDNS (_tigerteam-mcp._tcp.local.). 'notice' says why this node works without a majority or has no Hub, 'historyCopies' lists saved copies of replaced histories, 'historyResets' counts replacements of local events, and 'storageInstanceId' names the database that this count belongs to.", annotations = @Tool.Annotations(readOnlyHint = true, destructiveHint = false, idempotentHint = true))
 	public String getClusterStatus(McpConnection connection) {
 		eventHub.recordGlobalToolCall(connection, null);
 		try {
 			tools.jackson.databind.node.ObjectNode status = mapper.valueToTree(cluster.getClusterStatus());
 			status.put("clusterId", cluster.adoptedClusterId());
 			status.put("historyResets", eventHub.historyResets());
+			status.put("storageInstanceId", store.storageInstanceId());
 			return toJson(status);
 		} catch (Exception e) {
 			throw failure("getClusterStatus failed", e);

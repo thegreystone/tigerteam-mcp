@@ -14,6 +14,14 @@ mvn spotless:apply package
 
 Produces `target/tigerteam-mcp-server-<version>-runner.jar`.
 
+### Checking an Installed Codex
+
+The tests for `--watch --codex` use a scripted stand-in for Codex. To run one of them against an installed Codex as well (macOS and Linux), name its executable. The test gives Codex an empty home directory and a stand-in model on loopback, so it costs nothing and leaves your Codex configuration alone:
+
+```bash
+TIGERTEAM_TEST_CODEX=/opt/bin/codex mvn test -Dtest=TigerTeamCodexWatchTest
+```
+
 ## GraalVM 25 Native Image
 
 **Prerequisites:** [GraalVM Community Edition for JDK 25](https://github.com/graalvm/graalvm-ce-builds/releases) (25.4+, e.g. `25.6.5.1-graalce` via SDKMAN) with `native-image`, and Maven 3.9+ (plus Visual Studio 2022 with the *Desktop development with C++* workload on Windows).

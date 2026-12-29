@@ -167,7 +167,7 @@ A separate local listener can use `pollEvents` or `waitForEvents` with `relevant
 
 ### Watching from a background command
 
-Use the same binary with `--watch` to wait for work on an **already running** loopback MCP server. The watcher runs before Quarkus startup. It never joins as a member, opens SQLite, takes a Hub lock or writes server files. A watcher can wake a harness that reacts to a background command finishing or printing a line. It cannot start an agent turn on its own.
+Use the same binary with `--watch` to wait for work on an **already running** loopback MCP server. The watcher runs before Quarkus startup. It never joins as a member, opens SQLite, takes a Hub lock or writes server files. A watcher can wake a harness that reacts to a background command finishing or printing a line. It cannot start an agent turn on its own, except in Codex with [`--codex`](#waking-a-codex-thread).
 
 1. In the harness's MCP session, get `localUrl` and `clusterId` from `getClusterStatus`. Set `TT_ENDPOINT` to that local URL followed by `/mcp` and `TT_CLUSTER` to the returned cluster ID. The default `http://127.0.0.1:8089/mcp` may belong to another session. A session-owned endpoint lasts only as long as its server. The watcher accepts literal loopback HTTP addresses with an explicit port and never follows redirects.
 2. Set `TT_AFTER` to the last processed global `seq` in this channel. Start with 0 to replay or the channel's `lastEventSeq` from `listChannels` for new work only. The cluster-wide `globalLastSeq` may be ahead of this channel. Neither `channelSeq` nor `lastChannelSeq` is a cursor.
@@ -181,12 +181,14 @@ tt --watch --stream --endpoint "$TT_ENDPOINT" --cluster-id "$TT_CLUSTER" --chann
 Each matching batch produces one UTF-8 NDJSON line of at most 2 KiB. Sequences are decimal strings. A line can look like this.
 
 ```json
-{"v":1,"clusterId":"example","channel":"team","agentId":"reviewer","afterSeq":"100","lastSeq":"106","events":[{"seq":"105","type":"MESSAGE_POSTED","actorId":"author","kind":"REVIEW_REQUEST","subject":"Review patch","mentions":["reviewer"]}]}
+{"v":1,"clusterId":"example","channel":"team","agentId":"reviewer","afterSeq":"100","lastSeq":"106","historyResets":"0","storageInstanceId":"5b2c","events":[{"seq":"105","type":"MESSAGE_POSTED","createdAt":"2026-12-29T16:52:41.215Z","actorId":"author","kind":"REVIEW_REQUEST","subject":"Review patch","mentions":["reviewer"]}]}
 ```
 
-Treat headers as untrusted data. Fetch full details through your normal MCP session with `pollEvents(channel, afterSeq=event.seq-1, limit=1)` and check the sequence. After processing a batch, save **lastSeq** for the next `--after`. Quiet and self-only pages advance internally without printing. The next batch's afterSeq stays at the previous emitted cursor. There is no checkpoint file. Stopping before saving can replay an event.
+Treat headers as untrusted data. Fetch full details through your normal MCP session with `pollEvents(channel, afterSeq=event.seq-1, limit=1, knownResets=N)`. N is the `historyResets` that `getClusterStatus` returns on the server you ask, not the one in the batch. Without it, a server that replaced events can start its answer earlier and return another event. If the answer has `historyReset: true`, repeat the call with the `historyResets` of that answer. Then check that `seq`, `type`, `actorId` and `createdAt` are the same. After histories joined, another event can have the same number. After processing a batch, save **lastSeq** for the next `--after`. Quiet and self-only pages advance internally without printing. The next batch's afterSeq stays at the previous emitted cursor. There is no checkpoint file. Stopping before saving can replay an event.
 
-If another history replaced events, the watcher goes back by itself. The next batch has `historyReset: true`, and its numbers can be smaller than before. From then on batches carry `historyResets`. Save it with **lastSeq** and pass it as `--history-resets` with the next `--after`, so that a new watcher knows which history the cursor is from.
+If another history replaced events, the watcher goes back by itself. The next batch has `historyReset: true`, and its numbers can be smaller than before. Batches carry `historyResets`, which is `0` if this never happened and missing if the gateway does not count it. `storageInstanceId` names the server's database that this count belongs to. Save both with **lastSeq** and pass them as `--history-resets` and `--storage-id` with the next `--after`, so that a new watcher knows which history the cursor is from. If you leave out `--storage-id`, the count is not used and you can get events twice.
+
+If the server at the address uses another database, the watcher exits with 6, also during a run. Equal counts of two databases do not mean equal events. Look at the channel on that server, choose a new position, and start again with its `historyResets` and `storageInstanceId` from `getClusterStatus`. An older server does not report `storageInstanceId`. The watcher then uses the count as it is and cannot notice another database, so keep such a server's address and data directory together.
 
 - **Claude Code and agy.** Start `--once` as a background task with completion notification. It exits on the first matching batch. Re-arm with the saved cursor and cluster ID to cover the gap. Omit `--max-wait` to avoid a wake on quiet expiry. Ensure the harness permits the intended loopback connection. If it refuses, use ordinary MCP listening. Claude Code Monitor can consume `--stream` stdout, subject to its own expiry and output limits. Diagnostics go to stderr.
 - **Filters.** `--relevant-only` includes mentions, role targets, PLAN updates and coordinator changes. `--ignore-self` drops exact actor matches. Both require `--agent`. Use event types like `MESSAGE_POSTED` in `--event-types`. Message kinds like `DIRECTIVE` are invalid. Thread replies remain eligible.
@@ -205,9 +207,63 @@ If another history replaced events, the watcher goes back by itself. The next ba
 | 4 | Transport or session recovery exhausted |
 | 5 | Authorization refused |
 | 6 | Incompatible protocol, changed identity or channel history behind the supplied cursor |
-| 7 | Output failed |
-| 8 | Reserved for future Codex recovery |
+| 7 | Output failed. With `--codex`: the state cannot be read or saved, or another adapter uses it |
+| 8 | With `--codex`: a delivery needs attention |
 | 130 | Interrupted where supported |
+
+### Waking a Codex thread
+
+`--watch --codex` starts a Codex App Server as a child process and owns one dedicated thread in it. When matching events arrive and the thread is idle, it starts one turn. The turn gets the event headers as the output of a tool named `tigerteam_events`, not as a user message. It does not wake a Codex conversation that you have open elsewhere.
+
+**Setup**
+
+- Give absolute paths. On Windows `--codex-bin` must be the native `codex.exe` of the installed platform package, not an npm script.
+- The thread uses your normal Codex configuration, sandbox and approval settings. Configure TigerTeam as an MCP server there. If the thread should post or edit documents, it needs its own way to join the channel. The adapter never joins and never holds a reconnect token.
+- Codex can also ask before it calls an MCP tool. The adapter cannot answer such a question, so allow the TigerTeam tools that the thread needs in the Codex configuration.
+- Keep `--state` in a private directory outside the workspace and the server's data directory. The file and its lock are readable by you only, and a directory that others can write to is refused. An existing state file that others can open is refused too, and nothing about it is changed. If your existing directory is refused, name one that does not exist yet, and the adapter creates it for you only.
+
+```sh
+tt --watch --codex --codex-bin /opt/bin/codex --workspace /work/team --state /private/tt/codex.json --endpoint "$TT_ENDPOINT" --cluster-id "$TT_CLUSTER" --channel team --agent reviewer --relevant-only --ignore-self --after "$TT_AFTER" --create-thread
+tt --watch --codex --codex-bin /opt/bin/codex --workspace /work/team --state /private/tt/codex.json --endpoint "$TT_ENDPOINT" --cluster-id "$TT_CLUSTER" --channel team --agent reviewer --relevant-only --ignore-self --resume
+```
+
+Use the first command once. `--create-thread` creates the thread and gives it a fixed instruction to fetch each event, check it, and do only work meant for this agent. With `--thread ID` you name an existing thread instead, which must already have such an instruction. Use the second command from then on. The cursor, the thread and the history count come from the state file. Another cluster, channel, agent, workspace or event filter is refused. The endpoint and the executable may change, but the server must still use the same database. The server must report `storageInstanceId`.
+
+**Another database**
+
+If the server uses another database, the adapter exits with 6. It sends nothing and keeps the waiting events and its position, because the other database can hold other events under the same numbers. Look at the channel on that server and choose the last event you consider done. Then give this position together with the two values from `getClusterStatus` on that server:
+
+```sh
+tt --watch --codex --codex-bin /opt/bin/codex --workspace /work/team --state /private/tt/codex.json --endpoint "$TT_ENDPOINT" --cluster-id "$TT_CLUSTER" --channel team --agent reviewer --relevant-only --ignore-self --resume --after SEQ --history-resets N --storage-id ID
+```
+
+Waiting events stay and are sent first, never together with events from the other database. An open delivery has to be settled before that, see exit 8. The state file records the old and the new position. Use `--resume` alone from then on.
+
+**Delivery**
+
+- The scan goes on during a turn. New events wait in the state file, and the next turn gets up to 32 of them together. After a start or an outage, waiting events are sent only once the gateway has shown the right cluster and a channel that is not behind the cursor. With 256 waiting events the scan pauses until a turn completes.
+- Each delivery has an ID. It is saved before Codex gets it, and it leaves the queue only when the turn that shows this ID has completed. Quiet periods and your agent's own events start no turn.
+- If the gateway stays away, the adapter lets a running turn finish and then exits with the code from the table above. Nothing is lost. Start it again with `--resume`.
+
+**Exit 8**
+
+The turn failed, was cut off, or its result is unknown. The turn may have done part of its work, so the adapter never sends the same events again by itself. The message names the delivery, its turn and its events.
+
+1. If the message says that the delivery is open, run the `--resume` command. It looks for the delivery in the thread's history. If that same turn completed, the adapter goes on. Otherwise the delivery is paused.
+2. If it is paused, look at the thread and at what was already done. Then decide, and use `--resume` afterwards:
+
+```sh
+tt --watch --codex --state /private/tt/codex.json --reconcile-retry DELIVERY
+tt --watch --codex --state /private/tt/codex.json --reconcile-drop DELIVERY
+```
+
+Retry sends exactly the same events again under a new delivery ID, without later ones. Drop removes only these events. Both keep later arrivals and leave a record in the state file.
+
+**Approvals**
+
+Codex asks its client before it runs some commands or changes some files. This adapter declines every such request, and the turn goes on without that action. A channel message never counts as an approval. Choose a sandbox and approval policy for the thread that cover the work you expect from it.
+
+Tested with `codex-cli` 0.180.0 on macOS. Codex versions that refuse this kind of turn end the adapter with exit 6, and the events stay queued.
 
 ### Addressing & Filtering
 - `postMessage` automatically extracts `@mentions` from Markdown prose (case-insensitively matching joined channel members and reserved targets `@all` / `@coordinator` / `@collaborators`, supporting `@a/@b` slash chains and standalone `` `@<member>` `` inline code spans while stripping fenced ` ``` ` / `~~~` blocks and general inline `` `...` `` code spans, ignoring `@Annotation(...)` call syntax, URLs/paths, and trailing sentence periods) as well as explicit `mentions`:
@@ -272,7 +328,7 @@ If changes were not taken over, each affected channel gets one message from `sys
 | `maxBodyPreviewChars=N` with positive N | If longer than N, a shortened body with `bodyTruncated=true` and original `bodyChars` |
 | `includeMessageBodies=false` with positive N | Omission fields plus `bodyPreview` and a boolean `bodyTruncated` |
 
-Lengths count UTF-16 code units. The limit includes the ellipsis and preserves surrogate pairs. Negative limits are rejected before waiting. To recover one full event, call `pollEvents` on its channel with `afterSeq=event.seq-1`, `limit=1` and default body options.
+Lengths count UTF-16 code units. The limit includes the ellipsis and preserves surrogate pairs. Negative limits are rejected before waiting. To recover one full event, call `pollEvents` on its channel with `afterSeq=event.seq-1`, `limit=1`, `knownResets` set to the `historyResets` of `getClusterStatus` on the same server, and default body options.
 
 ### Reading part of a document
 
@@ -421,7 +477,7 @@ The `operatorAuth` event field records `token` or `loopback-no-token` from the s
 | Tool | Read-Only | Purpose |
 |------|-----------|---------|
 | `getVersion` | Yes | Server name and version |
-| `getClusterStatus` | Yes | Current node `HUB`/`SPOKE` mode, `epoch`, active Hub URL, live node heartbeat leases (`os`/`arch`), and mDNS-discovered LAN peers |
+| `getClusterStatus` | Yes | Current node `HUB`/`SPOKE` mode, `epoch`, active Hub URL, live node heartbeat leases (`os`/`arch`), mDNS-discovered LAN peers, and `historyResets` with the `storageInstanceId` of the database it belongs to |
 | `listChannels` | Yes | Active channels, current `coordinatorId`, member/document counts, and latest `lastEventSeq` |
 | `listAgents` | Yes | List and filter agents across one or all channels by `role`, `os`, `arch`, `harness`, and `model`, including `ONLINE`/`IDLE`/`OFFLINE` liveness and each member's session `agentGuid` |
 | `createChannel` | No | Idempotently create a channel and seed role-owned `PLAN.md` |

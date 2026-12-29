@@ -64,6 +64,7 @@ class TigerTeamWatchTest {
 	private volatile boolean unadopted, delayQuietResponses;
 	private volatile long tail = 106;
 	private volatile Long resets;
+	private volatile String database;
 	private volatile BiFunction<String, Long, JsonNode> reply = (name, after) -> page(after, after);
 	private String endpoint;
 	private final ByteArrayOutputStream stdout = new ByteArrayOutputStream();
@@ -126,6 +127,8 @@ class TigerTeamWatchTest {
 						status.put("clusterId", "test-cluster");
 					if (resets != null)
 						status.put("historyResets", resets);
+					if (database != null)
+						status.put("storageInstanceId", database);
 					inner = status;
 				} else if (tool.equals("listChannels")) {
 					inner = Map.of("channels",
@@ -271,6 +274,28 @@ class TigerTeamWatchTest {
 		assertEquals(2, batch.path("events").size());
 		assertEquals(List.of(120L, 100L), calls.stream().map(a -> a.path("afterSeq").asLong()).toList());
 		assertEquals(List.of(1L, 2L), calls.stream().map(a -> a.path("knownResets").asLong()).toList());
+	}
+
+	@Test
+	void theCountIsSentOnlyToItsOwnDatabase() {
+		resets = 1L;
+		database = "db";
+		tail = 106;
+		reply = (name, after) -> page(after, 106, event(105, "gemini")).put("historyResets", 1);
+		assertEquals(0, run("--once", "--after", "100", "--history-resets", "1", "--storage-id", "db"),
+				stderr::toString);
+		assertEquals(1, calls.getLast().path("knownResets").asLong());
+		assertEquals("db", JSON.readTree(stdout.toByteArray()).path("storageInstanceId").asString());
+		assertEquals(0, run("--once", "--after", "100", "--history-resets", "1"), stderr::toString);
+		assertFalse(calls.getLast().has("knownResets"));
+		int before = calls.size();
+		assertEquals(6, run("--once", "--after", "100", "--history-resets", "1", "--storage-id", "other"));
+		database = null;
+		assertEquals(6, run("--once", "--after", "100", "--history-resets", "1", "--storage-id", "db"));
+		assertEquals(before, calls.size());
+		// An older gateway does not name its database. There the count is used as before.
+		assertEquals(0, run("--once", "--after", "100", "--history-resets", "1"), stderr::toString);
+		assertEquals(1, calls.getLast().path("knownResets").asLong());
 	}
 
 	@Test

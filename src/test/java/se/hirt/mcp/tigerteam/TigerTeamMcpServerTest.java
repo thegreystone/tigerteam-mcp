@@ -163,6 +163,13 @@ class TigerTeamMcpServerTest {
 	}
 
 	@Test
+	void theStatusNamesTheDatabaseOfTheResetCount() {
+		var status = mapper.readTree(tools.getClusterStatus());
+		assertTrue(status.path("historyResets").isIntegralNumber());
+		assertEquals(store.storageInstanceId(), status.path("storageInstanceId").asString());
+	}
+
+	@Test
 	void waitForEventsWakesImmediatelyOnMentionAndCoordinatorEvents() throws Exception {
 		store.joinChannel("events-room", "gemini", "Gemini", "antigravity", null, null, "COORDINATOR", false, null);
 		store.joinChannel("events-room", "claude", "Claude", "claude-code", null, null, null, false, null);

@@ -388,6 +388,39 @@ class HistoryResetTest {
 		assertEquals(List.of("y"), texts(other));
 	}
 
+	private JsonNode lookUp(TigerTeamTools tools, McpConnection session, long seq, Long known) {
+		return mapper
+				.readTree(tools.pollEvents(CH, seq - 1, 1, null, false, null, true, null, null, true, known, session));
+	}
+
+	/** What the docs and the Codex instruction say about fetching one event by its number. */
+	@Test
+	void oneEventCanBeLookedUpAfterAReset() {
+		var pair = pair();
+		var a = pair[0];
+		var b = pair[1];
+		var tools = tools(events(b));
+		promote(b, 6);
+		for (int i = 0; i < 6; i++)
+			post(b, CH, "lost " + i);
+		promote(a, 7);
+		post(a, CH, "unrelated 1");
+		post(a, CH, "unrelated 2");
+		long seq = post(a, CH, "wanted");
+		replace(b, a);
+		// A new session without the count gets the first replaced event instead.
+		assertEquals(List.of("unrelated 1"), texts(lookUp(tools, session("new", false), seq, null)));
+		long count = tools.eventHub.historyResets();
+		var found = lookUp(tools, session("other", false), seq, count);
+		assertFalse(wentBack(found));
+		assertEquals(List.of("wanted"), texts(found));
+		// A reset after the count was read. The answer has the new count for the next try.
+		var late = lookUp(tools, session("late", false), seq, count - 1);
+		assertTrue(wentBack(late));
+		assertEquals(List.of("wanted"),
+				texts(lookUp(tools, session("late", false), seq, late.get("historyResets").asLong())));
+	}
+
 	@Test
 	void anotherClientsAnswerDoesNotHideAReset() throws Exception {
 		var pair = pair();

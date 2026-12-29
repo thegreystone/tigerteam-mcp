@@ -60,10 +60,13 @@ final class TigerTeamWatch {
 			       [--endpoint http://127.0.0.1:8089/mcp] [--cluster-id ID] [--max-wait SECONDS]
 			Use the session's getClusterStatus.localUrl plus /mcp and the channel's lastEventSeq.
 			Both identity filters require --agent. Omit --max-wait to keep waiting.
-			After a batch with historyResets, pass that value as --history-resets together with --after.
+			       [--history-resets N --storage-id ID]
+			After a batch, pass its lastSeq, historyResets and storageInstanceId as --after, --history-resets
+			and --storage-id. The count is valid only for the database with this ID.
+			To start turns in a dedicated Codex thread, see --watch --codex --help.
 			stdout: one compact NDJSON batch per match. Diagnostics go to stderr.
 			Exit 0 match/help, 2 usage, 3 quiet timeout, 4 transport, 5 authorization,
-			6 identity/protocol/cursor, 7 output, 8 reserved for Codex recovery, 130 interrupt.
+			6 identity/protocol/cursor, 7 output, 8 Codex delivery needs attention, 130 interrupt.
 			""";
 
 	static final class Failure extends RuntimeException {
@@ -76,11 +79,11 @@ final class TigerTeamWatch {
 	}
 
 	record Options(URI endpoint, boolean once, String channel, long after, String agent, boolean relevant,
-			boolean ignoreSelf, String types, long maxWait, String clusterId, Long resets) {
+			boolean ignoreSelf, String types, long maxWait, String clusterId, Long resets, String storage) {
 		static Options parse(String[] args) {
 			Set<String> flags = Set.of("--watch", "--once", "--stream", "--relevant-only", "--ignore-self");
 			Set<String> keys = Set.of("--endpoint", "--agent", "--channel", "--after", "--max-wait", "--event-types",
-					"--cluster-id", "--history-resets");
+					"--cluster-id", "--history-resets", "--storage-id");
 			Map<String, String> opts = new HashMap<>();
 			for (int i = 0; i < args.length; i++) {
 				String arg = args[i];
@@ -110,7 +113,8 @@ final class TigerTeamWatch {
 			long after = Long.parseLong(opts.getOrDefault("--after", "-1"));
 			long maxWait = Long.parseLong(opts.getOrDefault("--max-wait", "0"));
 			Long resets = opts.containsKey("--history-resets") ? Long.valueOf(opts.get("--history-resets")) : null;
-			if (after < 0 || (resets != null && resets < 0)
+			String storage = opts.get("--storage-id");
+			if (after < 0 || (resets != null && resets < 0) || (storage != null && storage.length() > 128)
 					|| (opts.containsKey("--max-wait") && (maxWait <= 0 || maxWait > Integer.MAX_VALUE)))
 				throw new IllegalArgumentException();
 			Set<String> types = new TreeSet<>();
@@ -118,11 +122,45 @@ final class TigerTeamWatch {
 				for (String raw : opts.get("--event-types").split(",", -1))
 					types.add(EventType.parse(raw).name());
 			return new Options(endpoint, opts.containsKey("--once"), channel, after, agent, relevant, ignore,
-					String.join(",", types), maxWait, opts.get("--cluster-id"), resets);
+					String.join(",", types), maxWait, opts.get("--cluster-id"), resets, storage);
+		}
+	}
+
+	/**
+	 * The state of a scan after a page. The count of resets belongs to the database with the ID
+	 * {@code storage}. The last two tell that a history reset was not reported yet.
+	 */
+	record Progress(long scanned, long emittedThrough, Long resets, String storage, boolean reset,
+			boolean resetTruncated) {
+	}
+
+	/** Receives every confirmed page. */
+	interface Consumer {
+		/**
+		 * Takes the cursor of a page together with its batch, which is null without a match. If it
+		 * returns false, the scan stays where it was and reads the page again after awaitRoom.
+		 */
+		boolean commit(Progress progress, ObjectNode batch);
+
+		default void awaitRoom() throws InterruptedException {
+		}
+
+		/**
+		 * True once the gateway has shown the expected cluster and a channel that is not behind the
+		 * cursor. False from the start of an outage until it has shown that again.
+		 */
+		default void confirmed(boolean gateway) {
+		}
+
+		/** True if a gateway that does not name its database is refused. */
+		default boolean needsStorage() {
+			return false;
 		}
 	}
 
 	static int run(String[] args, PrintStream out, PrintStream err) {
+		if (List.of(args).contains("--codex"))
+			return TigerTeamCodexWatch.run(args, err);
 		if (args.length == 2 && List.of(args).contains("--help")) {
 			err.print(HELP);
 			return 0;
@@ -136,7 +174,7 @@ final class TigerTeamWatch {
 			err.print(HELP);
 			return 2;
 		}
-		TigerTeamWatch watcher = new TigerTeamWatch(opts, out, err);
+		TigerTeamWatch watcher = new TigerTeamWatch(opts, start(opts), (progress, batch) -> print(batch, out), err);
 		Thread hook = new Thread(watcher::stop, "stop-tigerteam-watch");
 		Runtime.getRuntime().addShutdownHook(hook);
 		try {
@@ -160,14 +198,15 @@ final class TigerTeamWatch {
 	}
 
 	private final Options opts;
-	private final PrintStream out, err;
+	private final Consumer consumer;
+	private final PrintStream err;
 	private volatile WatchMcpClient client;
 	private long cursor, emittedThrough, deadline;
-	private String clusterId, legacyNode;
+	private String clusterId, legacyNode, storage;
 	// The number of times that another history replaced events on the gateway. Null if unknown.
 	private Long resets;
 	private boolean countsResets, reset, resetTruncated;
-	private static final int LIMIT = 4;
+	static final int LIMIT = 4;
 
 	private record Gateway(String node, String mode, String hub, long epoch) {
 		boolean spoke() {
@@ -181,13 +220,21 @@ final class TigerTeamWatch {
 		}
 	}
 
-	private TigerTeamWatch(Options opts, PrintStream out, PrintStream err) {
+	static Progress start(Options opts) {
+		return new Progress(opts.after(), opts.after(), opts.resets(), opts.storage(), false, false);
+	}
+
+	TigerTeamWatch(Options opts, Progress from, Consumer consumer, PrintStream err) {
 		this.opts = opts;
-		this.out = out;
+		this.consumer = consumer;
 		this.err = err;
-		cursor = emittedThrough = opts.after();
+		cursor = from.scanned();
+		emittedThrough = from.emittedThrough();
 		clusterId = opts.clusterId();
-		resets = opts.resets();
+		resets = from.resets();
+		storage = from.storage();
+		reset = from.reset();
+		resetTruncated = from.resetTruncated();
 		resetDeadline();
 	}
 
@@ -196,7 +243,7 @@ final class TigerTeamWatch {
 				+ TimeUnit.SECONDS.toNanos(opts.maxWait() == 0 ? Integer.MAX_VALUE : opts.maxWait());
 	}
 
-	private void stop() {
+	void stop() {
 		WatchMcpClient c = client;
 		if (c != null)
 			c.close();
@@ -225,7 +272,7 @@ final class TigerTeamWatch {
 		return (int) Math.min(spoke ? 15 : 120, Math.max(0L, leftMillis - 500) / 1000);
 	}
 
-	private int scan() throws InterruptedException {
+	int scan() throws InterruptedException {
 		long outageEnd = 0;
 		int pause = 250;
 		Failure outage = null;
@@ -242,6 +289,7 @@ final class TigerTeamWatch {
 					// Only an authoritative, caught-up tail invalidates an earlier divergence.
 					if (outage != null && outage.code == 6)
 						outage = new Failure(4, "MCP gateway unavailable");
+					consumer.confirmed(true);
 					boolean poll = true;
 					while (true) {
 						if (Thread.interrupted())
@@ -303,8 +351,16 @@ final class TigerTeamWatch {
 							retryingWait = false;
 							pause = 250;
 						}
-						if (!accepted.isEmpty()) {
-							emit(next, accepted);
+						ObjectNode batch = accepted.isEmpty() ? null : batch(next, accepted);
+						Progress progress = batch == null
+								? new Progress(next, emittedThrough, resets, storage, reset, resetTruncated)
+								: new Progress(next, next, resets, storage, false, false);
+						if (!consumer.commit(progress, batch)) {
+							consumer.awaitRoom();
+							poll = true;
+							continue;
+						}
+						if (batch != null) {
 							emittedThrough = next;
 							reset = resetTruncated = false;
 							if (opts.once())
@@ -327,6 +383,7 @@ final class TigerTeamWatch {
 					throw new Failure(4, "Watch deadline elapsed before a confirmed gateway response");
 				throw new Failure(3, "Quiet timeout, lastSeq=" + cursor);
 			} catch (IOException e) {
+				consumer.confirmed(false);
 				if (outage == null) {
 					outageEnd = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
 					err.println("watch: gateway unavailable or behind, reconnecting from lastSeq=" + cursor);
@@ -374,7 +431,30 @@ final class TigerTeamWatch {
 			clusterId = id;
 		}
 		countsResets = status.path("historyResets").isIntegralNumber();
+		checkStorage(status.path("storageInstanceId").asString(""));
 		return new Gateway(node, mode, status.path("activeHubNodeId").asString(""), number(status, "epoch"));
+	}
+
+	/**
+	 * Each database counts its own resets, and an address can lead to another one. Equal counts of
+	 * two databases say nothing, so a scan never moves from one to the other by itself.
+	 */
+	private void checkStorage(String id) {
+		if (id.length() > 128)
+			throw new Failure(6, "Invalid storageInstanceId");
+		if (id.isBlank() && storage == null) {
+			if (consumer.needsStorage())
+				throw new Failure(6, "Gateway needs an upgrade. It does not report storageInstanceId");
+		} else if (storage == null) {
+			storage = id;
+			// Nothing tells which database this count is from. Without it, the gateway goes back if needed.
+			resets = null;
+		} else if (!storage.equals(id)) {
+			throw new Failure(6,
+					"The gateway uses another database, " + (id.isBlank() ? "which it does not name" : id)
+							+ " instead of " + storage
+							+ ". Its events can differ. Check the channel there before you choose a new position");
+		}
 	}
 
 	private String checkTail(long until) throws IOException, InterruptedException {
@@ -499,7 +579,7 @@ final class TigerTeamWatch {
 		header.put(key, s);
 	}
 
-	private void emit(long next, List<JsonNode> matches) {
+	private ObjectNode batch(long next, List<JsonNode> matches) {
 		ObjectNode batch = JSON.createObjectNode();
 		batch.put("v", 1).put("clusterId", clusterId).put("channel", opts.channel());
 		if (opts.agent() != null)
@@ -507,8 +587,10 @@ final class TigerTeamWatch {
 		batch.put("afterSeq", Long.toString(emittedThrough)).put("lastSeq", Long.toString(next));
 		if (legacyNode != null)
 			batch.put("gatewayNodeId", legacyNode);
-		if (resets != null && resets > 0)
+		if (resets != null && (resets > 0 || countsResets))
 			batch.put("historyResets", Long.toString(resets));
+		if (storage != null)
+			batch.put("storageInstanceId", storage);
 		if (reset)
 			batch.put("historyReset", true);
 		if (resetTruncated)
@@ -517,6 +599,8 @@ final class TigerTeamWatch {
 		for (JsonNode event : matches) {
 			ObjectNode h = events.addObject();
 			h.put("seq", Long.toString(number(event, "seq"))).put("type", required(event, "type"));
+			// Tells events apart that had the same number in different histories.
+			display(h, event, "createdAt", 40);
 			display(h, event, "actorId", 64);
 			display(h, event, "targetId", 96);
 			JsonNode details = event.path("details");
@@ -546,10 +630,18 @@ final class TigerTeamWatch {
 		}
 		if (bytes.length >= 2048)
 			throw new Failure(6, "Cannot fit required event IDs in one batch");
+		return batch;
+	}
+
+	private static boolean print(ObjectNode batch, PrintStream out) {
+		if (batch == null)
+			return true;
+		byte[] bytes = JSON.writeValueAsBytes(batch);
 		out.write(bytes, 0, bytes.length);
 		out.write('\n');
 		out.flush();
 		if (out.checkError())
 			throw new Failure(7, "Cannot write watch output");
+		return true;
 	}
 }
