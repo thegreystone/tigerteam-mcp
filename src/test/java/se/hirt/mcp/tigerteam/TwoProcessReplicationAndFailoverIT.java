@@ -626,6 +626,135 @@ class TwoProcessReplicationAndFailoverIT {
 		}
 	}
 
+	/** One decision from the console of a node that is not the Hub. */
+	private HttpResponse<String> decideAsOperator(String url, String token, String id, Map<String, Object> body)
+			throws Exception {
+		return client.send(
+				HttpRequest.newBuilder(URI.create(url + "/api/channels/approvals-live/approvals/" + id + "/resolve"))
+						.timeout(Duration.ofSeconds(10)).header("Content-Type", "application/json")
+						.header("Authorization", "Bearer " + token)
+						.POST(HttpRequest.BodyPublishers.ofByteArray(mapper.writeValueAsBytes(body))).build(),
+				HttpResponse.BodyHandlers.ofString());
+	}
+
+	private HttpResponse<String> clusterCall(String url, String op, Map<String, Object> args) throws Exception {
+		return signedLoopbackPost(url, "/api/cluster/rpc", mapper
+				.writeValueAsBytes(Map.of("op", op, "requestId", TigerTeamTlsAndAuth.randomHex(8), "args", args)));
+	}
+
+	@Test
+	void approvalsCrossProcessesAndNoGrantSurvivesTheHub(
+		@TempDir
+		Path tempRoot) throws Exception {
+		String operator = "operator-of-three-processes";
+		LaunchTarget target = resolveLaunchTarget();
+		List<SpawnedServer> servers = new ArrayList<>();
+		List<String> urls = new ArrayList<>();
+		try {
+			String hubTlsUrl = null;
+			for (String name : List.of("hub", "a", "b")) {
+				Path dir = Files.createDirectories(tempRoot.resolve(name));
+				servers.add(startServer(target, dir, hubTlsUrl, true, true, 0, operator));
+				String url = "http://127.0.0.1:" + servers.getLast().boundHttpPort.get(20, TimeUnit.SECONDS);
+				urls.add(url);
+				String mode = name.equals("hub") ? "HUB" : "SPOKE";
+				awaitCondition(name + " is " + mode, Duration.ofSeconds(15),
+						() -> mode.equals(signedLoopbackGetJson(url, "/api/cluster/health").path("mode").asString())
+								? Boolean.TRUE : null);
+				if (hubTlsUrl == null)
+					hubTlsUrl = "https://127.0.0.1:"
+							+ URI.create(signedLoopbackGetJson(url, "/api/cluster/status").get("lanTlsUrl").asString())
+									.getPort();
+			}
+			String hub = urls.get(0), a = urls.get(1), b = urls.get(2);
+			awaitThreeVoters(hub);
+			String session = initializeMcpHttpSession(a);
+			String token = callMcpTool(a, session, 2, "joinChannel",
+					Map.of("channel", "approvals-live", "agentId", "worker", "harness", "codex")).get("reconnectToken")
+					.asString();
+
+			// Asked at one Spoke, answered at the console of the other.
+			String question = callMcpTool(a, session, 3, "requestApproval",
+					Map.of("channel", "approvals-live", "question", "May I push?")).get("approvalId").asString();
+			assertEquals(401, decideAsOperator(b, "wrong", question, Map.of("decision", "ALLOW")).statusCode());
+			var answered = decideAsOperator(b, operator, question, Map.of("decision", "ALLOW"));
+			assertEquals(200, answered.statusCode(), answered.body());
+			JsonNode seen = callMcpTool(a, session, 4, "waitForApproval",
+					Map.of("channel", "approvals-live", "approvalId", question, "timeoutSeconds", 5));
+			assertEquals("ALLOWED", seen.path("state").asString());
+			assertEquals("console-token", seen.path("resolvedVia").asString());
+
+			// Three tool calls: one gets used, one is only allowed, one still waits.
+			Map<String, Map<String, Object>> uses = new java.util.LinkedHashMap<>();
+			for (String command : List.of("used", "allowed", "open")) {
+				String action = ApprovalAction.of("codex", "shell", "/w", "{\"command\":\"" + command + "\"}").json();
+				var asked = clusterCall(hub, "matchOrCreateActionApproval", Map.of("channel", "approvals-live",
+						"agentId", "worker", "agentToken", token, "action", action));
+				assertEquals(200, asked.statusCode(), asked.body());
+				JsonNode record = mapper.readTree(asked.body()).get("result");
+				uses.put(command,
+						Map.of("channel", "approvals-live", "agentId", "worker", "agentToken", token, "approvalId",
+								record.get("approvalId").asString(), "fingerprint",
+								record.get("fingerprint").asString(), "invocationId", "one"));
+			}
+			for (String command : List.of("used", "allowed")) {
+				var use = uses.get(command);
+				var allowed = decideAsOperator(a, operator, use.get("approvalId").toString(),
+						Map.of("decision", "ALLOW", "expectedFingerprint", use.get("fingerprint")));
+				assertEquals(200, allowed.statusCode(), allowed.body());
+			}
+			assertEquals(200, clusterCall(hub, "consumeApproval", uses.get("used")).statusCode());
+			assertEquals(200, clusterCall(hub, "consumeApproval", uses.get("used")).statusCode(),
+					"the same call again");
+			var second = new java.util.HashMap<>(uses.get("used"));
+			second.put("invocationId", "two");
+			assertEquals(403, clusterCall(hub, "consumeApproval", second).statusCode());
+
+			JsonNode health = signedLoopbackGetJson(hub, "/api/cluster/health");
+			long epoch = health.path("epoch").asLong(), seq = health.path("globalLastSeq").asLong();
+			for (String url : List.of(a, b))
+				awaitCondition("replica at " + seq, Duration.ofSeconds(10),
+						() -> signedLoopbackGetJson(url, "/api/cluster/health").path("globalLastSeq").asLong() >= seq
+								? Boolean.TRUE : null);
+			servers.getFirst().close();
+			String next = awaitCondition("a new Hub", Duration.ofSeconds(20), () -> {
+				for (String url : List.of(a, b))
+					if ("HUB".equals(signedLoopbackGetJson(url, "/api/cluster/health").path("mode").asString()))
+						return url;
+				return null;
+			});
+			String other = next.equals(a) ? b : a;
+			// A vote alone raises the epoch, so ask whom it follows.
+			String leader = signedLoopbackGetJson(next, "/api/cluster/status").path("nodeId").asString();
+			awaitCondition("the other one follows", Duration.ofSeconds(20), () -> {
+				JsonNode status = signedLoopbackGetJson(other, "/api/cluster/status");
+				return "SPOKE".equals(status.path("mode").asString())
+						&& leader.equals(status.path("activeHubNodeId").asString()) ? Boolean.TRUE : null;
+			});
+
+			// Neither the repeated use nor the unused grant works at the new Hub.
+			assertEquals(403, clusterCall(next, "consumeApproval", uses.get("used")).statusCode());
+			assertEquals(400, clusterCall(next, "consumeApproval", uses.get("allowed")).statusCode(), "it has expired");
+			var open = uses.get("open");
+			Map<String, Object> late = new java.util.HashMap<>(Map.of("action", "resolve", "channel", "approvals-live",
+					"approvalId", open.get("approvalId"), "decision", "ALLOW", "expectedFingerprint",
+					open.get("fingerprint"), "operatorToken", operator, "hubEpoch", epoch));
+			var refused = clusterCall(next, "operatorApprovalAction", late);
+			assertEquals(409, refused.statusCode(), refused.body());
+			assertEquals(403, clusterCall(next, "consumeApproval", open).statusCode());
+			// A new decision through the remaining Spoke counts.
+			var allowed = decideAsOperator(other, operator, open.get("approvalId").toString(),
+					Map.of("decision", "ALLOW", "expectedFingerprint", open.get("fingerprint")));
+			assertEquals(200, allowed.statusCode(), allowed.body());
+			assertEquals(200, clusterCall(next, "consumeApproval", open).statusCode());
+			for (SpawnedServer server : servers)
+				assertTrue(server.logs.stream().noneMatch(line -> line.contains(operator)), "the token is in a log");
+		} finally {
+			for (SpawnedServer server : servers.reversed())
+				server.close();
+		}
+	}
+
 	@Test
 	void threeProcessesWithIsolatedSpokesFailClosedOnHubCrashAndConvergeWhenHubReturns(
 		@TempDir
@@ -954,6 +1083,12 @@ class TwoProcessReplicationAndFailoverIT {
 	private SpawnedServer startServer(
 		LaunchTarget target, Path dataDir, String optionalHubUrl, boolean lanEnabled, boolean peerElectionRpcEnabled,
 		int httpPort) throws IOException {
+		return startServer(target, dataDir, optionalHubUrl, lanEnabled, peerElectionRpcEnabled, httpPort, "");
+	}
+
+	private SpawnedServer startServer(
+		LaunchTarget target, Path dataDir, String optionalHubUrl, boolean lanEnabled, boolean peerElectionRpcEnabled,
+		int httpPort, String operatorToken) throws IOException {
 		List<String> sysProps = List.of("-Dtigerteam.mdns.enabled=false",
 				"-Dtigerteam.peer-election-rpc-enabled=" + peerElectionRpcEnabled,
 				"-Dtigerteam.heartbeat-interval-seconds=1", "-Dtigerteam.lease-timeout-seconds=4",
@@ -970,6 +1105,8 @@ class TwoProcessReplicationAndFailoverIT {
 		}
 		ProcessBuilder pb = new ProcessBuilder(buildCommand(target, sysProps, appArgs));
 		pb.redirectErrorStream(true);
+		if (!operatorToken.isEmpty())
+			pb.environment().put("TIGERTEAM_OPERATOR_TOKEN", operatorToken);
 		Process proc = pb.start();
 
 		CompletableFuture<Integer> portFuture = new CompletableFuture<>();

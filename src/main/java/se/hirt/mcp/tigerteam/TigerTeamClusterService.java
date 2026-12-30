@@ -80,6 +80,10 @@ import se.hirt.mcp.tigerteam.TigerTeamModel.HistorySide;
 import se.hirt.mcp.tigerteam.TigerTeamModel.HubHealth;
 import se.hirt.mcp.tigerteam.TigerTeamModel.JoinResult;
 import se.hirt.mcp.tigerteam.TigerTeamModel.LeaderAnnouncement;
+import se.hirt.mcp.tigerteam.TigerTeamModel.ApprovalDecision;
+import se.hirt.mcp.tigerteam.TigerTeamModel.ApprovalListing;
+import se.hirt.mcp.tigerteam.TigerTeamModel.ApprovalPolicy;
+import se.hirt.mcp.tigerteam.TigerTeamModel.ApprovalRecord;
 import se.hirt.mcp.tigerteam.TigerTeamModel.LockListing;
 import se.hirt.mcp.tigerteam.TigerTeamModel.LockResult;
 import se.hirt.mcp.tigerteam.TigerTeamModel.MessageKind;
@@ -162,7 +166,10 @@ public class TigerTeamClusterService {
 	private static final Set<String> MUTATING_RPC_OPS = Set.of("createChannel", "joinChannel", "leaveChannel",
 			"resetMemberSessionToken", "removeOfflineAgent", "setCoordinator", "updateMemberStatus", "writeDocument",
 			"setDocumentPermissions", "deleteDocument", "postMessage", "postThreadedMessage", "acquireLock",
-			"renewLock", "releaseLock", "forceReleaseLock");
+			"renewLock", "releaseLock", "forceReleaseLock", "requestApproval", "matchOrCreateActionApproval",
+			"resolveApproval", "consumeApproval", "operatorApprovalAction");
+	private static final Set<String> APPROVAL_OPS = Set.of("requestApproval", "matchOrCreateActionApproval",
+			"resolveApproval", "consumeApproval", "operatorApprovalAction", "getApproval", "listApprovals");
 
 	/**
 	 * Start of the error a Hub gives for an operation it does not know. Part of the protocol 1
@@ -183,6 +190,10 @@ public class TigerTeamClusterService {
 	private static final TypeReference<LockResult> LOCK_RESULT_TYPE = new TypeReference<>() {
 	};
 	private static final TypeReference<LockListing> LOCK_LISTING_TYPE = new TypeReference<>() {
+	};
+	private static final TypeReference<ApprovalRecord> APPROVAL_TYPE = new TypeReference<>() {
+	};
+	private static final TypeReference<ApprovalListing> APPROVAL_LISTING_TYPE = new TypeReference<>() {
 	};
 	private static final TypeReference<Map<String, Object>> MAP_OBJ_TYPE = new TypeReference<>() {
 	};
@@ -216,7 +227,8 @@ public class TigerTeamClusterService {
 				return false;
 			}
 			if (message.startsWith(UNKNOWN_RPC_OP_PREFIX)
-					&& isTaskOperation(message.substring(UNKNOWN_RPC_OP_PREFIX.length())))
+					&& (isTaskOperation(message.substring(UNKNOWN_RPC_OP_PREFIX.length()))
+							|| APPROVAL_OPS.contains(message.substring(UNKNOWN_RPC_OP_PREFIX.length()))))
 				return true;
 			if ((UNKNOWN_RPC_OP_PREFIX + "postThreadedMessage").equals(message)
 					|| (UNKNOWN_RPC_OP_PREFIX + "pollEventsThreaded").equals(message)
@@ -1657,7 +1669,8 @@ public class TigerTeamClusterService {
 			List<ChannelMember> members = state.members() == null ? null : state.members().stream()
 					.map(m -> isCallerWithoutGuid(m, caller) ? m.withAgentGuid(guid) : m).toList();
 			state = new ChannelState(state.channel(), stateCaller, members, state.documents(), state.recentEvents(),
-					state.locks(), state.locksAvailable(), state.taskSummary());
+					state.locks(), state.locksAvailable(), state.taskSummary(), state.openApprovals(),
+					state.approvalsAvailable());
 		}
 		return new JoinResult(res.createdChannel(), caller.withAgentGuid(guid), state, res.reconnectToken(),
 				res.workerLoopHint());
@@ -2143,6 +2156,243 @@ public class TigerTeamClusterService {
 	private String legacyHubLockMessage() {
 		return "The active Hub (" + this.activeHubNodeId + ") runs cluster protocol 1, which has no advisory locks."
 				+ " Upgrade that node or let a v2 node become Hub.";
+	}
+
+	// ── Approvals ──────────────────────────────────────────────────────────
+
+	ApprovalRecord requestApproval(String channel, String agent, String question, String reason, Integer ttlSeconds) {
+		var args = approvalArgs(channel, agent);
+		args.put("question", question);
+		args.put("reason", reason);
+		args.put("ttlSeconds", ttlSeconds);
+		return approvalCall("requestApproval", args,
+				() -> store.approvals().ask(channel, agent, str(args.get("agentToken")), question, reason, ttlSeconds));
+	}
+
+	ApprovalRecord resolveApproval(
+		String channel, String approvalId, String actor, String decision, String reason, String fingerprint) {
+		var args = approvalArgs(channel, actor);
+		args.put("approvalId", approvalId);
+		args.put("decision", decision);
+		args.put("reason", reason);
+		args.put("expectedFingerprint", fingerprint);
+		args.put("hubEpoch", activeHubEpoch);
+		return approvalCall("resolveApproval", args, () -> store.approvals().resolve(channel, approvalId, actor,
+				str(args.get("agentToken")), decision, reason, fingerprint, longObj(args.get("hubEpoch"))));
+	}
+
+	private ApprovalRecord matchOrCreateActionApproval(
+		String channel, String agent, String token, String action, String reason) {
+		var args = approvalArgs(channel, agent, token);
+		args.put("action", action);
+		args.put("reason", reason);
+		return approvalCall("matchOrCreateActionApproval", args,
+				() -> store.approvals().matchOrCreate(channel, agent, token, action, reason));
+	}
+
+	private ApprovalRecord consumeApproval(
+		String channel, String approvalId, String agent, String token, String fingerprint, String invocationId) {
+		var args = approvalArgs(channel, agent, token);
+		args.put("approvalId", approvalId);
+		args.put("fingerprint", fingerprint);
+		args.put("invocationId", invocationId);
+		return approvalCall("consumeApproval", args,
+				() -> store.approvals().consume(channel, approvalId, agent, token, fingerprint, invocationId));
+	}
+
+	ApprovalRecord getApproval(String channel, String approvalId) {
+		awaitBootstrappedForOperation();
+		if (mode == ClusterMode.HUB)
+			return store.approvals().get(channel, approvalId);
+		Map<String, Object> args = new LinkedHashMap<>();
+		args.put("channel", channel);
+		args.put("approvalId", approvalId);
+		try {
+			return callHubRpc("getApproval", args, APPROVAL_TYPE, id -> store.approvals().get(channel, approvalId));
+		} catch (LegacyHubUnsupportedException e) {
+			throw new IllegalStateException(noApprovals());
+		}
+	}
+
+	ApprovalListing listApprovals(String channel, String state, String requesterId) {
+		awaitBootstrappedForOperation();
+		if (mode == ClusterMode.HUB)
+			return store.approvals().list(channel, state, requesterId);
+		Map<String, Object> args = new LinkedHashMap<>();
+		args.put("channel", channel);
+		args.put("state", state);
+		args.put("requesterId", requesterId);
+		try {
+			return callHubRpc("listApprovals", args, APPROVAL_LISTING_TYPE,
+					id -> store.approvals().list(channel, state, requesterId));
+		} catch (LegacyHubUnsupportedException e) {
+			return new ApprovalListing(List.of(), List.of(), false, Instant.now().toString(), noApprovals());
+		}
+	}
+
+	/**
+	 * A decision or policy change of the operator, sent on by the console of a Spoke. The Hub
+	 * checks the operator token itself. The token is not stored and not logged.
+	 */
+	Map<String, Object> forwardOperatorApproval(Map<String, Object> request, String operatorToken) {
+		awaitChangesAllowed();
+		Map<String, Object> args = new LinkedHashMap<>(request);
+		args.put("operatorToken", operatorToken);
+		args.put("hubEpoch", activeHubEpoch);
+		try {
+			return callHubRpc("operatorApprovalAction", args, MAP_OBJ_TYPE, id -> runIdempotentLocal(id,
+					"operatorApprovalAction", MAP_OBJ_TYPE, () -> operatorApprovalAction(args)));
+		} catch (LegacyHubUnsupportedException e) {
+			throw new IllegalStateException(noApprovals());
+		}
+	}
+
+	private Object operatorApprovalAction(Map<String, Object> args) {
+		String expected = config.operatorToken().map(String::trim).orElse("");
+		String given = args.get("operatorToken") == null ? "" : args.get("operatorToken").toString().trim();
+		if (expected.isEmpty())
+			throw new SecurityException("The Hub has no TIGERTEAM_OPERATOR_TOKEN, so it accepts operator decisions"
+					+ " only in its own console");
+		if (!TigerTeamTlsAndAuth.constantTimeEquals(expected, given))
+			throw new SecurityException("The operator token is not the one of the Hub");
+		return runOperatorApproval(args, "console-token");
+	}
+
+	/** Runs at the Hub, after its own console checked the operator. */
+	Object operatorApproval(Map<String, Object> request, String via) {
+		Map<String, Object> args = new LinkedHashMap<>(request);
+		args.put("hubEpoch", activeHubEpoch);
+		return runOperatorApproval(args, via);
+	}
+
+	private Object runOperatorApproval(Map<String, Object> args, String via) {
+		String channel = str(args.get("channel"));
+		if ("policy".equals(args.get("action")))
+			return store.approvals()
+					.setPolicy(
+							channel, str(args.get("mode")), args.get("remove") instanceof List<?> list
+									? list.stream().map(Object::toString).toList() : List.of(),
+							str(args.get("revision")), via);
+		return store.approvals().operatorResolve(channel, str(args.get("approvalId")), str(args.get("decision")),
+				str(args.get("reason")), str(args.get("expectedFingerprint")),
+				bool(args.get("addToCoordinatorList"), false), via, longObj(args.get("hubEpoch")));
+	}
+
+	/**
+	 * From the local copy. If that is older than the Hub, the coordinator's rights are suspended.
+	 */
+	ApprovalPolicy approvalPolicy(String channel) {
+		ApprovalPolicy p = store.approvals().policy(channel);
+		if (mode == ClusterMode.HUB || p.effectiveMode().equals(ApprovalStore.OPERATOR_ONLY)
+				|| p.confirmedEpoch() == activeHubEpoch)
+			return p;
+		return new ApprovalPolicy(p.channel(), p.mode(), ApprovalStore.OPERATOR_ONLY, true, p.confirmedEpoch(),
+				p.updatedAt(), p.exact(), p.revision());
+	}
+
+	/**
+	 * Asks for one tool call of a harness and waits up to {@code waitSeconds}. Blocks, so never
+	 * call it on an event loop. {@code input} is the complete JSON of the tool input. Only
+	 * {@code ALLOW} lets the call run, and only this call.
+	 */
+	ApprovalDecision decideAction(
+		String channel, String agent, String harness, String tool, String cwd, String input, String reason,
+		int waitSeconds) {
+		ApprovalAction action;
+		try {
+			action = ApprovalAction.of(harness, tool, cwd, input);
+		} catch (IllegalArgumentException e) {
+			return new ApprovalDecision("DENY", "", e.getMessage());
+		}
+		// One call belongs to one session. If another one takes the name over meanwhile, it gets nothing.
+		String session = eventHub.liveSessionToken(channel, agent);
+		if (session == null)
+			return new ApprovalDecision("UNAVAILABLE", "", "This node has no live session of the agent");
+		String invocation = UUID.randomUUID().toString(), id = "";
+		long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(Math.max(0, waitSeconds));
+		try {
+			for (int attempt = 0;; attempt++) {
+				var record = matchOrCreateActionApproval(channel, agent, session, action.json(), reason);
+				id = record.approvalId();
+				record = awaitDecision(channel, record, deadline);
+				if (ApprovalStore.PENDING.equals(record.state()))
+					return new ApprovalDecision("PENDING", id, "The request " + id + " is pending. It was not refused."
+							+ " Do not attempt the action another way. Continue with other work. You will be mentioned"
+							+ " when it is decided. Then make the identical call again.");
+				if (!ApprovalStore.ALLOWED.equals(record.state()))
+					return new ApprovalDecision("DENY", id, "The request " + id + " is " + record.state()
+							+ (record.resolutionReason().isEmpty() ? "" : ": " + record.resolutionReason()));
+				try {
+					consumeApproval(channel, id, agent, session, action.fingerprint(), invocation);
+					return new ApprovalDecision("ALLOW", id, "");
+				} catch (ApprovalStore.GrantUsedException used) {
+					// An identical call was faster. This one asks for itself.
+					if (attempt > 0 || !session.equals(eventHub.liveSessionToken(channel, agent)))
+						throw used;
+				}
+			}
+		} catch (IllegalArgumentException refused) {
+			return new ApprovalDecision("DENY", id, refused.getMessage());
+		} catch (InterruptedException e) {
+			Thread.currentThread().interrupt();
+			return new ApprovalDecision("UNAVAILABLE", id, "Interrupted");
+		} catch (RuntimeException e) {
+			return new ApprovalDecision("UNAVAILABLE", id, "No decision is possible at the moment: " + e.getMessage());
+		}
+	}
+
+	/** Waits until the request is decided. Events only give a hint. The Hub's record counts. */
+	ApprovalRecord awaitDecision(String channel, ApprovalRecord record, long deadline) throws InterruptedException {
+		var changed = new java.util.concurrent.Semaphore(0);
+		String id = record.approvalId();
+		Runnable stop = eventHub.subscribeSse(event -> {
+			if (event.details() != null && event.details().get("approval") instanceof Map<?, ?> approval
+					&& id.equals(approval.get("approvalId")))
+				changed.release();
+		});
+		try {
+			while (ApprovalStore.PENDING.equals(record.state())) {
+				long left = deadline - System.nanoTime();
+				if (left <= 0)
+					break;
+				if (changed.tryAcquire(Math.min(left, TimeUnit.SECONDS.toNanos(3)), TimeUnit.NANOSECONDS))
+					changed.drainPermits();
+				record = getApproval(channel, id);
+			}
+			return record;
+		} finally {
+			stop.run();
+		}
+	}
+
+	private Map<String, Object> approvalArgs(String channel, String agent) {
+		return approvalArgs(channel, agent, eventHub.knownReconnectToken(channel, agent));
+	}
+
+	private static Map<String, Object> approvalArgs(String channel, String agent, String token) {
+		Map<String, Object> args = new LinkedHashMap<>();
+		args.put("channel", channel);
+		args.put("agentId", agent);
+		if (token != null && !token.isBlank())
+			args.put("agentToken", token);
+		return args;
+	}
+
+	private ApprovalRecord approvalCall(
+		String op, Map<String, Object> args, java.util.concurrent.Callable<Object> atHub) {
+		awaitChangesAllowed();
+		if (mode == ClusterMode.HUB)
+			return runIdempotentLocal(UUID.randomUUID().toString(), op, APPROVAL_TYPE, atHub);
+		try {
+			return callHubRpc(op, args, APPROVAL_TYPE, id -> runIdempotentLocal(id, op, APPROVAL_TYPE, atHub));
+		} catch (LegacyHubUnsupportedException e) {
+			throw new IllegalStateException(noApprovals());
+		}
+	}
+
+	private String noApprovals() {
+		return "The active Hub (" + this.activeHubNodeId + ") is too old to have approvals. Upgrade it, or ask with a"
+				+ " PERMISSION_REQUEST message.";
 	}
 
 	private static boolean isTaskOperation(String op) {
@@ -3048,6 +3298,7 @@ public class TigerTeamClusterService {
 			resetStreamVersions();
 			store.taskHub().promote(target, tasks, participants);
 			store.rebaseReplicatedLockLeases(System.currentTimeMillis());
+			store.approvals().promoted();
 			writeHubLeaseFile();
 			updateMdnsAdvertisement();
 			return null;
@@ -3248,6 +3499,7 @@ public class TigerTeamClusterService {
 		if (rebasedLocks > 0) {
 			LOG.infof("Re-based %d replicated advisory lock lease(s) on promotion to HUB", rebasedLocks);
 		}
+		store.approvals().promoted();
 
 		writeHubLeaseFile();
 		updateMdnsAdvertisement();
@@ -5416,6 +5668,23 @@ public class TigerTeamClusterService {
 		}
 	}
 
+	/**
+	 * Names the Hub that a decision goes to. Only for a call that no Hub can have carried out yet.
+	 * Afterwards the call keeps its epoch, so that a repetition does not count at the next Hub.
+	 */
+	private static void addressTo(long hubEpoch, Map<String, Object> args) {
+		if (hubEpoch > 0 && args.containsKey("hubEpoch"))
+			args.put("hubEpoch", hubEpoch);
+	}
+
+	/** Without a connection no byte of the request left. Any other failure can hide an answer. */
+	private static boolean neverConnected(Throwable failure) {
+		for (Throwable t = failure; t != null; t = t.getCause())
+			if (t instanceof java.net.ConnectException || t instanceof java.net.http.HttpConnectTimeoutException)
+				return true;
+		return false;
+	}
+
 	private <T> T callHubRpc(
 		String op, Map<String, Object> args, TypeReference<T> responseType,
 		FallbackFunction<T> postFailoverLocalFallback) {
@@ -5429,6 +5698,7 @@ public class TigerTeamClusterService {
 			if (mode != ClusterMode.HUB && (activeHubUrl == null || activeHubUrl.isBlank()))
 				awaitAnyHub(targetUrl);
 			if (mode == ClusterMode.HUB) {
+				addressTo(activeHubEpoch, args);
 				return postFailoverLocalFallback.apply(requestId);
 			}
 			targetUrl = this.activeHubUrl;
@@ -5440,6 +5710,7 @@ public class TigerTeamClusterService {
 			}
 		}
 		try {
+			addressTo(targetEpoch, args);
 			RemoteRpcOutcome<T> outcome = executeRemoteRpcOnce(targetUrl, targetLeader, targetEpoch, requestId, op,
 					args, responseType);
 			if (outcome.businessError() != null) {
@@ -5447,11 +5718,16 @@ public class TigerTeamClusterService {
 						&& "NotHubException".equals(outcome.businessError().errorType())) {
 					reconcileLeaderConflict();
 					awaitActiveCampaign(targetUrl);
+					// That node refused the call before it looked at the operation.
 					if (mode == ClusterMode.HUB) {
+						addressTo(activeHubEpoch, args);
 						return postFailoverLocalFallback.apply(requestId);
 					}
-					RemoteRpcOutcome<T> redirected = executeRemoteRpcOnce(this.activeHubUrl, this.activeHubNodeId,
-							this.activeHubEpoch, requestId, op, args, responseType);
+					String nextUrl = this.activeHubUrl, nextLeader = this.activeHubNodeId;
+					long nextEpoch = this.activeHubEpoch;
+					addressTo(nextEpoch, args);
+					RemoteRpcOutcome<T> redirected = executeRemoteRpcOnce(nextUrl, nextLeader, nextEpoch, requestId, op,
+							args, responseType);
 					if (redirected.businessError() != null) {
 						rethrowRemoteBusinessError(redirected.businessError());
 					}
@@ -5464,6 +5740,7 @@ public class TigerTeamClusterService {
 			if (transportFailure instanceof InterruptedException) {
 				Thread.currentThread().interrupt();
 			}
+			boolean unsent = neverConnected(transportFailure);
 			LOG.infof("RPC '%s' (requestId=%s) to HUB %s failed (%s) — reconciling Hub and retrying idempotently", op,
 					requestId, targetUrl, transportFailure.getMessage());
 			HubHealth stillAlive = probeHubHealthShort(targetUrl, Duration.ofMillis(700));
@@ -5487,6 +5764,8 @@ public class TigerTeamClusterService {
 					stillAlive = probeHubHealthShort(activeHubUrl, Duration.ofMillis(700));
 			}
 			if (mode == ClusterMode.HUB) {
+				if (unsent)
+					addressTo(activeHubEpoch, args);
 				return postFailoverLocalFallback.apply(requestId);
 			}
 			if (stillAlive == null && Objects.equals(this.activeHubUrl, targetUrl)) {
@@ -5495,8 +5774,12 @@ public class TigerTeamClusterService {
 						transportFailure);
 			}
 			try {
-				RemoteRpcOutcome<T> retry = executeRemoteRpcOnce(this.activeHubUrl, this.activeHubNodeId,
-						this.activeHubEpoch, requestId, op, args, responseType);
+				String nextUrl = this.activeHubUrl, nextLeader = this.activeHubNodeId;
+				long nextEpoch = this.activeHubEpoch;
+				if (unsent)
+					addressTo(nextEpoch, args);
+				RemoteRpcOutcome<T> retry = executeRemoteRpcOnce(nextUrl, nextLeader, nextEpoch, requestId, op, args,
+						responseType);
 				if (retry.businessError() != null) {
 					rethrowRemoteBusinessError(retry.businessError());
 				}
@@ -5552,6 +5835,7 @@ public class TigerTeamClusterService {
 		switch (err.errorType()) {
 		case "IllegalArgumentException" -> throw new IllegalArgumentException(err.message());
 		case "SecurityException" -> throw new SecurityException(err.message());
+		case "GrantUsedException" -> throw new ApprovalStore.GrantUsedException(err.message());
 		case "ProtocolVersionMismatchException" -> throw new ProtocolVersionMismatchException(err.message());
 		default -> throw new IllegalStateException(err.message());
 		}
@@ -5760,6 +6044,27 @@ public class TigerTeamClusterService {
 			store.verifyRpcAgentAuthority(ch, actor, agentToken, false);
 			yield store.forceReleaseLock(ch, str(a.get("lockKey")), actor, str(a.get("reason")));
 		}
+		case "requestApproval", "matchOrCreateActionApproval", "consumeApproval", "resolveApproval" -> {
+			String ch = str(a.get("channel"));
+			// The store checks the token in the same transaction as the change.
+			String agent = rpcRequiredNonOperatorAgent(a.get("agentId"));
+			var approvals = store.approvals();
+			String id = str(a.get("approvalId")), why = str(a.get("reason"));
+			yield switch (op) {
+			case "requestApproval" ->
+				approvals.ask(ch, agent, agentToken, str(a.get("question")), why, intObj(a.get("ttlSeconds")));
+			case "matchOrCreateActionApproval" ->
+				approvals.matchOrCreate(ch, agent, agentToken, str(a.get("action")), why);
+			case "consumeApproval" ->
+				approvals.consume(ch, id, agent, agentToken, str(a.get("fingerprint")), str(a.get("invocationId")));
+			default -> approvals.resolve(ch, id, agent, agentToken, str(a.get("decision")), why,
+					str(a.get("expectedFingerprint")), longObj(a.get("hubEpoch")));
+			};
+		}
+		case "operatorApprovalAction" -> operatorApprovalAction(a);
+		case "getApproval" -> store.approvals().get(str(a.get("channel")), str(a.get("approvalId")));
+		case "listApprovals" -> store.approvals().list(str(a.get("channel")), str(a.get("state")),
+				rpcOptionalNonOperatorAgent(a.get("requesterId")));
 		case "listLocks" -> store.lockListing(str(a.get("channel")), rpcOptionalNonOperatorAgent(a.get("ownerAgentId")),
 				str(a.get("keyPrefix")));
 		default -> throw new IllegalArgumentException(UNKNOWN_RPC_OP_PREFIX + op);

@@ -65,7 +65,8 @@ abstract class ClusterTestNodes {
 	/** Runs before each request that gets through, with "from>to/path". */
 	volatile java.util.function.Consumer<String> sending = request -> {
 	};
-	private String token;
+	/** The reconnect token of "writer", the coordinator. */
+	String token;
 	/** No node works alone unless a test asks for it. */
 	WorkingAlone.Limits limits = new WorkingAlone.Limits(0, 0, 0, 0);
 	@TempDir
@@ -104,6 +105,10 @@ abstract class ClusterTestNodes {
 		final HttpServer server;
 		final String url;
 		volatile Router router;
+		/**
+		 * Runs once instead of the answer to the next cluster operation, after it was carried out.
+		 */
+		final AtomicReference<Runnable> loseReply = new AtomicReference<>();
 		/** Null acts like a version before this one. */
 		Integer support = ClusterMerge.SUPPORT;
 		TigerTeamConfig config;
@@ -200,6 +205,16 @@ abstract class ClusterTestNodes {
 			cluster.setLinkForTest(this::linked);
 			cluster.setReconcileSupportForTest(support);
 			var fresh = Router.router(vertx);
+			fresh.post("/api/cluster/rpc").order(-1).handler(ctx -> {
+				ctx.addHeadersEndHandler(done -> {
+					var lost = loseReply.getAndSet(null);
+					if (lost != null) {
+						lost.run();
+						ctx.request().connection().close();
+					}
+				});
+				ctx.next();
+			});
 			cluster.registerClusterRoutes(fresh);
 			router = fresh;
 			cluster.setTestBoundHttpPortOverride(server.actualPort());
@@ -288,6 +303,9 @@ abstract class ClusterTestNodes {
 		}
 	}
 
+	/** The operator token of the nodes that open from now on. */
+	static volatile Optional<String> operatorToken = Optional.empty();
+
 	static TigerTeamConfig config(Path dir) {
 		var mdns = (TigerTeamConfig.Mdns) Proxy.newProxyInstance(TigerTeamConfig.class.getClassLoader(),
 				new Class<?>[] {TigerTeamConfig.Mdns.class}, (proxy, method, args) -> switch (method.getName()) {
@@ -312,6 +330,10 @@ abstract class ClusterTestNodes {
 				case "offlineMemberStartupGraceSeconds" -> 900;
 				case "lockDefaultTtlSeconds" -> 1800;
 				case "lockOfflineGraceSeconds" -> 30;
+				case "approvalPendingSeconds", "approvalGrantSeconds", "approvalCoordinatorTimeoutSeconds" -> 600;
+				case "approvalDenyCooldownSeconds", "approvalRetentionSeconds" -> 600;
+				case "approvalMaxOpen" -> 8;
+				case "operatorToken" -> operatorToken;
 				case "mdns" -> mdns;
 				default -> {
 					Class<?> type = method.getReturnType();

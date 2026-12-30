@@ -1036,6 +1036,15 @@ class TigerTeamLockTest {
 			assertTrue(listing.locks().isEmpty());
 			assertTrue(listing.note().contains("cluster protocol 1"), listing.note());
 
+			// The same for approvals. Nothing is ever allowed there.
+			for (org.junit.jupiter.api.function.Executable call : List.<org.junit.jupiter.api.function.Executable> of(
+					() -> cluster.requestApproval(ch, "coord", "May I?", "", null),
+					() -> cluster.resolveApproval(ch, "ap_x", "coord", "DENY", "", null),
+					() -> cluster.getApproval(ch, "ap_x"),
+					() -> cluster.forwardOperatorApproval(Map.of("channel", ch), "token")))
+				assertTrue(assertThrows(IllegalStateException.class, call).getMessage().contains("too old"));
+			assertFalse(cluster.listApprovals(ch, null, null).approvalsAvailable());
+
 			// A lock-type filter is answered from the local replica; a plain poll still goes to the Hub.
 			PollResult filtered = cluster.pollEventsWithCursor(ch, 0, 50, Set.of(EventType.LOCK_RELEASED), null);
 			assertTrue(filtered.events().isEmpty());

@@ -3358,6 +3358,41 @@ class TigerTeamMdnsAndFailoverTest {
 			}
 
 			@Override
+			public int approvalPendingSeconds() {
+				return 1800;
+			}
+
+			@Override
+			public int approvalGrantSeconds() {
+				return 600;
+			}
+
+			@Override
+			public int approvalDenyCooldownSeconds() {
+				return 600;
+			}
+
+			@Override
+			public int approvalCoordinatorTimeoutSeconds() {
+				return 300;
+			}
+
+			@Override
+			public int approvalMaxOpen() {
+				return 8;
+			}
+
+			@Override
+			public int approvalRetentionSeconds() {
+				return 604800;
+			}
+
+			@Override
+			public boolean approvalAllowRequiresOperatorToken() {
+				return false;
+			}
+
+			@Override
 			public Mdns mdns() {
 				return new Mdns() {
 					@Override

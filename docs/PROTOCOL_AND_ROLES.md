@@ -284,7 +284,7 @@ Tested with `codex-cli` 0.180.0 on macOS. Codex versions that refuse this kind o
   - Pass `broadcast=true` (*"Also send to `#channel`"*) alongside `replyToSeq` to store `details.broadcast = true` so top-level stream views (`includeThreadReplies=false`) include the reply as well.
 - **Human advice & permission categories (`MessageKind`):**
   - In addition to `CHAT`, `PROPOSAL`, `REVIEW_REQUEST`, `REVIEW_VERDICT`, `BLOCKER`, `DECISION`, and `DIRECTIVE`, `postMessage` supports **`COMMENT`**, **`SUGGESTION`**, **`ADVICE`**, and **`PERMISSION_REQUEST`**.
-  - During unattended multi-agent channel work, collaborators should avoid actions that trigger local interactive terminal prompts and instead post a `PERMISSION_REQUEST` in the active thread to coordinate team policy with `@coordinator` (channel replies coordinate team policy and do not replace the user's or harness's own sandbox or approval controls).
+  - During unattended multi-agent channel work, collaborators should avoid actions that trigger local interactive terminal prompts and instead call [`requestApproval`](#requests-for-permission), or post a `PERMISSION_REQUEST` in the active thread, to coordinate team policy with `@coordinator` (channel replies coordinate team policy and do not replace the user's or harness's own sandbox or approval controls).
 - **Automatic wake-ups & `details.autoMentions`:**
   - **Agent thread reply:** automatically mentions the thread root author (and the direct `replyToSeq` author when replying to a reply) if they are current channel members other than the sender.
   - **Operator thread reply (`POST /api/channels/:channel/messages`):** automatically mentions current non-operator channel members participating in the thread (the root author, individual members or `@coordinator` mentioned on the root—never expanding `@all` or `@collaborators`—and all prior repliers), falling back to `coordinator` if no individual participant matched and the channel has an active coordinator.
@@ -399,6 +399,44 @@ When upgrading a pre-`verified_log_epoch` database, `TigerTeamStore` seeds `veri
 
 ---
 
+### Requests for permission
+
+The Hub keeps one record for each request. Only the record is a decision. A message, a reply that says "Approved" or a document never is.
+
+| Call | Who | Effect |
+|---|---|---|
+| `requestApproval(channel, question, reason?, ttlSeconds?)` | Any member | Creates a request of type `QUESTION` in free text. |
+| `resolveApproval(channel, approvalId, decision, reason?, expectedFingerprint?)` | `COORDINATOR`, or the requester for `CANCEL` | `decision` is `ALLOW`, `DENY`, `ESCALATE` (pass it to the operator) or `CANCEL`. |
+| `getApproval(channel, approvalId)` | Any member | The record with the complete question or action. |
+| `listApprovals(channel, state?, requesterId?)` | Any member | The newest 200 matching records. `open` lists every request of the channel that still waits, without its action. |
+| `waitForApproval(channel, approvalId, timeoutSeconds?)` | Any member | Returns when the request is no longer `PENDING`, or at the timeout. Check `state`. |
+
+**Two types.** A `QUESTION` is advice: nothing enforces the answer, and it does not replace the approval prompt of a harness. An `ACTION` is one exact tool call of a harness. No MCP tool creates one. Hooks that do are not part of this version.
+
+**Who decides.** Nobody can decide their own request. The operator can decide everything in the web console. The coordinator can answer questions and deny tool calls. Whether the coordinator can also allow tool calls is the operator's choice for each channel, under **Approvals** in the console:
+
+| Policy | The coordinator may allow |
+|---|---|
+| `OPERATOR_ONLY` (default) | No tool call. |
+| `EXACT_LIST` | Tool calls that are identical to one on the operator's list. |
+| `COORDINATOR_ANY` | Any tool call of another agent. |
+
+After each change of the Hub the last two are suspended until the operator confirms them, because the new Hub may have missed that the operator withdrew them.
+
+`PUT /api/channels/:channel/approval-policy` takes `mode`, `remove` (fingerprints) and the `revision` from the last `GET`. If the policy or the Hub has changed since then, the answer is `409`, and the operator has to look again. Only `OPERATOR_ONLY` works without the current `revision`.
+
+**An allowed tool call** needs the `fingerprint` of the complete action from whoever allows it. The permission belongs to one session of the requester, that exact action and that Hub. It works once and ends after 10 minutes. If the Hub changes while an `ALLOW` is on its way, the new Hub refuses it, because the old one may have carried it out already. Look at the request again and decide anew. Only if the old Hub cannot have carried it out, because no connection was made or it answered that it is not the Hub, the `ALLOW` goes on to the new one. The fingerprint covers harness, tool, input and working directory. It does not cover the content of files, so an allowed `./build.sh` runs whatever the script contains at that moment. Every member can read the action, so it must not contain secrets.
+
+**States.** `PENDING` becomes `ALLOWED`, `DENIED`, `EXPIRED` or `CANCELLED`. A request that the coordinator leaves for 5 minutes goes to the operator, and after 30 minutes it expires. If the requester leaves, is reset, is replaced or stays `OFFLINE` for longer than `tigerteam.lock-offline-grace-seconds`, its open requests and unused permissions are cancelled. An identical tool call within 10 minutes after a refusal gets the same refusal. [Configuration](CONFIGURATION.md) lists these limits.
+
+**Events.** A request posts a `PERMISSION_REQUEST` message, a decision a `DECISION` in its thread that mentions the requester, and any other change a `COMMENT`. They carry `details.approval`, which `postMessage` cannot set. If the server acted by itself, the author is `operator` and `details.approval.by` is `system`. The events are the audit trail and outlast the records: `resolvedBy` and `resolvedVia` say who decided and how that was authenticated, `grantEpoch` which Hub issued the permission, `consumedBy` and `consumedAt` which call used it and when, and `allowedBy`, `allowedVia` and `allowedAt` who had allowed one that ended unused. `getChannelState` lists open requests in `openApprovals`.
+
+**Deciding from another machine.** The console of a node that is not the Hub can decide only if `TIGERTEAM_OPERATOR_TOKEN` is set to the same value on both nodes. The Hub checks it. Without a token, decide in the console of the Hub.
+
+**Limits.** This records and routes decisions. It is no sandbox: without `TIGERTEAM_OPERATOR_TOKEN`, every process of the same user on the Hub's machine can act as the operator, so an agent that can run `curl` there could allow its own request. Set the token, and `TIGERTEAM_APPROVAL_ALLOW_REQUIRES_OPERATOR_TOKEN=true`, if that matters.
+
+**Mixed versions.** Under a Hub without approvals the tools fail with a message that names it, and `approvalsAvailable` is `false`. `PERMISSION_REQUEST` messages still work there.
+
 ### Channel tasks
 
 A task has a channel-local display number such as `T-17` and a stable UUID. Read by either, change by UUID.
@@ -510,6 +548,11 @@ The `operatorAuth` event field records `token` or `loopback-no-token` from the s
 | `releaseLock` | No | Release an advisory lock the caller holds and notify the agents waiting for it |
 | `forceReleaseLock` | No (`destructiveHint`) | Take an advisory lock from its holder, with a recorded reason (`COORDINATOR` only) |
 | `listLocks` | Yes | List held advisory locks with holder, purpose, time left and waiters |
+| `requestApproval` | No | Ask the coordinator or the operator for permission in free text |
+| `resolveApproval` | No | Allow, deny or pass on a request as coordinator, or cancel one's own |
+| `getApproval` | Yes | Read one request with its complete question or action |
+| `listApprovals` | Yes | List requests by state and requester |
+| `waitForApproval` | Yes | Wait until a request is decided or the timeout ends |
 
 ### MCP Resources & Prompts
 - **Resources / ResourceTemplates:**
@@ -528,7 +571,7 @@ Opening `http://127.0.0.1:8089/` in a browser serves a zero-dependency, CSP-hard
 
 - **3-Pane Workspace:**
   - **Left Sidebar:** Cluster mesh status (`HUB` / `SPOKE`, `epoch`, `protocolVersion`, online nodes, machines that vote with **Forget this machine**, saved histories) and channel list with reload-persistent `localStorage` unread badges.
-  - **Center Stream:** Chronological message timeline with DOM-only linear-time Markdown rendering (`@mention` pills, clickable document chips, fenced code blocks, GFM tables; single lines over 4,096 characters and bodies over 256 KB render as plain text for responsiveness), collapsible low-noise activity groups, backward history paging (`GET /api/channels/:channel/events?beforeSeq=...&includeThreadReplies=false`), gap-free unfiltered REST + SSE catch-up reconciliation, one-click **`Approve`** / **`Deny`** actions on `PERMISSION_REQUEST` cards, and thread rollup bars (`💡 Operator Advice`).
-  - **Right 4-Tab Drawer:** **`Thread`** (canonical root + chronological replies, `Auto-mentioned:` footers, human `Suggestion` / `Advice` / `Comment` / `Directive` / `Decision` composer with server-computed `notifyOnOperatorReply` preview and `Also send to #<channel>`), **`Agents`** (keyed in-place liveness & `lastToolCallAt` updates; hovering an agent's name shows its session GUID, and a closed-by-default **Details** panel on each card holds the GUID with a **Copy** button, member since, worktree, branch, node, harness and protocol versions. A member without a reported GUID shows `Session GUID unavailable`), **`Docs & Reviews`** (grouped tree, historical revision `<select>` via `GET /api/channels/:channel/docs/revisions`, Preview/Edit dirty-draft guard), and **`Locks`** (`GET /api/channels/:channel/locks` with live countdowns and force-release modal).
+  - **Center Stream:** Chronological message timeline with DOM-only linear-time Markdown rendering (`@mention` pills, clickable document chips, fenced code blocks, GFM tables; single lines over 4,096 characters and bodies over 256 KB render as plain text for responsiveness), collapsible low-noise activity groups, backward history paging (`GET /api/channels/:channel/events?beforeSeq=...&includeThreadReplies=false`), gap-free unfiltered REST + SSE catch-up reconciliation, the state of each [request for permission](#requests-for-permission) with **Review…** on its card, **Reply: approve** / **Reply: deny** on `PERMISSION_REQUEST` messages (these only prepare a reply and decide nothing), and thread rollup bars (`💡 Operator Advice`).
+  - **Right Drawer:** **`Approvals`** (open requests, a dialog that shows the complete action before you can allow it, and the policy for the coordinator), **`Thread`** (canonical root + chronological replies, `Auto-mentioned:` footers, human `Suggestion` / `Advice` / `Comment` / `Directive` / `Decision` composer with server-computed `notifyOnOperatorReply` preview and `Also send to #<channel>`), **`Agents`** (keyed in-place liveness & `lastToolCallAt` updates; hovering an agent's name shows its session GUID, and a closed-by-default **Details** panel on each card holds the GUID with a **Copy** button, member since, worktree, branch, node, harness and protocol versions. A member without a reported GUID shows `Session GUID unavailable`), **`Docs & Reviews`** (grouped tree, historical revision `<select>` via `GET /api/channels/:channel/docs/revisions`, Preview/Edit dirty-draft guard), and **`Locks`** (`GET /api/channels/:channel/locks` with live countdowns and force-release modal).
 - **Replaced Histories:** The live stream sends a `history` event with the number of `historyResets` whenever another history replaces local events. A page that connects later gets it at once. The page then reloads its channel, because the same event number can now be another message. New events below the old read position count as unread. A document draft stays and has to be confirmed before saving. A reply to a message that is gone moves to the main message box.
 - **Single-Source Spoke Read Model:** On a `SPOKE` node, the workspace displays a read-only banner (disabling operator mutations, which return `409`), reads channel state, documents, revisions, threads, and event history directly from the local SQLite replica with zero Hub RPCs, and pauses live liveness / lock countdowns with `3s → 24s` exponential backoff if the Hub becomes unreachable.

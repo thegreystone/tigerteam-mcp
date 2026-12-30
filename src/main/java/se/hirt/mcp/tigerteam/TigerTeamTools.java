@@ -1066,6 +1066,113 @@ public class TigerTeamTools {
 		}
 	}
 
+	private static final String APPROVAL_NOTE = " A message or reply is never a decision. Only the record counts.";
+
+	@Tool(description = "Asks for permission in free text and creates a request that the coordinator or the operator can answer. The answer is advice: nothing enforces it, and it does not replace the approval prompt of your harness. Wait with waitForApproval, or continue with other work: you are mentioned when it is decided."
+			+ APPROVAL_NOTE, annotations = @Tool.Annotations(readOnlyHint = false, destructiveHint = false, idempotentHint = false))
+	public String requestApproval(
+		@ToolArg(description = "Channel name")
+		String channel,
+		@ToolArg(description = "What you ask permission for. Complete, and without secrets: every member can read it")
+		String question,
+		@ToolArg(description = "Why you need it, at most 1 KiB", required = false)
+		String reason,
+		@ToolArg(description = "Seconds until the request expires (default 1800, at most 86400)", required = false)
+		Integer ttlSeconds,
+		@ToolArg(description = "Your agentId (optional if bound via joinChannel)", required = false)
+		String agentId, McpConnection connection) {
+		String actor = requireActor(agentId, connection, channel, "requestApproval");
+		try {
+			return toJson(cluster.requestApproval(channel, actor, question, reason, ttlSeconds));
+		} catch (Exception e) {
+			throw failure("requestApproval failed", e);
+		}
+	}
+
+	@Tool(description = "Decides a request. The coordinator can ALLOW or DENY a question. For a tool call of a harness (type ACTION) the coordinator can DENY it or ESCALATE it to the operator, and can ALLOW it only if the operator's policy for the channel permits it. Read the whole action with getApproval first and pass its fingerprint. The requester can only CANCEL its own request."
+			+ APPROVAL_NOTE, annotations = @Tool.Annotations(readOnlyHint = false, destructiveHint = false, idempotentHint = false))
+	public String resolveApproval(
+		@ToolArg(description = "Channel name")
+		String channel,
+		@ToolArg(description = "ID of the request, such as ap_…")
+		String approvalId,
+		@ToolArg(description = "ALLOW, DENY, ESCALATE or CANCEL")
+		String decision,
+		@ToolArg(description = "Reason for the requester, at most 1 KiB", required = false)
+		String reason,
+		@ToolArg(description = "Required to ALLOW an ACTION: the fingerprint from getApproval", required = false)
+		String expectedFingerprint,
+		@ToolArg(description = "Your agentId (optional if bound via joinChannel)", required = false)
+		String agentId, McpConnection connection) {
+		String actor = requireActor(agentId, connection, channel, "resolveApproval");
+		try {
+			return toJson(cluster.resolveApproval(channel, approvalId, actor, decision, reason, expectedFingerprint));
+		} catch (Exception e) {
+			throw failure("resolveApproval failed", e);
+		}
+	}
+
+	@Tool(description = "Reads one request with its state and the complete question or action.", annotations = @Tool.Annotations(readOnlyHint = true, destructiveHint = false, idempotentHint = true))
+	public String getApproval(
+		@ToolArg(description = "Channel name")
+		String channel,
+		@ToolArg(description = "ID of the request, such as ap_…")
+		String approvalId,
+		@ToolArg(description = "Your agentId (optional if bound via joinChannel)", required = false)
+		String agentId, McpConnection connection) {
+		requireActor(agentId, connection, channel, "getApproval");
+		try {
+			return toJson(cluster.getApproval(channel, approvalId));
+		} catch (Exception e) {
+			throw failure("getApproval failed", e);
+		}
+	}
+
+	@Tool(description = "Lists the newest requests of a channel, at most 200. 'approvalsAvailable: false' means that the active Hub is too old to have approvals, which is different from an empty list.", annotations = @Tool.Annotations(readOnlyHint = true, destructiveHint = false, idempotentHint = true))
+	public String listApprovals(
+		@ToolArg(description = "Channel name")
+		String channel,
+		@ToolArg(description = "Only this state: PENDING, ALLOWED, DENIED, EXPIRED or CANCELLED", required = false)
+		String state,
+		@ToolArg(description = "Only requests of this agent", required = false)
+		String requesterId,
+		@ToolArg(description = "Your agentId (optional if bound via joinChannel)", required = false)
+		String agentId, McpConnection connection) {
+		requireActor(agentId, connection, channel, "listApprovals");
+		try {
+			return toJson(cluster.listApprovals(channel, state, requesterId));
+		} catch (Exception e) {
+			throw failure("listApprovals failed", e);
+		}
+	}
+
+	@Tool(description = "Waits until a request is no longer PENDING, or until the timeout. Returns the record as it is then, so check its state.", annotations = @Tool.Annotations(readOnlyHint = true, destructiveHint = false, idempotentHint = true))
+	public Uni<ToolResponse> waitForApproval(
+		@ToolArg(description = "Channel name")
+		String channel,
+		@ToolArg(description = "ID of the request, such as ap_…")
+		String approvalId,
+		@ToolArg(description = "Maximum seconds to wait (default 30, limited by the server)", required = false)
+		Integer timeoutSeconds,
+		@ToolArg(description = "Your agentId (optional if bound via joinChannel)", required = false)
+		String agentId, McpConnection connection) {
+		requireActor(agentId, connection, channel, "waitForApproval");
+		int seconds = Math.max(0, Math.min(timeoutSeconds == null ? 30 : timeoutSeconds, eventHub.maxWaitSeconds()));
+		return Uni.createFrom().item(() -> {
+			try {
+				var record = cluster.getApproval(channel, approvalId);
+				return ToolResponse.success(toJson(cluster.awaitDecision(channel, record,
+						System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(seconds))));
+			} catch (InterruptedException e) {
+				Thread.currentThread().interrupt();
+				throw failure("waitForApproval failed", e);
+			} catch (Exception e) {
+				throw failure("waitForApproval failed", e);
+			}
+			// It blocks for a long time and does almost nothing meanwhile.
+		}).runSubscriptionOn(command -> Thread.startVirtualThread(command));
+	}
+
 	private record EventAudience(String target, TigerTeamEventHub.Activity activity) {
 	}
 

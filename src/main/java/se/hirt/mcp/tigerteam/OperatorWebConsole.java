@@ -329,6 +329,37 @@ public class OperatorWebConsole {
 			});
 		});
 
+		router.get("/api/channels/:channel/approvals").handler(ctx -> {
+			if (!authorizeOperator(ctx, false))
+				return;
+			runBlocking(ctx, () -> writeJson(ctx, 200, cluster.listApprovals(ctx.pathParam("channel"),
+					ctx.request().getParam("state"), ctx.request().getParam("requesterId"))));
+		});
+
+		router.get("/api/channels/:channel/approvals/:approvalId").handler(ctx -> {
+			if (!authorizeOperator(ctx, false))
+				return;
+			runBlocking(ctx, () -> writeJson(ctx, 200,
+					cluster.getApproval(ctx.pathParam("channel"), ctx.pathParam("approvalId"))));
+		});
+
+		router.post("/api/channels/:channel/approvals/:approvalId/resolve").handler(bodyHandler)
+				.handler(ctx -> approvalRoute(ctx, "resolve",
+						List.of("decision", "reason", "expectedFingerprint", "addToCoordinatorList")));
+
+		router.get("/api/channels/:channel/approval-policy").handler(ctx -> {
+			if (!authorizeOperator(ctx, false))
+				return;
+			runBlocking(ctx,
+					() -> writeJson(ctx, 200,
+							Map.of("policy", cluster.approvalPolicy(ctx.pathParam("channel")), "canDecide",
+									cluster.mode() == ClusterMode.HUB
+											|| config.operatorToken().filter(t -> !t.isBlank()).isPresent())));
+		});
+
+		router.put("/api/channels/:channel/approval-policy").handler(bodyHandler)
+				.handler(ctx -> approvalRoute(ctx, "policy", List.of("mode", "remove", "revision")));
+
 		router.get("/api/channels/:channel/docs").handler(ctx -> {
 			if (!authorizeOperator(ctx, false)) {
 				return;
@@ -669,6 +700,36 @@ public class OperatorWebConsole {
 		} catch (Exception e) {
 			return false;
 		}
+	}
+
+	/**
+	 * A decision or policy change. Another node than the Hub sends it on, but only with the
+	 * operator token, because the Hub cannot see who sits at this machine.
+	 */
+	private void approvalRoute(RoutingContext ctx, String action, List<String> fields) {
+		if (!authorizeOperator(ctx, true))
+			return;
+		runBlocking(ctx, () -> {
+			var body = parseBody(ctx);
+			Map<String, Object> args = new LinkedHashMap<>();
+			args.put("action", action);
+			args.put("channel", ctx.pathParam("channel"));
+			if (ctx.pathParam("approvalId") != null)
+				args.put("approvalId", ctx.pathParam("approvalId"));
+			for (String key : fields)
+				if (body.containsKey(key))
+					args.put(key, body.get(key));
+			// authorizeOperator has compared the token of the request with this one.
+			String token = config.operatorToken().map(String::trim).orElse("");
+			if (cluster.mode() == ClusterMode.HUB) {
+				writeJson(ctx, 200,
+						cluster.operatorApproval(args, token.isEmpty() ? "console-loopback" : "console-token"));
+				return;
+			}
+			if (token.isEmpty())
+				requireLocalHubForOperatorWrite();
+			writeJson(ctx, 200, cluster.forwardOperatorApproval(args, token));
+		});
 	}
 
 	private void taskRoute(RoutingContext ctx, String op, boolean mutation) {

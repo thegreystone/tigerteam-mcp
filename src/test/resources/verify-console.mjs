@@ -3009,4 +3009,124 @@ console.log('[PASS] TT-8c2: machines, last contact, confirmed forgetting');
   console.log('[PASS] A replaced history reloads the page state, keeps drafts and lowers read positions');
 }
 
+// Approvals: the record at the Hub decides, and the operator sees all of it first.
+{
+  const approval = (id, over = {}) => ({ approvalId: id, requesterId: 'claude', type: 'ACTION', tool: 'Bash', tier: 'OPERATOR',
+    state: 'PENDING', expiresAt: '2026-12-29T12:10:00Z', harness: 'claude-code', cwd: '/w', fingerprint: 'f'.repeat(64), reason: '',
+    action: '{"cwd":"/w","harness":"claude-code","input":{"command":"ls <img src=x>\u202e"},"tool":"Bash"}', ...over });
+  const event = (seq, id, kind, state, extra = {}, more = {}) => msgEv(seq, seq, 'a', kind === 'PERMISSION_REQUEST' ? 'claude' : 'operator', kind,
+    'text', { approval: { approvalId: id, requesterId: 'claude', type: 'ACTION', tier: 'OPERATOR', tool: 'Bash', state, ...more }, ...extra });
+  let open = [approval('ap_1')], record = approval('ap_1'), canDecide = true, note = '';
+  let policy = { channel: 'a', mode: 'COORDINATOR_ANY', effectiveMode: 'OPERATOR_ONLY', suspended: true, revision: 'r1', exact: [{ fingerprint: 'e'.repeat(64), tool: 'Edit' }] };
+  let answer = () => jsonResp(200, {});
+  const sent = [];
+  const h = createHarness(async (url, init) => {
+    if (init && (init.method === 'POST' || init.method === 'PUT')) {
+      sent.push([init.method, url, JSON.parse(init.body)]);
+      return answer();
+    }
+    if (url.includes('/approvals?state=PENDING')) return jsonResp(200, { approvals: open.slice(-200).reverse(), open, approvalsAvailable: !note, note, serverTime: '2026-12-29T12:00:00Z' });
+    if (url.includes('/approvals/')) return record.then ? record : jsonResp(200, record);
+    if (url.endsWith('/approval-policy')) return jsonResp(200, { policy, canDecide });
+    if (url.endsWith('/threads')) return jsonResp(200, { threads: [] });
+    if (url.includes('/api/channels/a?')) return jsonResp(200, { ...snapshotBody('a', [event(5, 'ap_1', 'PERMISSION_REQUEST', 'PENDING'),
+      msgEv(6, 6, 'a', 'gemini', 'PERMISSION_REQUEST', 'May I push?')]), members: [{ agentId: 'claude', role: 'COLLABORATOR' }, { agentId: 'gemini', role: 'COORDINATOR' }] });
+    if (url.includes('/api/channels/b?')) return jsonResp(200, snapshotBody('b', []));
+    return jsonResp(200, { agents: [], channels: [] });
+  });
+  const el = id => h.elementsById.get(id);
+  const labels = id => el(id).querySelectorAll('button').map(b => b.textContent);
+  h.api.bindUiEvents();
+  await h.api.selectChannel('a', true);
+  await h.api.refreshApprovals();
+  assert.equal(el('tabBtnApprovals').textContent, 'Approvals (1)');
+  assert.match(el('approvalList').textContent, /^claudeReview…Tool call: Bash · waits for the operator · (10|9) min left$/);
+  const timeline = labels('timelineItems');
+  assert.ok(timeline.includes('Review…') && timeline.includes('Reply: approve') && timeline.includes('Reply: deny'));
+  assert.ok(!timeline.includes('Approve') && !timeline.includes('Deny'));
+  const badges = el('memberList').querySelectorAll('span').filter(s => s.textContent === 'Awaiting approval').map(s => s.style.display);
+  assert.deepEqual(badges, ['inline-block', 'none']);
+
+  // The page counts all open requests, not only the 200 newest records.
+  open = [approval('ap_1'), ...Array.from({ length: 230 }, (_, i) => approval('ap_x' + i, { requesterId: 'other' }))];
+  await h.api.refreshApprovals();
+  assert.equal(el('tabBtnApprovals').textContent, 'Approvals (231)');
+  assert.ok(labels('timelineItems').includes('Review…'), 'the oldest request is still open');
+  open = [approval('ap_1')];
+  await h.api.refreshApprovals();
+
+  // Nothing can be allowed before the complete record is here.
+  const loading = deferred();
+  record = loading.promise;
+  const reviewing = h.api.reviewApproval('ap_1');
+  assert.ok(el('approvalAllowBtn').disabled && el('approvalDenyBtn').disabled);
+  await h.api.decideApproval('ALLOW');
+  assert.deepEqual(sent, []);
+  loading.resolve(jsonResp(200, approval('ap_1')));
+  await reviewing;
+  const shown = el('approvalAction').textContent;
+  assert.ok(shown.includes('ls <img src=x>') && shown.includes('\\u202e') && !shown.includes('\u202e'), shown);
+  assert.ok(el('approvalFingerprint').textContent.includes('f'.repeat(64)));
+  assert.equal(el('approvalAllowBtn').disabled, false);
+  answer = () => jsonResp(400, { error: 'The request is already DENIED' });
+  await h.api.decideApproval('ALLOW');
+  assert.equal(el('approvalErr').textContent, 'The request is already DENIED');
+  assert.equal(el('approvalDialog').open, true);
+  answer = () => jsonResp(200, {});
+  open = [];
+  await h.api.decideApproval('ALLOW');
+  assert.deepEqual(sent.at(-1), ['POST', '/api/channels/a/approvals/ap_1/resolve',
+    { decision: 'ALLOW', reason: '', expectedFingerprint: 'f'.repeat(64), addToCoordinatorList: false }]);
+  assert.equal(el('approvalDialog').open, false);
+  h.api.handleLiveEvent(event(7, 'ap_1', 'DECISION', 'ALLOWED', { threadSeq: 5, broadcast: true }));
+  assert.match(el('timelineItems').textContent, /ShowALLOWED/);
+
+  // A number that JavaScript would round appears only as it is in the record.
+  record = approval('ap_1', { state: 'EXPIRED', action: '{"cwd":"/w","harness":"x","input":{"n":12345678901234567890},"tool":"t"}' });
+  await h.api.reviewApproval('ap_1');
+  assert.equal(el('approvalAction').textContent, record.action);
+  assert.ok(el('approvalAllowBtn').disabled, 'a closed request cannot be decided');
+
+  // The server's own notices are no advice.
+  h.api.handleLiveEvent(event(8, 'ap_1', 'COMMENT', 'EXPIRED', { threadSeq: 6 }, { by: 'system' }));
+  assert.equal(h.api.getState().threadsByRootSeq.get(6).hasOperatorAdvice, false);
+
+  assert.equal(el('policySaveBtn').textContent, 'Confirm');
+  assert.match(el('policySuspended').textContent, /only the operator allows/);
+  assert.equal(el('policyMode').value, 'COORDINATOR_ANY');
+  el('policySaveBtn').click();
+  await flushMicrotasks(20);
+  assert.deepEqual(sent.at(-1), ['PUT', '/api/channels/a/approval-policy', { mode: 'COORDINATOR_ANY', remove: [], revision: 'r1' }]);
+  const before = sent.length;
+  el('policyExact').querySelectorAll('button')[0].click();
+  await flushMicrotasks(10);
+  assert.equal(sent.length, before, 'removing from a suspended policy asks first');
+  el('confirmDialogCancelBtn').click();
+  await flushMicrotasks(10);
+  assert.equal(sent.length, before);
+  // The change names the policy that was on the screen, also if another one arrives during the question.
+  el('policyExact').querySelectorAll('button')[0].click();
+  await flushMicrotasks(10);
+  policy = { ...policy, revision: 'r2' };
+  await h.api.refreshApprovals();
+  el('confirmDialogOkBtn').click();
+  await flushMicrotasks(20);
+  assert.deepEqual(sent.at(-1)[2], { mode: 'COORDINATOR_ANY', remove: ['e'.repeat(64)], revision: 'r1' });
+
+  // On a Spoke without the token, and under an old Hub, the page can only show.
+  canDecide = false;
+  record = approval('ap_1');
+  await h.api.refreshApprovals();
+  assert.match(el('approvalsNote').textContent, /TIGERTEAM_OPERATOR_TOKEN/);
+  await h.api.reviewApproval('ap_1');
+  assert.ok(el('approvalAllowBtn').disabled && el('policySaveBtn').disabled);
+  canDecide = true;
+  note = 'The active Hub is too old';
+  await h.api.refreshApprovals();
+  assert.equal(el('approvalsNote').textContent, note);
+  assert.ok(el('policySaveBtn').disabled);
+  await h.api.selectChannel('b', true);
+  assert.equal(el('approvalDialog').open, false, 'another channel closes the dialog');
+}
+console.log('[PASS] TT-7a approvals: full record before a decision, exact fingerprint, hidden characters, policy, read-only nodes');
 console.log('ALL CONSOLE VERIFICATION SUITES PASSED!');

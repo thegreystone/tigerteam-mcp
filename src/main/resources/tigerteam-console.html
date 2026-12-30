@@ -217,6 +217,9 @@
   textarea.doc { min-height: 240px; flex: 1; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 12px; resize: vertical; }
 
   dialog { background: var(--panel); color: var(--fg); border: 1px solid var(--border); border-radius: 10px; padding: 16px; width: min(440px, 92vw); box-shadow: 0 12px 36px rgba(0, 0, 0, 0.65); }
+  #approvalDialog { width: min(760px, 92vw); }
+  .check-line:not([hidden]) { display: flex; align-items: center; gap: 8px; }
+  .check-line input { width: auto; margin: 0; }
   dialog::backdrop { background: rgba(0, 0, 0, 0.62); }
   .dialog-body { display: flex; flex-direction: column; gap: 10px; }
   .dialog-title { font-size: 15px; font-weight: 700; margin: 0; }
@@ -336,6 +339,7 @@
         <button type="button" id="tabBtnAgents" class="drawer-tab active" data-tab="agents">Agents (0/0)</button>
         <button type="button" id="tabBtnDocs" class="drawer-tab" data-tab="docs">Docs (0)</button>
         <button type="button" id="tabBtnLocks" class="drawer-tab" data-tab="locks">Locks (0)</button>
+        <button type="button" id="tabBtnApprovals" class="drawer-tab" data-tab="approvals">Approvals (0)</button>
         <button type="button" id="tabBtnTask" class="drawer-tab" data-tab="task">Task</button>
       </div>
       <button id="toggleDrawerBtn" class="ghost" type="button" title="Collapse or expand drawer">&#10095;</button>
@@ -547,6 +551,27 @@
           <div id="lockList" style="display:flex;flex-direction:column;gap:8px"></div>
         </div>
       </div>
+
+      <div id="paneApprovals" class="drawer-pane">
+        <div class="drawer-scroll">
+          <div id="approvalsNote" class="banner" role="status"></div>
+          <div id="approvalList" style="display:flex;flex-direction:column;gap:8px"></div>
+          <div class="card" style="margin-top:12px">
+            <strong>Tool calls the coordinator may allow</strong>
+            <div id="policySuspended" class="banner" role="status"></div>
+            <div class="row" style="margin-top:6px">
+              <select id="policyMode" aria-label="Tool calls the coordinator may allow">
+                <option value="OPERATOR_ONLY">None. Only the operator allows</option>
+                <option value="EXACT_LIST">Only the exact calls listed here</option>
+                <option value="COORDINATOR_ANY">Any call of another agent</option>
+              </select>
+              <button id="policySaveBtn" type="button">Save</button>
+            </div>
+            <div id="policyExact"></div>
+            <div id="policyErr" class="inline-err" role="alert"></div>
+          </div>
+        </div>
+      </div>
     </section>
   </div>
 </div>
@@ -599,6 +624,26 @@
     <div class="row" style="justify-content:flex-end">
       <button id="confirmDialogCancelBtn" type="button">Cancel</button>
       <button id="confirmDialogOkBtn" class="primary" type="button">Discard &amp; Continue</button>
+    </div>
+  </div>
+</dialog>
+
+<dialog id="approvalDialog" aria-labelledby="approvalTitle">
+  <div class="dialog-body">
+    <h3 id="approvalTitle" class="dialog-title">Request</h3>
+    <div id="approvalMeta" class="muted"></div>
+    <pre id="approvalAction" tabindex="0" aria-label="Complete request" style="max-height:45vh;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere"></pre>
+    <div id="approvalFingerprint" class="muted" style="overflow-wrap:anywhere"></div>
+    <div>
+      <label class="field-label" for="approvalReason">Reason for the agent (optional)</label>
+      <textarea id="approvalReason" rows="2" maxlength="1000"></textarea>
+    </div>
+    <label id="approvalAddLine" class="check-line"><input id="approvalAdd" type="checkbox"> The coordinator may allow this exact call from now on</label>
+    <div id="approvalErr" class="inline-err" role="alert"></div>
+    <div class="row" style="justify-content:flex-end">
+      <button id="approvalCloseBtn" type="button">Close</button>
+      <button id="approvalDenyBtn" class="danger-btn" type="button">Deny</button>
+      <button id="approvalAllowBtn" class="primary" type="button">Allow once</button>
     </div>
   </div>
 </dialog>
@@ -1743,7 +1788,7 @@
       entry.liveReplySeqsAfterServer.add(ev.seq);
     }
     if (ev.actorId) entry.participants.add(ev.actorId);
-    if (ev.actorId === 'operator') {
+    if (ev.actorId === 'operator' && !(approvalOf(ev) && approvalOf(ev).by === 'system')) {
       entry.hasOperatorAdvice = true;
     }
     if (ev.seq >= entry.lastReplySeq) {
@@ -2133,6 +2178,7 @@
     setBannerText('locksNoteBanner', null);
     reconcileMemberCardsDom();
     reconcileLockCardsDom([]);
+    resetApprovals();
     updateTabCounters(0);
     renderChannelList();
     renderOpenThreadDrawer();
@@ -2254,6 +2300,7 @@
     reconcileMemberCardsDom();
     renderDocsTreeAndSyncDraft(switchingChannel);
     updateTabCounters();
+    queueApprovals();
   }
 
   // ── SSE Connection & Live Event Dispatch ──
@@ -2278,6 +2325,7 @@
       refreshChannelDocsQuietly();
       refreshThreadsSummaryQuietly(selGen);
       if (activeDrawerTab === 'locks') triggerImmediateLocksRefresh();
+      queueApprovals();
       if (openThreadSeq !== null) {
         refreshOpenThreadIncremental(selGen, openThreadSeq);
       }
@@ -2328,6 +2376,8 @@
           updateJumpPill();
         }
       }
+
+      if (approvalOf(ev) || (ev.details && ev.details.approvalPolicy)) queueApprovals();
 
       // Targeted side-effects
       if (ev.type === 'DOCUMENT_CREATED' || ev.type === 'DOCUMENT_UPDATED'
@@ -2625,14 +2675,16 @@
     const spoke = isSpokeMode();
     const canMutateCh = canMutateActiveChannel();
 
-    if (rawKind === 'PERMISSION_REQUEST') {
-      const approveBtn = makeEl('button', 'primary', 'Approve');
+    if (rawKind === 'PERMISSION_REQUEST' && approvalOf(ev)) {
+      main.appendChild(approvalCardStatus(approvalOf(ev)));
+    } else if (rawKind === 'PERMISSION_REQUEST') {
+      const approveBtn = makeEl('button', 'primary', 'Reply: approve');
       approveBtn.type = 'button';
       approveBtn.disabled = !canMutateCh;
       if (spoke) approveBtn.title = SPOKE_READONLY_TOOLTIP;
       approveBtn.addEventListener('click', () => clickPermissionAction(ev, true));
 
-      const denyBtn = makeEl('button', 'danger-btn', 'Deny');
+      const denyBtn = makeEl('button', 'danger-btn', 'Reply: deny');
       denyBtn.type = 'button';
       denyBtn.disabled = !canMutateCh;
       if (spoke) denyBtn.title = SPOKE_READONLY_TOOLTIP;
@@ -3527,6 +3579,7 @@
         list.appendChild(refs.root);
       }
 
+      refs.approvalBadge.style.display = openApprovals.some(a => a.requesterId === agentId) ? 'inline-block' : 'none';
       const role = base.role === 'COORDINATOR' ? 'COORDINATOR' : 'COLLABORATOR';
       if (refs.roleBadge.textContent !== role) {
         refs.roleBadge.textContent = role;
@@ -3687,7 +3740,9 @@
     const presenceBadge = makeEl('span', 'badge ONLINE', 'ONLINE');
     const listeningBadge = makeEl('span', 'badge ONLINE', 'Listening');
     listeningBadge.style.display = 'none';
-    left.append(nameEl, roleBadge, presenceBadge, listeningBadge);
+    const approvalBadge = makeEl('span', 'badge kind-PERMISSION_REQUEST', 'Awaiting approval');
+    approvalBadge.style.display = 'none';
+    left.append(nameEl, roleBadge, presenceBadge, listeningBadge, approvalBadge);
 
     const actions = makeEl('div', 'row-wrap');
     const mentionBtn = makeEl('button', 'ghost', '@');
@@ -3738,7 +3793,7 @@
 
     const workLine=makeEl('div','member-task');
     root.append(top, metaLine, statusLine, activityLine, filesLine, workLine, detailsEl);
-    return { workLine, root, nameEl, roleBadge, presenceBadge, listeningBadge, metaLine, statusLine, activityLine, filesLine,
+    return { workLine, root, nameEl, roleBadge, presenceBadge, listeningBadge, approvalBadge, metaLine, statusLine, activityLine, filesLine,
       resetBtn, makeCoordBtn, removeBtn, removing: false, detailsEl, guidText, guidCopyBtn, detailCells, guid: '', copyAttempt: 0, copyTimer: null };
   }
 
@@ -4291,6 +4346,259 @@
     } finally {
       docSaveInFlight = false;
       updateDraftControls();
+    }
+  }
+
+  // ── Approvals: the Hub's records decide. A reply never does ──
+
+  let openApprovals = [];
+  let approvalPolicy = null;
+  let approvalsAnchorMs = 0;
+  let canDecideApprovals = false;
+  let approvalsLoadSeq = 0;
+  let approvalTimer = null;
+  let reviewing = null;
+
+  function approvalOf(ev) {
+    const a = ev && ev.details && ev.details.approval;
+    return a && typeof a.approvalId === 'string' ? a : null;
+  }
+
+  function approvalUrl(channel, rest) {
+    return '/api/channels/' + encodeURIComponent(channel) + rest;
+  }
+
+  function resetApprovals() {
+    approvalsLoadSeq++;
+    openApprovals = [];
+    approvalPolicy = null;
+    canDecideApprovals = false;
+    closeApproval();
+    setBannerText('approvalsNote', null);
+    showInlineError('policyErr', null);
+    drawApprovals();
+  }
+
+  // Each change posts an event, so no poll is needed. Several events can arrive together.
+  function queueApprovals() {
+    if (approvalTimer !== null) return;
+    approvalTimer = setTimeout(() => { approvalTimer = null; refreshApprovals(); }, 100);
+  }
+
+  async function refreshApprovals() {
+    const channel = currentChannel, seq = ++approvalsLoadSeq;
+    if (!channel || !snapshotLoaded) return;
+    try {
+      const [listing, answer] = await Promise.all([
+        api(approvalUrl(channel, '/approvals?state=PENDING')), api(approvalUrl(channel, '/approval-policy'))]);
+      if (seq !== approvalsLoadSeq || channel !== currentChannel) return;
+      openApprovals = Array.isArray(listing.open) ? listing.open : [];
+      approvalsAnchorMs = Date.now() - (Date.parse(listing.serverTime || '') || Date.now());
+      approvalPolicy = answer.policy || null;
+      canDecideApprovals = answer.canDecide === true && listing.approvalsAvailable === true;
+      setBannerText('approvalsNote', listing.note || (listing.approvalsAvailable && !canDecideApprovals
+        ? 'Decide on the console of the Hub, or set TIGERTEAM_OPERATOR_TOKEN on both nodes to decide here.' : null));
+    } catch (err) {
+      if (seq !== approvalsLoadSeq || channel !== currentChannel) return;
+      canDecideApprovals = false;
+      setBannerText('approvalsNote', 'Unable to read the approvals: ' + err.message);
+    }
+    drawApprovals();
+    renderTimeline(true);
+    if (openThreadSeq !== null) renderOpenThreadDrawer();
+  }
+
+  function approvalTimeLeft(expiresAt) {
+    const s = Math.max(0, Math.floor((Date.parse(expiresAt) - (Date.now() - approvalsAnchorMs)) / 1000));
+    return s >= 60 ? Math.floor(s / 60) + ' min left' : s + ' s left';
+  }
+
+  function approvalLine(a) {
+    return (a.type === 'ACTION' ? 'Tool call: ' + a.tool : 'Question') + ' · waits for the '
+      + (a.tier === 'COORDINATOR' ? 'coordinator' : 'operator') + ' · ' + approvalTimeLeft(a.expiresAt);
+  }
+
+  function reviewButton(id) {
+    const button = makeEl('button', 'primary', 'Review…');
+    button.type = 'button';
+    button.addEventListener('click', () => reviewApproval(id));
+    return button;
+  }
+
+  function drawApprovals() {
+    byId('tabBtnApprovals').textContent = 'Approvals (' + openApprovals.length + ')';
+    const list = byId('approvalList');
+    const key = JSON.stringify(openApprovals.map(a => [a.approvalId, a.tier]));
+    if (list.__key !== key) {
+      list.__key = key;
+      list.replaceChildren(...openApprovals.map(a => {
+        const card = makeEl('div', 'card'), top = makeEl('div', 'row');
+        const line = makeEl('div', 'muted', approvalLine(a));
+        line.dataset.approval = a.approvalId;
+        top.append(makeEl('strong', null, a.requesterId), reviewButton(a.approvalId));
+        card.append(top, line);
+        return card;
+      }));
+      if (!openApprovals.length) list.appendChild(makeEl('div', 'muted', 'Nobody waits for a decision.'));
+    }
+    drawPolicy();
+    reconcileMemberCardsDom();
+  }
+
+  function drawPolicy() {
+    const p = approvalPolicy, select = byId('policyMode');
+    select.disabled = byId('policySaveBtn').disabled = !p || !canDecideApprovals;
+    setBannerText('policySuspended', p && p.suspended
+      ? 'Suspended after a change of the Hub. Until you confirm it, only the operator allows tool calls.' : null);
+    byId('policySaveBtn').textContent = p && p.suspended ? 'Confirm' : 'Save';
+    const key = JSON.stringify([p, canDecideApprovals]);
+    if (select.__key === key) return;
+    select.__key = key;
+    select.value = p ? p.mode : 'OPERATOR_ONLY';
+    byId('policyExact').replaceChildren(...((p && p.exact) || []).map(e => {
+      const row = makeEl('div', 'row'), button = makeEl('button', 'ghost', 'Remove');
+      button.type = 'button';
+      button.disabled = !canDecideApprovals;
+      button.addEventListener('click', () => savePolicy(p.mode, [e.fingerprint]));
+      const text = makeEl('span', 'muted', e.tool + ' · ' + e.fingerprint.slice(0, 16) + '…');
+      text.title = e.fingerprint;
+      row.append(text, button);
+      return row;
+    }));
+  }
+
+  async function savePolicy(mode, remove) {
+    const channel = currentChannel;
+    if (!canDecideApprovals) return;
+    // The policy as it is on the screen now. The Hub refuses to extend another one.
+    const revision = approvalPolicy.revision;
+    showInlineError('policyErr', null);
+    // Removing an entry of a suspended policy must not switch the policy on again unasked.
+    if (remove.length && approvalPolicy.suspended && !await requestConfirmModal('Confirm the policy too?',
+      'Removing the entry also confirms the policy, so the coordinator may allow tool calls again.', 'Remove and confirm')) return;
+    try {
+      await api(approvalUrl(channel, '/approval-policy'), { method: 'PUT', body: JSON.stringify({ mode, remove, revision }) });
+    } catch (err) {
+      if (channel === currentChannel) showInlineError('policyErr', err.message);
+    }
+    if (channel === currentChannel) await refreshApprovals();
+  }
+
+  function closeApproval() {
+    reviewing = null;
+    const dialog = byId('approvalDialog');
+    if (dialog && dialog.open) dialog.close();
+  }
+
+  // Shows the complete record. Allowing sends the fingerprint of exactly what is shown here.
+  async function reviewApproval(id) {
+    const mine = reviewing = { id, channel: currentChannel, record: null, busy: false };
+    byId('approvalTitle').textContent = 'Request';
+    byId('approvalMeta').textContent = 'Loading…';
+    byId('approvalAction').textContent = '';
+    byId('approvalFingerprint').textContent = '';
+    byId('approvalReason').value = '';
+    byId('approvalAdd').checked = false;
+    showInlineError('approvalErr', null);
+    drawApprovalButtons();
+    if (!byId('approvalDialog').open) byId('approvalDialog').showModal();
+    try {
+      const record = await api(approvalUrl(mine.channel, '/approvals/' + encodeURIComponent(id)));
+      if (reviewing !== mine) return;
+      mine.record = record;
+    } catch (err) {
+      if (reviewing !== mine) return;
+      byId('approvalMeta').textContent = '';
+      showInlineError('approvalErr', err.message);
+      return;
+    }
+    const r = mine.record, action = r.type === 'ACTION';
+    byId('approvalTitle').textContent = action ? r.requesterId + ' wants to use ' + r.tool : r.requesterId + ' asks';
+    byId('approvalMeta').textContent = (action ? r.harness + ' in ' + r.cwd + ' · ' : 'Nothing enforces the answer · ')
+      + r.state + (r.reason ? ' · The agent says: ' + r.reason : '');
+    byId('approvalAction').textContent = visible(action ? readableAction(r.action) : r.action);
+    byId('approvalFingerprint').textContent = action ? 'Fingerprint: ' + r.fingerprint : '';
+    drawApprovalButtons();
+  }
+
+  // Characters that cannot be seen, or that turn the direction of the text, would hide what runs.
+  function visible(text) {
+    return text.replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u00ad\u061c\u180e\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff]/g,
+      c => '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0'));
+  }
+
+  // The indented form only appears if it says the same. JavaScript rounds large numbers, for example.
+  function readableAction(json) {
+    try {
+      const action = JSON.parse(json);
+      if (JSON.stringify(action) === json) return JSON.stringify(action.input, null, 2) + '\n\nExact record:\n' + json;
+    } catch (_e) {
+      // Then only the record itself is shown.
+    }
+    return json;
+  }
+
+  function drawApprovalButtons() {
+    const r = reviewing && reviewing.record;
+    const ready = Boolean(r && r.state === 'PENDING' && canDecideApprovals && !reviewing.busy);
+    byId('approvalAllowBtn').disabled = byId('approvalDenyBtn').disabled = !ready;
+    byId('approvalAllowBtn').textContent = r && r.type === 'QUESTION' ? 'Allow' : 'Allow once';
+    byId('approvalAddLine').hidden = !(r && r.type === 'ACTION');
+  }
+
+  async function decideApproval(decision) {
+    const mine = reviewing;
+    if (!mine || !mine.record || mine.busy) return;
+    mine.busy = true;
+    drawApprovalButtons();
+    showInlineError('approvalErr', null);
+    const body = { decision, reason: byId('approvalReason').value.trim() };
+    if (decision === 'ALLOW' && mine.record.type === 'ACTION') {
+      body.expectedFingerprint = mine.record.fingerprint;
+      body.addToCoordinatorList = byId('approvalAdd').checked;
+    }
+    try {
+      await api(approvalUrl(mine.channel, '/approvals/' + encodeURIComponent(mine.id) + '/resolve'),
+        { method: 'POST', body: JSON.stringify(body) });
+      if (reviewing === mine) closeApproval();
+    } catch (err) {
+      mine.busy = false;
+      if (reviewing === mine) {
+        showInlineError('approvalErr', err.message);
+        drawApprovalButtons();
+      }
+    }
+    if (mine.channel === currentChannel) await refreshApprovals();
+  }
+
+  // A closed request shows the state that its newest event on this page reports.
+  function approvalCardStatus(a) {
+    const open = openApprovals.find(o => o.approvalId === a.approvalId);
+    const box = makeEl('div', 'msg-actions');
+    if (open) {
+      const line = makeEl('span', 'muted', approvalLine(open));
+      line.dataset.approval = open.approvalId;
+      box.append(reviewButton(open.approvalId), line);
+      return box;
+    }
+    let newest = null;
+    for (const ev of eventsBySeq.values()) {
+      const other = approvalOf(ev);
+      if (other && other.approvalId === a.approvalId && (!newest || ev.seq > newest.seq)) newest = ev;
+    }
+    const state = newest ? approvalOf(newest).state : a.state;
+    const button = makeEl('button', 'ghost', 'Show');
+    button.type = 'button';
+    button.addEventListener('click', () => reviewApproval(a.approvalId));
+    box.append(button, makeEl('span', 'muted', state === 'PENDING' ? 'No longer open' : state));
+    return box;
+  }
+
+  function tickApprovals() {
+    if (!openApprovals.length) return;
+    for (const line of document.querySelectorAll('[data-approval]')) {
+      const open = openApprovals.find(a => a.approvalId === line.dataset.approval);
+      if (open) line.textContent = approvalLine(open);
     }
   }
 
@@ -5649,7 +5957,7 @@ function bindTasks(){
       drawerCollapsed = false;
       if (byId('gridBody')) byId('gridBody').classList.remove('drawer-collapsed');
     }
-    const map = { task:'paneTask', thread: 'paneThread', agents: 'paneAgents', docs: 'paneDocs', locks: 'paneLocks' };
+    const map = { task:'paneTask', thread: 'paneThread', agents: 'paneAgents', docs: 'paneDocs', locks: 'paneLocks', approvals: 'paneApprovals' };
     for (const [k, paneId] of Object.entries(map)) {
       const p = byId(paneId);
       if (p) p.classList.toggle('active', k === tabName);
@@ -5662,11 +5970,13 @@ function bindTasks(){
       agents: 'Agents & Liveness',
       docs: 'Docs & Reviews',
       locks: 'Advisory Locks',
+      approvals: 'Approvals',
         task:'Task details'
     };
     if (byId('drawerHeaderTitle')) byId('drawerHeaderTitle').textContent = titles[tabName] || 'Workspace';
     if (tabName === 'thread') renderOpenThreadDrawer();
     if (tabName === 'locks') triggerImmediateLocksRefresh();
+    if (tabName === 'approvals') queueApprovals();
     taskOverlay(tabName==='task');
     if(work.bound)scheduleTasks();
   }
@@ -5743,6 +6053,12 @@ function bindTasks(){
       byId('confirmActionDialog').close();
       if (confirmDialogResolver) { const r = confirmDialogResolver; confirmDialogResolver = null; r(true); }
     });
+
+    byId('policySaveBtn')?.addEventListener('click', () => savePolicy(byId('policyMode').value, []));
+    byId('approvalCloseBtn')?.addEventListener('click', closeApproval);
+    byId('approvalDialog')?.addEventListener('close', () => { reviewing = null; });
+    byId('approvalDenyBtn')?.addEventListener('click', () => decideApproval('DENY'));
+    byId('approvalAllowBtn')?.addEventListener('click', () => decideApproval('ALLOW'));
 
     byId('assignCoordBtn')?.addEventListener('click', async () => {
       const val = byId('preassignInput').value.trim();
@@ -5886,6 +6202,7 @@ function bindTasks(){
     scheduleNextAgentsPoll(3000);
     scheduleNextLocksPoll(3000);
     setInterval(tickLockCountdowns, 1000);
+    setInterval(tickApprovals, 1000);
     setInterval(() => {
       for (const el of document.querySelectorAll('.rel-ts')) {
         if (el.dataset.ts) el.textContent = formatRelativeAge(el.dataset.ts);
@@ -5920,6 +6237,9 @@ function bindTasks(){
       openThreadDrawer,
       loadMoreThreadReplies,
       clickPermissionAction,
+      reviewApproval,
+      decideApproval,
+      refreshApprovals,
       resetComposerTarget,
       submitThreadReply,
       setThreadKindSelection,

@@ -192,6 +192,34 @@ public interface TigerTeamConfig {
 	@WithDefault("30")
 	int lockOfflineGraceSeconds();
 
+	/** Seconds that a request for permission waits for a decision. At most a day. */
+	@WithDefault("1800")
+	int approvalPendingSeconds();
+
+	/** Seconds that an unused permission for a tool call stays valid. At most an hour. */
+	@WithDefault("600")
+	int approvalGrantSeconds();
+
+	/** Seconds in which an identical request gets the recorded refusal instead of a new request. */
+	@WithDefault("600")
+	int approvalDenyCooldownSeconds();
+
+	/** Seconds after which a request that waits for the coordinator goes to the operator. */
+	@WithDefault("300")
+	int approvalCoordinatorTimeoutSeconds();
+
+	/** Requests that one agent may have open in one channel. */
+	@WithDefault("8")
+	int approvalMaxOpen();
+
+	/** Seconds that a closed request is kept. Its events stay. */
+	@WithDefault("604800")
+	int approvalRetentionSeconds();
+
+	/** Whether the operator can allow a tool call only with the operator token. */
+	@WithDefault("false")
+	boolean approvalAllowRequiresOperatorToken();
+
 	Mdns mdns();
 
 	interface Mdns {

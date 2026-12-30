@@ -807,10 +807,75 @@ public final class TigerTeamModel {
 		}
 	}
 
+	/**
+	 * A request for permission. {@code type} is {@code ACTION} for one exact tool call of a
+	 * harness, or {@code QUESTION} for free text that nothing enforces. An allowed action can be
+	 * used once, by the session that asked, and only at the Hub of {@code grantEpoch}.
+	 */
+	@RegisterForReflection
+	public record ApprovalRecord(String approvalId, String channel, String requesterId, String type, String harness,
+			String tool, String cwd, String action, String fingerprint, String reason, String state, String tier,
+			long requestSeq, String createdAt, String expiresAt, String resolvedBy, String resolvedVia,
+			String resolvedAt, String resolutionReason, long grantEpoch, String grantExpiresAt, String consumedAt,
+			String consumedBy) {
+	}
+
+	/**
+	 * What the coordinator of a channel may allow. The operator confirms {@code mode} for one Hub
+	 * epoch. At any other epoch {@code effectiveMode} is {@code OPERATOR_ONLY}.
+	 */
+	@RegisterForReflection
+	public record ApprovalPolicy(String channel, String mode, String effectiveMode, boolean suspended,
+			long confirmedEpoch, String updatedAt, List<ApprovalExact> exact, String revision) {
+		public ApprovalPolicy {
+			exact = exact == null ? List.of() : List.copyOf(exact);
+		}
+	}
+
+	/** One action that the coordinator may allow under {@code EXACT_LIST}. */
+	@RegisterForReflection
+	public record ApprovalExact(String fingerprint, String tool, String addedAt) {
+	}
+
+	/**
+	 * The newest matching records, and in {@code open} every request of the channel that waits,
+	 * without its action. {@code approvalsAvailable} is false if the Hub is too old to have
+	 * approvals.
+	 */
+	@RegisterForReflection
+	public record ApprovalListing(List<ApprovalRecord> approvals, List<OpenApproval> open, Boolean approvalsAvailable,
+			String serverTime, String note) {
+		public ApprovalListing {
+			approvals = approvals == null ? List.of() : List.copyOf(approvals);
+			open = open == null ? List.of() : List.copyOf(open);
+			approvalsAvailable = Boolean.TRUE.equals(approvalsAvailable);
+			serverTime = serverTime == null ? "" : serverTime;
+			note = note == null ? "" : note;
+		}
+	}
+
+	/** An open request in the channel state. The full action is left out. */
+	@RegisterForReflection
+	public record OpenApproval(String approvalId, String requesterId, String type, String tool, String tier,
+			long requestSeq, String createdAt, String expiresAt) {
+	}
+
+	/** The answer to a harness. Only {@code ALLOW} lets the call run. */
+	@RegisterForReflection
+	public record ApprovalDecision(String result, String approvalId, String reason) {
+	}
+
 	@RegisterForReflection
 	public record ChannelState(ChannelSummary channel, ChannelMember caller, List<ChannelMember> members,
 			List<DocumentSummary> documents, List<ChannelEvent> recentEvents, List<ChannelLock> locks,
-			Boolean locksAvailable, Map<String, Object> taskSummary) {
+			Boolean locksAvailable, Map<String, Object> taskSummary, List<OpenApproval> openApprovals,
+			Boolean approvalsAvailable) {
+		public ChannelState(ChannelSummary channel, ChannelMember caller, List<ChannelMember> members,
+				List<DocumentSummary> documents, List<ChannelEvent> recentEvents, List<ChannelLock> locks,
+				Boolean locksAvailable, Map<String, Object> taskSummary) {
+			this(channel, caller, members, documents, recentEvents, locks, locksAvailable, taskSummary, null, null);
+		}
+
 		public ChannelState(ChannelSummary channel, ChannelMember caller, List<ChannelMember> members,
 				List<DocumentSummary> documents, List<ChannelEvent> recentEvents, List<ChannelLock> locks,
 				Boolean locksAvailable) {
@@ -822,6 +887,9 @@ public final class TigerTeamModel {
 			locks = locks == null ? List.of() : List.copyOf(locks);
 			// Absent when a protocol 1 Hub built the state: that Hub has no locks, so say so.
 			locksAvailable = Boolean.TRUE.equals(locksAvailable);
+			// Absent when an older Hub built the state. It has no approvals.
+			openApprovals = openApprovals == null ? List.of() : List.copyOf(openApprovals);
+			approvalsAvailable = Boolean.TRUE.equals(approvalsAvailable);
 		}
 
 		public ChannelState(ChannelSummary channel, ChannelMember caller, List<ChannelMember> members,
@@ -1094,14 +1162,40 @@ public final class TigerTeamModel {
 			List<TaskRow> taskRequests, String tasksState, Long taskEpoch, Long taskRevision, String taskDigest,
 			String taskHistoryId, List<TaskAncestor> taskAncestors, long stateVersion, String taskError,
 			List<ReplicatedReservedMember> reservedMembers, long sinceVersion, long sinceSeq, boolean tasksUnchanged,
-			List<DeletedDocument> deletedDocuments, String replicaDigest, List<ClusterTerm> terms, Long quietProgress) {
+			List<DeletedDocument> deletedDocuments, String replicaDigest, List<ClusterTerm> terms, Long quietProgress,
+			List<ApprovalRecord> approvals, Map<String, String> approvalSessionHashes,
+			List<ApprovalPolicy> approvalPolicies, List<String> approvalIds) {
+		/** Without approvals, as before they existed. */
+		public ClusterDelta(String hubNodeId, long hubEpoch, long globalLastSeq, String clusterId,
+				String hubStorageInstanceId, List<ReplicatedChannelDump> channels, List<ChannelMember> members,
+				Map<String, String> memberTokenHashes, List<ReplicatedDocumentDump> documents,
+				List<ChannelEvent> events, List<ClusterVoter> voters, List<ProcessedRequestRecord> processedRequests,
+				int protocolVersion, int minProtocolVersion, List<ChannelLock> locks, List<TaskRow> tasks,
+				List<TaskRow> taskCounters, List<TaskRow> taskRequests, String tasksState, Long taskEpoch,
+				Long taskRevision, String taskDigest, String taskHistoryId, List<TaskAncestor> taskAncestors,
+				long stateVersion, String taskError, List<ReplicatedReservedMember> reservedMembers, long sinceVersion,
+				long sinceSeq, boolean tasksUnchanged, List<DeletedDocument> deletedDocuments, String replicaDigest,
+				List<ClusterTerm> terms, Long quietProgress) {
+			this(hubNodeId, hubEpoch, globalLastSeq, clusterId, hubStorageInstanceId, channels, members,
+					memberTokenHashes, documents, events, voters, processedRequests, protocolVersion,
+					minProtocolVersion, locks, tasks, taskCounters, taskRequests, tasksState, taskEpoch, taskRevision,
+					taskDigest, taskHistoryId, taskAncestors, stateVersion, taskError, reservedMembers, sinceVersion,
+					sinceSeq, tasksUnchanged, deletedDocuments, replicaDigest, terms, quietProgress, null, null, null,
+					null);
+		}
+
+		/** Only the changed approvals, and the IDs of all. An older Hub sends none of it. */
+		ApprovalStore.Copy approvalRows() {
+			return new ApprovalStore.Copy(approvals, approvalSessionHashes, approvalPolicies, approvalIds);
+		}
+
 		// Reuse the snapshot row installers and task policy. This is never a full snapshot.
 		ClusterSnapshot rows() {
 			return new ClusterSnapshot(hubNodeId, hubEpoch, globalLastSeq, "", clusterId, hubStorageInstanceId,
 					channels, members, memberTokenHashes, documents, events, voters, processedRequests, protocolVersion,
 					minProtocolVersion, locks, tasks, taskCounters, taskRequests, tasksState, taskEpoch, taskRevision,
 					taskDigest, taskHistoryId, taskAncestors, stateVersion, taskError, reservedMembers, terms,
-					quietProgress);
+					quietProgress, null, null, null);
 		}
 	}
 
@@ -1114,7 +1208,29 @@ public final class TigerTeamModel {
 			List<TaskRow> taskCounters, List<TaskRow> taskRequests, String tasksState, Long taskEpoch,
 			Long taskRevision, String taskDigest, String taskHistoryId, List<TaskAncestor> taskAncestors,
 			Long stateVersion, String taskError, List<ReplicatedReservedMember> reservedMembers,
-			List<ClusterTerm> terms, Long quietProgress) {
+			List<ClusterTerm> terms, Long quietProgress, List<ApprovalRecord> approvals,
+			Map<String, String> approvalSessionHashes, List<ApprovalPolicy> approvalPolicies) {
+		ApprovalStore.Copy approvalRows() {
+			return new ApprovalStore.Copy(approvals, approvalSessionHashes, approvalPolicies, null);
+		}
+
+		/** Without approvals, as before they existed. */
+		public ClusterSnapshot(String hubNodeId, long hubEpoch, long globalLastSeq, String hubDataDir, String clusterId,
+				String hubStorageInstanceId, List<ReplicatedChannelDump> channels, List<ChannelMember> members,
+				Map<String, String> memberTokenHashes, List<ReplicatedDocumentDump> documents,
+				List<ChannelEvent> events, List<ClusterVoter> voters, List<ProcessedRequestRecord> processedRequests,
+				int protocolVersion, int minProtocolVersion, List<ChannelLock> locks, List<TaskRow> tasks,
+				List<TaskRow> taskCounters, List<TaskRow> taskRequests, String tasksState, Long taskEpoch,
+				Long taskRevision, String taskDigest, String taskHistoryId, List<TaskAncestor> taskAncestors,
+				Long stateVersion, String taskError, List<ReplicatedReservedMember> reservedMembers,
+				List<ClusterTerm> terms, Long quietProgress) {
+			this(hubNodeId, hubEpoch, globalLastSeq, hubDataDir, clusterId, hubStorageInstanceId, channels, members,
+					memberTokenHashes, documents, events, voters, processedRequests, protocolVersion,
+					minProtocolVersion, locks, tasks, taskCounters, taskRequests, tasksState, taskEpoch, taskRevision,
+					taskDigest, taskHistoryId, taskAncestors, stateVersion, taskError, reservedMembers, terms,
+					quietProgress, null, null, null);
+		}
+
 		public ClusterSnapshot(String hubNodeId, long hubEpoch, long globalLastSeq, String hubDataDir, String clusterId,
 				String hubStorageInstanceId, List<ReplicatedChannelDump> channels, List<ChannelMember> members,
 				Map<String, String> memberTokenHashes, List<ReplicatedDocumentDump> documents,
@@ -1126,7 +1242,8 @@ public final class TigerTeamModel {
 			this(hubNodeId, hubEpoch, globalLastSeq, hubDataDir, clusterId, hubStorageInstanceId, channels, members,
 					memberTokenHashes, documents, events, voters, processedRequests, protocolVersion,
 					minProtocolVersion, locks, tasks, taskCounters, taskRequests, tasksState, taskEpoch, taskRevision,
-					taskDigest, taskHistoryId, taskAncestors, stateVersion, taskError, reservedMembers, null, null);
+					taskDigest, taskHistoryId, taskAncestors, stateVersion, taskError, reservedMembers, null, null,
+					null, null, null);
 		}
 
 		public ClusterSnapshot(String hubNodeId, long hubEpoch, long globalLastSeq, String hubDataDir, String clusterId,

@@ -34,6 +34,13 @@
 | `TIGERTEAM_LOCK_DEFAULT_TTL_SECONDS` | `-Dtigerteam.lock-default-ttl-seconds` | `1800` | Lifetime of an advisory lock when `acquireLock` names none. Long on purpose: an agent in a long build cannot renew. |
 | `TIGERTEAM_LOCK_MAX_TTL_SECONDS` | `-Dtigerteam.lock-max-ttl-seconds` | `86400` | Longest lifetime an agent may ask for. Longer requests are shortened to it. |
 | `TIGERTEAM_LOCK_OFFLINE_GRACE_SECONDS` | `-Dtigerteam.lock-offline-grace-seconds` | `30` | Seconds an advisory lock survives after its holder goes `OFFLINE`. The holder keeps the lock if it is live again in time. `0` releases at once. |
+| `TIGERTEAM_APPROVAL_PENDING_SECONDS` | `-Dtigerteam.approval-pending-seconds` | `1800` | Seconds a [request for permission](PROTOCOL_AND_ROLES.md#requests-for-permission) waits for a decision. At most 86400. |
+| `TIGERTEAM_APPROVAL_GRANT_SECONDS` | `-Dtigerteam.approval-grant-seconds` | `600` | Seconds an unused permission for a tool call stays valid. At most 3600. |
+| `TIGERTEAM_APPROVAL_DENY_COOLDOWN_SECONDS` | `-Dtigerteam.approval-deny-cooldown-seconds` | `600` | Seconds in which an identical tool call gets the recorded refusal instead of a new request. |
+| `TIGERTEAM_APPROVAL_COORDINATOR_TIMEOUT_SECONDS` | `-Dtigerteam.approval-coordinator-timeout-seconds` | `300` | Seconds after which a request that waits for the coordinator goes to the operator. |
+| `TIGERTEAM_APPROVAL_MAX_OPEN` | `-Dtigerteam.approval-max-open` | `8` | Open requests that one agent may have in one channel. |
+| `TIGERTEAM_APPROVAL_RETENTION_SECONDS` | `-Dtigerteam.approval-retention-seconds` | `604800` | Seconds a closed request is kept. The Hub keeps at most 1000 of them. The events stay in the channel. |
+| `TIGERTEAM_APPROVAL_ALLOW_REQUIRES_OPERATOR_TOKEN` | `-Dtigerteam.approval-allow-requires-operator-token` | `false` | If `true`, the operator can allow a tool call only with `TIGERTEAM_OPERATOR_TOKEN`. Without it, every process on the machine of the Hub can act as the operator. |
 | `TIGERTEAM_MDNS_ENABLED` | `-Dtigerteam.mdns.enabled` | `true` | Enable RFC 6762 / DNS-SD mDNS (`_tigerteam-mcp._tcp.local.` and `_tigerteam-voter._tcp.local.`) advertisement and discovery. |
 | `TIGERTEAM_MDNS_GROUP` | `-Dtigerteam.mdns.group` | `224.0.0.251` | IPv4 multicast group for mDNS. |
 | `TIGERTEAM_MDNS_PORT` | `-Dtigerteam.mdns.port` | `5353` | UDP multicast port for mDNS. |

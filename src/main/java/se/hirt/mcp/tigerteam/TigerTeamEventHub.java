@@ -238,6 +238,30 @@ public class TigerTeamEventHub {
 		return null;
 	}
 
+	int maxWaitSeconds() {
+		return config.maxWaitSeconds();
+	}
+
+	/** Whether this process holds a live MCP session of the agent. */
+	boolean hasBoundSession(String rawChannel, String rawAgentId) {
+		return hasActiveSessionFor(TigerTeamStore.normalizeChannelName(rawChannel),
+				TigerTeamStore.validateAgentId(rawAgentId, false));
+	}
+
+	/**
+	 * The token of the newest live session of the agent in this process, or null. Unlike
+	 * {@link #knownReconnectToken} it does not change for a caller that keeps it.
+	 */
+	String liveSessionToken(String rawChannel, String rawAgentId) {
+		String channel = TigerTeamStore.normalizeChannelName(rawChannel);
+		String agent = TigerTeamStore.validateAgentId(rawAgentId, false);
+		return sessionsByKey.values().stream()
+				.filter(s -> channel.equals(s.channel()) && agent.equals(s.agentId()) && s.reconnectToken() != null
+						&& s.connection().status() != McpConnection.Status.CLOSED)
+				.max(java.util.Comparator.comparingLong(BoundSession::joinedAtSeq)).map(BoundSession::reconnectToken)
+				.orElse(null);
+	}
+
 	public String boundReconnectToken(McpConnection connection, String rawChannel, String rawAgentId) {
 		if (connection == null || connection.id() == null || rawChannel == null || rawChannel.isBlank()
 				|| rawAgentId == null || rawAgentId.isBlank()) {

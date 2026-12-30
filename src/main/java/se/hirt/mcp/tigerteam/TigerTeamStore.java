@@ -151,6 +151,7 @@ public class TigerTeamStore implements AutoCloseable {
 
 	final Object writeLock = new Object();
 	private final TigerTeamTaskHub taskHub = new TigerTeamTaskHub(this);
+	private final ApprovalStore approvals = new ApprovalStore(this);
 	// Needs the configuration, which is set after construction.
 	private volatile ClusterVoters clusterVoters;
 
@@ -163,6 +164,10 @@ public class TigerTeamStore implements AutoCloseable {
 				clusterVoters = new ClusterVoters(this, defaultLeaseDurationMs());
 			return clusterVoters;
 		}
+	}
+
+	ApprovalStore approvals() {
+		return approvals;
 	}
 
 	TigerTeamTaskHub taskHub() {
@@ -2082,21 +2087,25 @@ public class TigerTeamStore implements AutoCloseable {
 				}
 				throw new SecurityException("Agent '" + agentId + "' is not a member of channel '" + channel + "'");
 			}
-			String expectedHash = findMemberSessionTokenHash(conn, channel, agentId);
-			if (expectedHash != null && !expectedHash.isEmpty()) {
-				if (providedAgentToken == null || providedAgentToken.isBlank()) {
-					throw new SecurityException("Cluster RPC rejected: missing session reconnectToken proof for agent '"
-							+ agentId + "' in #" + channel);
-				}
-				String actualHash = sha256Hex(providedAgentToken.trim().getBytes(StandardCharsets.UTF_8));
-				if (!TigerTeamTlsAndAuth.constantTimeEquals(expectedHash, actualHash)) {
-					throw new SecurityException("Cluster RPC rejected: invalid session reconnectToken proof for agent '"
-							+ agentId + "' in #" + channel);
-				}
-			}
+			requireAgentTokenInTx(conn, channel, agentId, providedAgentToken);
 		} catch (SQLException e) {
 			throw new IllegalStateException("Failed to verify RPC agent authority", e);
 		}
+	}
+
+	/** Refuses a caller that does not hold the token of the agent's current session. */
+	static void requireAgentTokenInTx(Connection conn, String channel, String agentId, String token)
+			throws SQLException {
+		String expectedHash = findMemberSessionTokenHash(conn, channel, agentId);
+		if (expectedHash == null || expectedHash.isEmpty())
+			return;
+		if (token == null || token.isBlank())
+			throw new SecurityException("Cluster RPC rejected: missing session reconnectToken proof for agent '"
+					+ agentId + "' in #" + channel);
+		String actualHash = sha256Hex(token.trim().getBytes(StandardCharsets.UTF_8));
+		if (!TigerTeamTlsAndAuth.constantTimeEquals(expectedHash, actualHash))
+			throw new SecurityException("Cluster RPC rejected: invalid session reconnectToken proof for agent '"
+					+ agentId + "' in #" + channel);
 	}
 
 	public Object executeIdempotentRpc(String requestId, String op, java.util.concurrent.Callable<Object> mutation)
@@ -2118,12 +2127,12 @@ public class TigerTeamStore implements AutoCloseable {
 		}
 	}
 
-	private static String activeRequestId() {
+	static String activeRequestId() {
 		String id = ACTIVE_REQUEST_ID.get();
 		return (id != null && !id.isBlank()) ? id : null;
 	}
 
-	private static ProcessedRequestRecord findProcessedRequestInTx(Connection conn, String requestId, String expectedOp)
+	static ProcessedRequestRecord findProcessedRequestInTx(Connection conn, String requestId, String expectedOp)
 			throws SQLException {
 		if (requestId == null || requestId.isBlank()) {
 			return null;
@@ -2149,7 +2158,7 @@ public class TigerTeamStore implements AutoCloseable {
 		return null;
 	}
 
-	private static void recordProcessedRequestInTx(
+	static void recordProcessedRequestInTx(
 		Connection conn, String op, String channel, String targetId, long resultVersion, long nowMs)
 			throws SQLException {
 		String requestId = activeRequestId();
@@ -2330,7 +2339,9 @@ public class TigerTeamStore implements AutoCloseable {
 			List.of("INSERT", "UPDATE", "DELETE"), ReservedMembers.TABLE, List.of("INSERT", "UPDATE", "DELETE"),
 			ClusterHistory.TABLE, List.of("INSERT", "UPDATE", "DELETE"), "cluster_meta",
 			List.of("UPDATE OF task_digest", "UPDATE OF quiet_progress"), "cluster_voters",
-			List.of("UPDATE OF pending_change", "UPDATE OF last_contact_ms"));
+			List.of("UPDATE OF pending_change", "UPDATE OF last_contact_ms"), ApprovalStore.REQUESTS,
+			List.of("INSERT", "UPDATE", "DELETE"), ApprovalStore.POLICY, List.of("INSERT", "UPDATE", "DELETE"),
+			ApprovalStore.EXACT, List.of("INSERT", "UPDATE", "DELETE"));
 
 	private static String staleTrigger(String table, String operation) {
 		return "stale_" + table + "_" + operation.replace(' ', '_');
@@ -2355,7 +2366,7 @@ public class TigerTeamStore implements AutoCloseable {
 				"idx_channel_events_channel_cseq", "idx_channel_events_channel_seq", "idx_member_offline_event",
 				"voter_generation_INSERT", "voter_generation_DELETE", "voter_generation_CHANGE", ReservedMembers.TABLE,
 				ClusterHistory.TABLE, ClusterHistory.COPIES, ClusterHistory.SOURCE_TRIGGER, HistoryResets.TABLE,
-				SavedHistories.TABLE)))
+				SavedHistories.TABLE, ApprovalStore.REQUESTS, ApprovalStore.POLICY, ApprovalStore.EXACT)))
 			return false;
 		if (!hasColumn(st.getConnection(), "channel_members", "last_tool_call_at")
 				|| !hasColumn(st.getConnection(), "channel_members", "waiting_until_ms")
@@ -2673,6 +2684,7 @@ public class TigerTeamStore implements AutoCloseable {
 						""");
 				ReservedMembers.init(conn);
 				ClusterHistory.init(conn);
+				ApprovalStore.init(conn);
 				// Persistent guards also run for older binaries sharing this file.
 				for (var entry : STALE_OPERATIONS.entrySet()) {
 					String table = entry.getKey();
@@ -3363,6 +3375,7 @@ public class TigerTeamStore implements AutoCloseable {
 					if (existing != null) {
 						restoreLocksOfLiveOwnerInTx(conn, channel, agentId, nowMs);
 					}
+					approvals.endOrphans(conn, channel, nowMs, emitted);
 
 					Map<String, Object> details = new LinkedHashMap<>();
 					details.put("role", assignedRole.name());
@@ -3529,6 +3542,7 @@ public class TigerTeamStore implements AutoCloseable {
 					ReservedMembers.delete(conn, channel, agentId);
 					endIdentityInTx(conn, channel, agentId, "left", agentId, now, emitted);
 					releaseLocksOfOwnerInTx(conn, channel, agentId, "owner-left", now, emitted);
+					approvals.endOrphans(conn, channel, System.currentTimeMillis(), emitted);
 					taskHub.reconcile(conn, channel, emitted);
 					updated = requireChannelSummary(conn, channel);
 					recordProcessedRequestInTx(conn, "leaveChannel", channel, agentId, ev.seq(),
@@ -3652,6 +3666,7 @@ public class TigerTeamStore implements AutoCloseable {
 				List.of("all", "coordinator"), now, automatic);
 		emitted.add(new StoreMutation(event, false, null));
 		releaseLocksOfOwnerInTx(conn, channel, target, "owner-left", now, emitted);
+		approvals.endOrphans(conn, channel, System.currentTimeMillis(), emitted);
 		return event;
 	}
 
@@ -3979,6 +3994,7 @@ public class TigerTeamStore implements AutoCloseable {
 						ReservedMembers.delete(conn, channel, targetAgentId);
 						endIdentityInTx(conn, channel, targetAgentId, "reset", actorId, now, emitted);
 						clampLocksOfOfflineOwnerInTx(conn, channel, targetAgentId, now, emitted);
+						approvals.endOrphans(conn, channel, System.currentTimeMillis(), emitted);
 						updated = findMember(conn, channel, targetAgentId);
 						recordProcessedRequestInTx(conn, "resetMemberSessionToken", channel, targetAgentId, ev.seq(),
 								System.currentTimeMillis());
@@ -5239,9 +5255,11 @@ public class TigerTeamStore implements AutoCloseable {
 							}
 							ThreadAccumulator acc = byRoot.computeIfAbsent(rootSeq, k -> new ThreadAccumulator());
 							acc.replyCount++;
-							acc.replyActors.add(ev.actorId());
-							if (TigerTeamModel.OPERATOR_ACTOR.equals(ev.actorId())) {
-								acc.hasOperatorAdvice = true;
+							if (!ApprovalStore.bySystem(ev)) {
+								acc.replyActors.add(ev.actorId());
+								if (TigerTeamModel.OPERATOR_ACTOR.equals(ev.actorId())) {
+									acc.hasOperatorAdvice = true;
+								}
 							}
 							acc.lastReplySeq = ev.seq();
 							acc.lastReplyAt = ev.createdAt();
@@ -5330,10 +5348,12 @@ public class TigerTeamStore implements AutoCloseable {
 								continue;
 							}
 							replyCount++;
-							participants.add(ev.actorId());
-							allReplyActorIds.add(ev.actorId());
-							if (TigerTeamModel.OPERATOR_ACTOR.equals(ev.actorId())) {
-								hasOperatorAdvice = true;
+							if (!ApprovalStore.bySystem(ev)) {
+								participants.add(ev.actorId());
+								allReplyActorIds.add(ev.actorId());
+								if (TigerTeamModel.OPERATOR_ACTOR.equals(ev.actorId())) {
+									hasOperatorAdvice = true;
+								}
 							}
 							lastReplySeq = ev.seq();
 							lastReplyAt = ev.createdAt();
@@ -6520,7 +6540,7 @@ public class TigerTeamStore implements AutoCloseable {
 		}
 		return new ChannelState(summary, caller, members, docs, events,
 				listActiveLocksInTx(conn, channel, null, null, System.currentTimeMillis()), true,
-				taskHub.summary(conn, channel, viewerId));
+				taskHub.summary(conn, channel, viewerId), approvals.open(conn, channel), true);
 	}
 
 	List<ChannelMember> listMembersInternal(Connection conn, String channel) throws SQLException {
@@ -6602,7 +6622,7 @@ public class TigerTeamStore implements AutoCloseable {
 		}
 	}
 
-	private ChannelMember findMember(Connection conn, String channel, String agentId) throws SQLException {
+	ChannelMember findMember(Connection conn, String channel, String agentId) throws SQLException {
 		try (PreparedStatement ps = conn.prepareStatement(
 				"""
 						SELECT channel, agent_id, display_name, role, presence, owner_node_id, harness, model, effort, os, arch,
@@ -6677,7 +6697,7 @@ public class TigerTeamStore implements AutoCloseable {
 		}
 	}
 
-	private void touchChannel(Connection conn, String channel, String now) throws SQLException {
+	void touchChannel(Connection conn, String channel, String now) throws SQLException {
 		try (PreparedStatement ps = conn.prepareStatement("UPDATE channels SET updated_at = ? WHERE name = ?")) {
 			ps.setString(1, now);
 			ps.setString(2, channel);
@@ -7806,6 +7826,7 @@ public class TigerTeamStore implements AutoCloseable {
 					transitions += pruneOfflineMembersInTx(conn, nowMs, nowIso, emitted);
 					// Advisory locks: lapsed leases and locks whose owner is no longer a member.
 					transitions += sweepLocksInTx(conn, nowMs, nowIso, emitted);
+					transitions += approvals.sweep(conn, nowMs, emitted);
 
 					voterChanges = ownsVoters(conn) && voters().sweep(conn, nowMs, nanos,
 							ClusterVoters.DAY_MS * Math.max(0, config.voterTtlDays()));
@@ -8225,6 +8246,7 @@ public class TigerTeamStore implements AutoCloseable {
 
 				List<ChannelLock> locks = exportLocksInTx(conn, System.currentTimeMillis());
 				List<ReplicatedReservedMember> reserved = ReservedMembers.list(conn);
+				var approvalRows = ApprovalStore.export(conn, request == null ? null : request.version());
 				// Terms change only with the epoch. A replica that names ours has them all.
 				var terms = request != null && request.term() != null ? null : ClusterHistory.export(conn, hubEpoch);
 
@@ -8240,7 +8262,8 @@ public class TigerTeamStore implements AutoCloseable {
 							taskState.stamp().taskDigest(), taskState.history(),
 							omitTasks ? null : taskState.ancestors(), replica.version(), replica.error(), reserved,
 							request.version(), request.seq(), omitTasks, List.copyOf(changed.keySet()),
-							ReplicaDelta.digest(conn), terms, replica.quietProgress());
+							ReplicaDelta.digest(conn), terms, replica.quietProgress(), approvalRows.records(),
+							approvalRows.sessions(), approvalRows.policies(), approvalRows.ids());
 				}
 				return new ClusterSnapshot(hubNodeId, hubEpoch, maxSeq, dataDirPath.toString(), exportedClusterId,
 						exportedStorageId, channels, members, memberTokenHashes, documents, events, voters,
@@ -8248,7 +8271,8 @@ public class TigerTeamStore implements AutoCloseable {
 						taskData.counters(), taskData.requests(), taskStatus, taskState.stamp().taskEpoch(),
 						taskState.stamp().taskRevision(), taskState.stamp().taskDigest(), taskState.history(),
 						taskState.ancestors(), replica.version(), replica.error(), reserved, terms,
-						replica.quietProgress());
+						replica.quietProgress(), approvalRows.records(), approvalRows.sessions(),
+						approvalRows.policies());
 			} finally {
 				conn.rollback();
 			}
@@ -8464,6 +8488,7 @@ public class TigerTeamStore implements AutoCloseable {
 							}
 						}
 						ReservedMembers.replace(conn, snapshot.reservedMembers());
+						ApprovalStore.install(conn, snapshot.approvalRows());
 						var mirrors = mirrorHashes(conn);
 						var installed = finishImport(conn, snapshot, incomplete, true);
 						tx.finish();
@@ -8500,6 +8525,7 @@ public class TigerTeamStore implements AutoCloseable {
 					installDocuments(conn, snapshot);
 					installEvents(conn, ordered, false);
 					installSmallTables(conn, snapshot);
+					ApprovalStore.install(conn, snapshot.approvalRows());
 
 					long importedMaxSeq = ordered.isEmpty() ? 0L : ordered.get(ordered.size() - 1).seq();
 					boolean seqVerified = (importedMaxSeq == snapshot.globalLastSeq());
@@ -8645,6 +8671,8 @@ public class TigerTeamStore implements AutoCloseable {
 					st.executeUpdate("DELETE FROM cluster_voters");
 				}
 				installSmallTables(conn, rows);
+				if (!ApprovalStore.install(conn, delta.approvalRows()))
+					return Outcome.FULL;
 				boolean replace = action == TigerTeamTaskReplication.Import.REPLACE;
 				boolean tasksFollow = replace || keptTasksFollow(conn, local, rows);
 				if (replace)

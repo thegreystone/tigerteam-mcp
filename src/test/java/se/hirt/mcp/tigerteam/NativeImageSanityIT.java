@@ -45,6 +45,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.List;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -276,6 +277,36 @@ class NativeImageSanityIT {
 			JsonNode released = toolJson(readResponse(stdout, 22, 10_000), "releaseLock");
 			assertTrue(released.path("released").asBoolean(false), "Expected the lock to be released: " + released);
 
+			// 6c. Approvals: records, table and tools
+			assertTrue(
+					List.of("requestApproval", "resolveApproval", "getApproval", "listApprovals", "waitForApproval")
+							.stream().allMatch(name -> toolsResp.contains("\"" + name + "\"")),
+					"Expected approval tools in: " + toolsResp);
+			sendLine(stdin,
+					"{\"jsonrpc\":\"2.0\",\"id\":24,\"method\":\"tools/call\",\"params\":{"
+							+ "\"name\":\"requestApproval\",\"arguments\":{\"channel\":\"native-smoke\","
+							+ "\"question\":\"May I publish?\"}}}");
+			JsonNode asked = toolJson(readResponse(stdout, 24, 10_000), "requestApproval");
+			String approvalId = asked.path("approvalId").asString("");
+			assertTrue(approvalId.matches("ap_[a-z2-7]{26}"), "Expected an approval ID: " + asked);
+			sendLine(stdin,
+					"{\"jsonrpc\":\"2.0\",\"id\":25,\"method\":\"tools/call\",\"params\":{"
+							+ "\"name\":\"resolveApproval\",\"arguments\":{\"channel\":\"native-smoke\","
+							+ "\"approvalId\":\"" + approvalId + "\",\"decision\":\"CANCEL\"}}}");
+			assertEquals("CANCELLED",
+					toolJson(readResponse(stdout, 25, 10_000), "resolveApproval").path("state").asString(""));
+			sendLine(stdin,
+					"{\"jsonrpc\":\"2.0\",\"id\":26,\"method\":\"tools/call\",\"params\":{"
+							+ "\"name\":\"waitForApproval\",\"arguments\":{\"channel\":\"native-smoke\","
+							+ "\"approvalId\":\"" + approvalId + "\",\"timeoutSeconds\":5}}}");
+			assertEquals("CANCELLED",
+					toolJson(readResponse(stdout, 26, 10_000), "waitForApproval").path("state").asString(""));
+			sendLine(stdin, "{\"jsonrpc\":\"2.0\",\"id\":27,\"method\":\"tools/call\",\"params\":{"
+					+ "\"name\":\"listApprovals\",\"arguments\":{\"channel\":\"native-smoke\"}}}");
+			JsonNode approvals = toolJson(readResponse(stdout, 27, 10_000), "listApprovals");
+			assertTrue(approvals.path("approvalsAvailable").asBoolean(false), "Expected approvals: " + approvals);
+			assertEquals(1, approvals.path("approvals").size(), "Expected one approval: " + approvals);
+
 			sendLine(stdin,
 					"{\"jsonrpc\":\"2.0\",\"id\":23,\"method\":\"tools/call\",\"params\":{"
 							+ "\"name\":\"pollEvents\",\"arguments\":{\"channel\":\"native-smoke\",\"afterSeq\":0,"
@@ -376,8 +407,11 @@ class NativeImageSanityIT {
 							.timeout(Duration.ofSeconds(5)).GET().build(), HttpResponse.BodyHandlers.ofString());
 			assertEquals(200, threadsResp.statusCode(), "GET /threads must return 200 in native mode");
 			JsonNode threadsJson = mapper.readTree(threadsResp.body());
-			assertEquals(1, threadsJson.path("count").asInt(), "Expected 1 thread summary: " + threadsResp.body());
-			assertEquals(rootMessageSeq, threadsJson.path("threads").path(0).path("threadSeq").asLong());
+			// The newest first: the cancelled approval, then the message.
+			assertEquals(2, threadsJson.path("count").asInt(), "Expected 2 thread summaries: " + threadsResp.body());
+			assertEquals(asked.path("requestSeq").asLong(),
+					threadsJson.path("threads").path(0).path("threadSeq").asLong());
+			assertEquals(rootMessageSeq, threadsJson.path("threads").path(1).path("threadSeq").asLong());
 
 			HttpResponse<String> threadViewResp = http.send(HttpRequest
 					.newBuilder(URI.create(loopbackBaseUrl + "/api/channels/native-smoke/threads/" + rootMessageSeq))
