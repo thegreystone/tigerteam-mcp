@@ -251,11 +251,12 @@ class ClusterHistoryTest {
 		// An export under another epoch would describe rows that are not those of the term.
 		assertNull(s.exportClusterSnapshot("node", 9).terms());
 
-		// The allocation failed. The promotion then goes on with its floor, and must still leave a term.
+		// An elected Hub allocates nothing. This alone must leave a term.
 		s.recordLocalHubLeadership(9);
 		assertEquals(9L, terms(s).getLast().epoch());
-		s.recordLocalHubLeadership(8);
+		assertThrows(IllegalStateException.class, () -> s.recordLocalHubLeadership(8));
 		assertEquals(3, terms(s).size());
+		assertEquals(9, s.replicaHead().localHub());
 
 		sql(s, "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<600) INSERT INTO cluster_terms "
 				+ "SELECT 100+i,'t'||i,9,'" + s.storageInstanceId() + "',0,0,0 FROM n");
@@ -269,7 +270,8 @@ class ClusterHistoryTest {
 		var s = open("hub");
 		promote(s, 3);
 		sql(s, "CREATE TRIGGER fail BEFORE UPDATE OF local_hub_epoch ON cluster_meta BEGIN SELECT RAISE(ABORT,'no'); END");
-		s.allocateNextHubEpoch(4);
+		assertThrows(IllegalStateException.class, () -> s.allocateNextHubEpoch(4));
+		assertThrows(IllegalStateException.class, () -> s.recordLocalHubLeadership(4));
 		assertEquals(1, terms(s).size());
 		assertEquals(3, s.replicaHead().imported());
 	}

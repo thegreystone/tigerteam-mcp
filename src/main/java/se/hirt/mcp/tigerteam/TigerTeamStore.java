@@ -782,6 +782,9 @@ public class TigerTeamStore implements AutoCloseable {
 	/**
 	 * Atomically allocates and persists the next monotonically increasing Hub epoch in
 	 * {@code cluster_meta}, ensuring epochs never restart at {@code 1} across restarts.
+	 *
+	 * @throws IllegalStateException
+	 *             if it could not be saved. Then there is no such epoch.
 	 */
 	public long allocateNextHubEpoch(long floorEpoch) {
 		synchronized (writeLock) {
@@ -818,8 +821,7 @@ public class TigerTeamStore implements AutoCloseable {
 					return next;
 				}
 			} catch (SQLException e) {
-				LOG.debug("Could not persist allocated hub epoch", e);
-				return Math.max(1L, floorEpoch);
+				throw new IllegalStateException("Cannot save a new Hub epoch: " + e.getMessage(), e);
 			}
 		}
 	}
@@ -835,11 +837,17 @@ public class TigerTeamStore implements AutoCloseable {
 
 	private static final ThreadLocal<String> ACTIVE_REQUEST_ID = new ThreadLocal<>();
 
+	/**
+	 * Saves that this store is the Hub of {@code hubEpoch}. Nobody may serve as Hub before this has
+	 * returned, because changes would then get into the term of another Hub.
+	 *
+	 * @throws IllegalStateException
+	 *             if it could not be saved. Then nothing has changed.
+	 */
 	public void recordLocalHubLeadership(long hubEpoch) {
-		promoted = true;
 		synchronized (writeLock) {
 			try (var tx = beginWrite()) {
-				// The allocation normally added this term. It can fail without stopping the promotion.
+				// An elected Hub has no term yet. Otherwise the allocation added it.
 				ClusterHistory.begin(tx.connection, hubEpoch, storageInstanceId);
 				try (PreparedStatement ps = tx.connection.prepareStatement("""
 						UPDATE cluster_meta
@@ -857,9 +865,15 @@ public class TigerTeamStore implements AutoCloseable {
 					ps.setLong(6, hubEpoch);
 					ps.executeUpdate();
 				}
+				var head = replicaHead(tx.connection);
+				var terms = ClusterHistory.tail(tx.connection).terms();
+				if (head.localHub() != hubEpoch || !head.from(storageInstanceId, hubEpoch) || terms.isEmpty()
+						|| terms.getLast().epoch() != hubEpoch)
+					throw new IllegalStateException("The database belongs to another epoch than " + hubEpoch);
 				tx.finish();
+				promoted = true;
 			} catch (SQLException e) {
-				LOG.debug("Could not update local hub epoch metadata", e);
+				throw new IllegalStateException("Cannot save epoch " + hubEpoch + ": " + e.getMessage(), e);
 			}
 		}
 	}
@@ -1048,6 +1062,17 @@ public class TigerTeamStore implements AutoCloseable {
 				|| clusterUrl == null || clusterUrl.isBlank()) {
 			return;
 		}
+		try {
+			saveClusterVoter(voterStorageId, voterNodeId, clusterUrl, reconcile);
+		} catch (IllegalStateException e) {
+			LOG.debug("Failed to upsert cluster voter", e);
+		}
+	}
+
+	/** Like {@link #upsertClusterVoter}, for a caller that cannot go on without it. */
+	void saveClusterVoter(String voterStorageId, String voterNodeId, String clusterUrl, Integer reconcile) {
+		if (clusterUrl == null || clusterUrl.isBlank())
+			return;
 		String nowIso = Instant.now().toString();
 		synchronized (writeLock) {
 			try (var tx = beginWrite()) {
@@ -1057,7 +1082,7 @@ public class TigerTeamStore implements AutoCloseable {
 					bumpState(conn);
 				tx.finish();
 			} catch (SQLException e) {
-				LOG.debug("Failed to upsert cluster voter", e);
+				throw new IllegalStateException("Cannot save the voter " + voterNodeId + ": " + e.getMessage(), e);
 			}
 		}
 	}
@@ -1382,8 +1407,10 @@ public class TigerTeamStore implements AutoCloseable {
 	 * @param deadline
 	 *            the last {@link System#nanoTime()} at which it may start, checked by the only
 	 *            writer
+	 * @param saved
+	 *            runs once the term is saved, before anybody else can write in it
 	 */
-	void raiseHubEpoch(long target, String hubNodeId, long voterGeneration, long deadline) {
+	void raiseHubEpoch(long target, String hubNodeId, long voterGeneration, long deadline, Runnable saved) {
 		synchronized (writeLock) {
 			try (var tx = beginWrite()) {
 				var conn = tx.connection;
@@ -1404,10 +1431,21 @@ public class TigerTeamStore implements AutoCloseable {
 						ps.setLong(i, target);
 					ps.executeUpdate();
 				}
+				// The tasks were established for the epoch before.
+				try (PreparedStatement ps = conn.prepareStatement(
+						"""
+								UPDATE cluster_meta SET replica_tasks_epoch=?, replica_tasks_state='PENDING', replica_task_error=''
+								WHERE id=1 AND replica_tasks_state<>'INCOMPLETE'
+								""")) {
+					ps.setLong(1, target);
+					ps.executeUpdate();
+				}
 				tx.finish();
 			} catch (SQLException e) {
 				throw new IllegalStateException("Cannot start epoch " + target, e);
 			}
+			// After the transaction is closed, so that this can write as well.
+			saved.run();
 		}
 	}
 
@@ -3156,12 +3194,13 @@ public class TigerTeamStore implements AutoCloseable {
 		String agentId = validateAgentId(rawAgentId, false);
 		ChannelRole requestedRole = ChannelRole.parse(rawRequestedRole, null);
 		String normOwnerNode = ownerNodeId != null ? ownerNodeId.trim() : "";
-		String resolvedHarness = PlatformInfo.resolveHarness(rawHarness);
-		String resolvedModel = PlatformInfo.resolveModel(rawModel);
-		String resolvedEffort = PlatformInfo.resolveEffort(rawEffort);
-		String resolvedOs = PlatformInfo.resolveOs(rawOs);
-		String resolvedArch = PlatformInfo.resolveArch(rawArch);
-		String resolvedAgentVersion = PlatformInfo.resolveAgentVersion(rawAgentVersion);
+		// The agent can be on another machine. Only its own node may fill in what it left out.
+		String resolvedHarness = PlatformInfo.resolveHarness(rawHarness, Map.of());
+		String resolvedModel = PlatformInfo.normalizeModel(rawModel);
+		String resolvedEffort = PlatformInfo.normalizeEffort(rawEffort);
+		String resolvedOs = PlatformInfo.normalizeOs(rawOs);
+		String resolvedArch = PlatformInfo.normalizeArch(rawArch);
+		String resolvedAgentVersion = PlatformInfo.normalizeVersion(rawAgentVersion);
 		String resolvedMcpProto = PlatformInfo.normalizeMcpProtocolVersion(rawMcpProtocolVersion);
 		String normServerVersion = PlatformInfo.normalizeVersion(rawServerVersion);
 		String resolvedServerVersion = !normServerVersion.isEmpty() ? normServerVersion : defaultServerVersion();
@@ -5823,7 +5862,7 @@ public class TigerTeamStore implements AutoCloseable {
 					return rebased;
 				}
 			} catch (SQLException e) {
-				throw new IllegalStateException("Failed to re-base replicated lock leases", e);
+				throw new IllegalStateException("Failed to re-base replicated lock leases: " + e.getMessage(), e);
 			}
 		}
 	}

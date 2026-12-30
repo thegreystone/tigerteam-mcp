@@ -120,8 +120,13 @@ abstract class ClusterTestNodes {
 		final Map<String, TigerTeamModel.NodeHeartbeatRequest> beats = new java.util.concurrent.ConcurrentHashMap<>();
 
 		Node(int id) throws Exception {
+			this(id, id);
+		}
+
+		/** Nodes with the same directory are processes on one machine. */
+		Node(int id, int directory) throws Exception {
 			this.id = id;
-			dir = root.resolve("n" + id);
+			dir = root.resolve("n" + directory);
 			server = vertx.createHttpServer(new HttpServerOptions().setHost("127.0.0.1").setPort(0))
 					.requestHandler(request -> {
 						var running = router;

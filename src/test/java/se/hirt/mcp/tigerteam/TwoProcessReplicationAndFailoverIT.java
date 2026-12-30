@@ -654,7 +654,8 @@ class TwoProcessReplicationAndFailoverIT {
 			String hubTlsUrl = null;
 			for (String name : List.of("hub", "a", "b")) {
 				Path dir = Files.createDirectories(tempRoot.resolve(name));
-				servers.add(startServer(target, dir, hubTlsUrl, true, true, 0, operator));
+				servers.add(startServer(target, dir, hubTlsUrl, true, true, 0,
+						Map.of("TIGERTEAM_OPERATOR_TOKEN", operator)));
 				String url = "http://127.0.0.1:" + servers.getLast().boundHttpPort.get(20, TimeUnit.SECONDS);
 				urls.add(url);
 				String mode = name.equals("hub") ? "HUB" : "SPOKE";
@@ -785,7 +786,8 @@ class TwoProcessReplicationAndFailoverIT {
 		LaunchTarget target = resolveLaunchTarget();
 		Path hubDir = Files.createDirectories(tempRoot.resolve("hub"));
 		Path spokeDir = Files.createDirectories(tempRoot.resolve("spoke"));
-		SpawnedServer hub = startServer(target, hubDir, null, true, true, 0, operator), spoke = null;
+		SpawnedServer hub = startServer(target, hubDir, null, true, true, 0, Map.of("TIGERTEAM_OPERATOR_TOKEN",
+				operator, "TIGERTEAM_MODEL", "model-of-the-hub", "TIGERTEAM_EFFORT", "high")), spoke = null;
 		try {
 			String hubUrl = "http://127.0.0.1:" + hub.boundHttpPort.get(20, TimeUnit.SECONDS);
 			String tls = awaitCondition("the Hub", Duration.ofSeconds(15), () -> {
@@ -793,25 +795,30 @@ class TwoProcessReplicationAndFailoverIT {
 				return "HUB".equals(status.path("mode").asString()) && status.path("lanTlsUrl").isString()
 						? "https://127.0.0.1:" + URI.create(status.get("lanTlsUrl").asString()).getPort() : null;
 			});
-			spoke = startServer(target, spokeDir, tls, true, true, 0, operator);
+			spoke = startServer(target, spokeDir, tls, true, true, 0, Map.of("TIGERTEAM_OPERATOR_TOKEN", operator));
 			String url = "http://127.0.0.1:" + spoke.boundHttpPort.get(20, TimeUnit.SECONDS);
 			JsonNode status = awaitCondition("the Spoke", Duration.ofSeconds(15), () -> {
 				JsonNode now = signedLoopbackGetJson(url, "/api/cluster/status");
 				return "SPOKE".equals(now.path("mode").asString()) && now.path("activeHubUrl").asString("").equals(tls)
 						&& now.path("lanTlsUrl").isString() ? now : null;
 			});
-			callMcpTool(url, initializeMcpHttpSession(url), 2, "joinChannel",
+			var worker = callMcpTool(url, initializeMcpHttpSession(url), 2, "joinChannel",
 					Map.of("channel", "approvals-live", "agentId", "worker", "harness", "claude-code"));
+			assertEquals("", worker.path("member").path("model").asString("missing"),
+					"the environment of the Hub describes other agents");
+			assertEquals("", worker.path("member").path("effort").asString("missing"));
 
 			var waiting = approvalHook(target, spokeDir, "ls", 30);
 			var list = HttpRequest.newBuilder(URI.create(hubUrl + "/api/channels/approvals-live/approvals"))
 					.header("Authorization", "Bearer " + operator).timeout(Duration.ofSeconds(5)).build();
 			JsonNode request = awaitCondition("the request at the Hub", Duration.ofSeconds(20), () -> {
+				if (waiting.isDone())
+					return mapper.missingNode();
 				JsonNode found = mapper.readTree(client.send(list, HttpResponse.BodyHandlers.ofString()).body())
 						.path("approvals");
 				return found.isEmpty() ? null : found.get(0);
 			});
-			assertFalse(waiting.isDone());
+			assertFalse(waiting.isDone(), () -> "The hook gave up: " + waiting.join());
 			assertEquals("worker", request.path("requesterId").asString());
 			var allowed = decideAsOperator(hubUrl, operator, request.get("approvalId").asString(),
 					Map.of("decision", "ALLOW", "expectedFingerprint", request.get("fingerprint").asString()));
@@ -1178,12 +1185,12 @@ class TwoProcessReplicationAndFailoverIT {
 	private SpawnedServer startServer(
 		LaunchTarget target, Path dataDir, String optionalHubUrl, boolean lanEnabled, boolean peerElectionRpcEnabled,
 		int httpPort) throws IOException {
-		return startServer(target, dataDir, optionalHubUrl, lanEnabled, peerElectionRpcEnabled, httpPort, "");
+		return startServer(target, dataDir, optionalHubUrl, lanEnabled, peerElectionRpcEnabled, httpPort, Map.of());
 	}
 
 	private SpawnedServer startServer(
 		LaunchTarget target, Path dataDir, String optionalHubUrl, boolean lanEnabled, boolean peerElectionRpcEnabled,
-		int httpPort, String operatorToken) throws IOException {
+		int httpPort, Map<String, String> environment) throws IOException {
 		List<String> sysProps = List.of("-Dtigerteam.mdns.enabled=false",
 				"-Dtigerteam.peer-election-rpc-enabled=" + peerElectionRpcEnabled,
 				"-Dtigerteam.heartbeat-interval-seconds=1", "-Dtigerteam.lease-timeout-seconds=4",
@@ -1200,8 +1207,10 @@ class TwoProcessReplicationAndFailoverIT {
 		}
 		ProcessBuilder pb = new ProcessBuilder(buildCommand(target, sysProps, appArgs));
 		pb.redirectErrorStream(true);
-		if (!operatorToken.isEmpty())
-			pb.environment().put("TIGERTEAM_OPERATOR_TOKEN", operatorToken);
+		for (String name : List.of("TIGERTEAM_MODEL", "AGY_MODEL", "ANTHROPIC_MODEL", "OPENAI_MODEL",
+				"TIGERTEAM_EFFORT", "AGY_EFFORT", "CLAUDE_CODE_EFFORT_LEVEL"))
+			pb.environment().remove(name);
+		pb.environment().putAll(environment);
 		Process proc = pb.start();
 
 		CompletableFuture<Integer> portFuture = new CompletableFuture<>();

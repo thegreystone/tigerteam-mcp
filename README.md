@@ -332,6 +332,9 @@ for reviews, selectors and transfers.
   often one of the machines still runs an older version, or a machine with newer changes is running but cannot be
   reached. In that case check its firewall. After two consecutive election rounds where blocked callbacks cost it a
   majority, a machine pauses for 60 seconds.
+- **The log says `does not serve as Hub`.** The server could not save its promotion in the database, so it accepts no
+  changes as Hub. The message contains the database error. Check free disk space and the permissions of the data
+  directory.
 - **A machine is gone for good, or was reinstalled with a fresh data directory.** The others still count it for a
   majority. After 30 days without contact it loses its vote by itself (`TIGERTEAM_VOTER_TTL_DAYS`). To do that at once,
   open **Machines** in the Console of the Hub and click **Forget this machine**. All machines that are online need the

@@ -1001,7 +1001,7 @@ final class ApprovalStore {
 				result = change.run(tx.connection, clock.getAsLong(), emitted);
 				tx.commitHubChange();
 			} catch (SQLException e) {
-				throw new IllegalStateException("Failed to " + what, e);
+				throw new IllegalStateException("Failed to " + what + ": " + e.getMessage(), e);
 			}
 		}
 		store.fireMutations(emitted);

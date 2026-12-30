@@ -37,6 +37,7 @@ import java.nio.file.StandardCopyOption;
 import java.time.Instant;
 
 import io.quarkus.runtime.ShutdownEvent;
+import io.quarkus.runtime.StartupEvent;
 import io.quarkus.vertx.http.HttpServer;
 import io.quarkus.vertx.http.HttpServerStart;
 import io.vertx.ext.web.Router;
@@ -80,7 +81,8 @@ class HarnessApprovalBridge {
 
 	private final TigerTeamTlsAndAuth.ReplayGuard replays = new TigerTeamTlsAndAuth.ReplayGuard();
 	private volatile String key;
-	private boolean published, stopped;
+	private volatile boolean published;
+	private boolean stopped, warned;
 
 	// ── Files ──────────────────────────────────────────────────────────────
 
@@ -112,6 +114,19 @@ class HarnessApprovalBridge {
 		return now == 0 || startedAt == 0 || Math.abs(now - startedAt) <= 2000;
 	}
 
+	/**
+	 * The event below arrives some time after the port has opened. A hook looks for the files as
+	 * soon as its agent has a session, so a session comes after them.
+	 */
+	void onStart(
+		@Observes
+		StartupEvent event) {
+		eventHub.beforeSession(() -> {
+			if (!published)
+				publish(httpServer.get().getPort());
+		});
+	}
+
 	void onHttpServerStart(
 		@ObservesAsync
 		HttpServerStart start) {
@@ -135,8 +150,10 @@ class HarnessApprovalBridge {
 			write(with(base, ".json"), doc.toString());
 			published = true;
 		} catch (IOException | RuntimeException e) {
-			LOG.warnf("Approval hooks cannot reach this server, because %s is not usable: %s", base.getParent(),
-					e.getMessage());
+			if (!warned)
+				LOG.warnf("Approval hooks cannot reach this server, because %s is not usable: %s", base.getParent(),
+						e.getMessage());
+			warned = true;
 		}
 	}
 

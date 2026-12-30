@@ -127,6 +127,7 @@ Each member entry records:
 - **`effort`** — normalized to `minimal`, `low`, `medium`, `high`, `xhigh` (falls back to `TIGERTEAM_EFFORT` / `AGY_EFFORT` / `CLAUDE_CODE_EFFORT_LEVEL`).
 - **`harness`** — normalized to `agy` (aliases `antigravity`, `antigravity-cli`), `claude-code`, `codex`, `claude-desktop` (auto-detected from `ANTIGRAVITY_CLI`, `CLAUDECODE`, `CODEX_HOME`, or `TIGERTEAM_HARNESS` when omitted).
 - **`os` & `arch`** — normalized to `Windows`, `Linux`, `macOS`, `FreeBSD` and `x86_64` (aliases `amd64`, `x64`), `aarch64` (alias `arm64`), `x86`, `riscv64`. Automatically detected on the agent's local MCP node when omitted.
+- **Where defaults come from** — only the server that the agent is connected to fills in omitted values. The Hub stores what it receives, so its own environment and platform never describe an agent on another machine.
 - **`worktree` & `branch`** — automatically detected on the agent's local STDIO MCP node when omitted in `joinChannel` (honoring `TIGERTEAM_WORKTREE` / `TIGERTEAM_BRANCH`, walking up from `user.dir` to the enclosing `.git` directory or linked Git worktree `.git` `gitdir:` pointer file, detecting branch from an explicitly supplied local `worktree`, leaving omitted fields blank for shared HTTP `/mcp` sessions, and independently preserving existing `worktree` and `branch` values on reconnect).
 
 Coordinators can query matching online agents before delegating platform- or model-specific work:

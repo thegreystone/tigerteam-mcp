@@ -51,8 +51,10 @@ import org.junit.jupiter.api.io.TempDir;
 
 import io.quarkiverse.mcp.server.McpConnection;
 import io.quarkus.test.junit.QuarkusTest;
+import io.quarkus.vertx.http.HttpServer;
 import io.restassured.RestAssured;
 import io.restassured.response.Response;
+import jakarta.enterprise.inject.Instance;
 import jakarta.inject.Inject;
 import se.hirt.mcp.tigerteam.TigerTeamModel.ApprovalDecision;
 import se.hirt.mcp.tigerteam.TigerTeamModel.ApprovalRecord;
@@ -72,6 +74,8 @@ class HarnessApprovalBridgeTest {
 	TigerTeamClusterService cluster;
 	@Inject
 	HarnessApprovalBridge bridge;
+	@Inject
+	Instance<HttpServer> httpServer;
 	private final String ch = "approval-bridge-" + ++count;
 	private volatile McpConnection.Status session = McpConnection.Status.IN_OPERATION;
 	private Path base;
@@ -87,7 +91,11 @@ class HarnessApprovalBridgeTest {
 	}
 
 	private void bind(int id, String token) {
-		var connection = (McpConnection) Proxy.newProxyInstance(McpConnection.class.getClassLoader(),
+		eventHub.bindSession(connection(id), null, ch, "worker", token);
+	}
+
+	private McpConnection connection(int id) {
+		return (McpConnection) Proxy.newProxyInstance(McpConnection.class.getClassLoader(),
 				new Class<?>[] {McpConnection.class}, (proxy, method, args) -> switch (method.getName()) {
 				case "id", "toString" -> "bridge-connection-" + id;
 				case "status" -> session;
@@ -96,7 +104,6 @@ class HarnessApprovalBridgeTest {
 				case "equals" -> proxy == args[0];
 				default -> null;
 				});
-		eventHub.bindSession(connection, null, ch, "worker", token);
 	}
 
 	private Path file(String ending) {
@@ -443,6 +450,29 @@ class HarnessApprovalBridgeTest {
 			var view = Files.getFileAttributeView(file(".key"), java.nio.file.attribute.AclFileAttributeView.class);
 			assertFalse(CodexDeliveryState.othersMay(view.getAcl(), view.getOwner(), false));
 		}
+	}
+
+	/** A hook that finds no files tells its agent to join a channel, although it just did. */
+	@Test
+	void anAgentWithASessionFindsTheFiles(
+		@TempDir
+		Path dir) {
+		var early = new HarnessApprovalBridge();
+		early.httpServer = httpServer;
+		early.cluster = new TigerTeamClusterService();
+		early.eventHub = new TigerTeamEventHub();
+		early.store = new TigerTeamStore() {
+			@Override
+			public Path dataDirPath() {
+				return dir;
+			}
+		};
+		early.onStart(null);
+		Path address = HarnessApprovalBridge.runFile(dir, early.cluster.nodeId() + ".json");
+		assertFalse(Files.exists(address));
+		early.eventHub.bindSession(connection(4711), null, ch, "worker", null);
+		assertTrue(Files.exists(address));
+		early.unpublish();
 	}
 
 	@Test

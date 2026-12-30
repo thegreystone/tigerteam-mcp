@@ -419,6 +419,12 @@ with a different `--hub` address.
 - **Imports** of snapshots and deltas are refused while any process holds `hub.lock`. They ask under the SQLite writer
   lock, and again after making a copy, because that releases the lock. A promotion takes `hub.lock` before its first
   database write. It therefore starts either before the import, which is then refused, or from the imported rows.
+- **A promotion counts only once it is saved.** The epoch, its term and the name of this store as the source of the rows
+  are committed before the node serves as Hub, and so are the changes to locks, approvals and tasks that a new Hub makes.
+  If the database refuses one of them, for example because the disk is full, the node logs an `ERROR`, releases
+  `hub.lock` and keeps its role. A server that cannot save them at startup exits. A Hub that wins a merge already serves,
+  so it keeps its new epoch and tries the changes again with every heartbeat. Until they are saved, tasks are read-only
+  and `USE_HUB_TASKS` is refused.
 - **Late changes** are refused as well. A request can pass the Hub check just before the Hub steps down, and commit
   after the rows of its successor arrived. A process that was Hub saves no change on rows that another store wrote.
 - **An older version** does not check `hub.lock` when it imports. It can still replace the rows of a serving Hub without

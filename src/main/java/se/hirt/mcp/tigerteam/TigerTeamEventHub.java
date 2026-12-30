@@ -157,6 +157,14 @@ public class TigerTeamEventHub {
 		disconnectListeners.add(Objects.requireNonNull(listener, "listener"));
 	}
 
+	private volatile Runnable beforeSession = () -> {
+	};
+
+	/** The action runs before an agent gets a session, on the thread of the call. */
+	void beforeSession(Runnable action) {
+		beforeSession = action;
+	}
+
 	public void bindSession(McpConnection connection, McpLog log, String channel, String agentId) {
 		bindSession(connection, log, channel, agentId, null);
 	}
@@ -181,6 +189,7 @@ public class TigerTeamEventHub {
 		if (connection == null || connection.id() == null) {
 			return;
 		}
+		beforeSession.run();
 		String key = sessionKey(connection.id(), normChannel);
 		boolean persistent = !connection.isTransient();
 		sessionsByKey.compute(key, (k, prev) -> {

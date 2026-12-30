@@ -69,6 +69,8 @@ final class TigerTeamTaskHub {
 	private volatile Runnable signal = () -> {
 	};
 	private int reported, quorum, participants;
+	// The Hub has not finished its takeover yet. Reports are only collected.
+	private boolean waiting;
 	private boolean enough;
 	private Map<String, Object> conflicts = Map.of();
 
@@ -134,16 +136,28 @@ final class TigerTeamTaskHub {
 	void promote(long newEpoch, Map<String, TaskStamp> votes, int participants) {
 		List<StoreMutation> ready;
 		synchronized (store.writeLock) {
-			stop();
-			epoch = newEpoch;
-			this.participants = participants;
-			issue = "";
+			begin(newEpoch, votes, participants);
+			waiting = false;
 			store.publishTaskState(newEpoch, issue);
-			promoted = System.currentTimeMillis();
-			reports.putAll(votes);
-			ready = consider();
+			ready = consider(true);
 		}
 		publish(ready);
+	}
+
+	/**
+	 * Ends the tasks of the epoch before. They are read-only until {@link #finish} has assessed the
+	 * reports.
+	 */
+	void begin(long newEpoch, Map<String, TaskStamp> votes, int participants) {
+		synchronized (store.writeLock) {
+			stop();
+			epoch = newEpoch;
+			waiting = true;
+			this.participants = participants;
+			issue = "";
+			promoted = System.currentTimeMillis();
+			reports.putAll(votes);
+		}
 	}
 
 	void reported(String storage, TaskStamp state) {
@@ -154,7 +168,9 @@ final class TigerTeamTaskHub {
 			if (established || epoch == 0)
 				return;
 			reports.put(storage, state);
-			ready = consider();
+			if (waiting)
+				return;
+			ready = consider(false);
 		}
 		publish(ready);
 	}
@@ -164,13 +180,25 @@ final class TigerTeamTaskHub {
 	 * more.
 	 */
 	void votersChanged() {
+		assessAgain(false);
+	}
+
+	/** Goes on after {@link #begin} with all reports so far. Fails if the database refuses that. */
+	void finish() {
+		assessAgain(true);
+	}
+
+	private void assessAgain(boolean starting) {
 		if (established || epoch == 0)
 			return;
 		List<StoreMutation> ready;
 		synchronized (store.writeLock) {
 			if (established || epoch == 0)
 				return;
-			ready = consider();
+			if (waiting && !starting)
+				return;
+			ready = consider(starting);
+			waiting = false;
 		}
 		publish(ready);
 	}
@@ -203,7 +231,12 @@ final class TigerTeamTaskHub {
 		conflicts = ahead;
 	}
 
-	private List<StoreMutation> consider() {
+	/**
+	 * @param starting
+	 *            whether a database that refuses the change stops the promotion. Tasks that cannot
+	 *            be used and missing reports never do. They only keep the tasks read-only.
+	 */
+	private List<StoreMutation> consider(boolean starting) {
 		List<StoreMutation> events = new ArrayList<>();
 		try (var tx = store.beginWrite()) {
 			var c = tx.connection;
@@ -217,6 +250,8 @@ final class TigerTeamTaskHub {
 			issue = "";
 		} catch (Exception failure) {
 			issue = "Cannot establish task history. " + failure.getMessage();
+			if (starting && failure instanceof SQLException)
+				throw new IllegalStateException(issue, failure);
 			store.publishTaskState(epoch, issue);
 			return null;
 		}
@@ -381,6 +416,9 @@ final class TigerTeamTaskHub {
 				State before = TigerTeamTaskReplication.state(c, store.mapper);
 				boolean resolve = op.equals("updateTask") && "USE_HUB_TASKS".equals(str(a, "action"));
 				if (resolve) {
+					if (waiting)
+						throw new IllegalStateException(
+								"This Hub has not saved its takeover yet, so its tasks cannot be chosen. Try again later.");
 					assess(c);
 					if (established || !enough || conflicts.isEmpty() || !a.containsKey("taskHistoryId")
 							|| !before.history().equals(str(a, "taskHistoryId"))

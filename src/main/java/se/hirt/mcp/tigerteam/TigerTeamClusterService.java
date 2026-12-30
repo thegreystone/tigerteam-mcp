@@ -961,9 +961,15 @@ public class TigerTeamClusterService {
 			int hbSec = Math.max(1, config.heartbeatIntervalSeconds());
 
 			if (!config.clusterEnabled()) {
-				tryAcquireLocalHubFileLock();
-				long next = store.allocateNextHubEpoch(this.epoch);
-				promoteSelfToHubLocked(next);
+				// The process before this one can still be stopping.
+				long end = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(3500);
+				while (!tryAcquireLocalHubFileLock()) {
+					if (System.nanoTime() - end > 0 || shuttingDown.get())
+						throw new IllegalStateException("Another tigerteam-mcp server already uses the data directory "
+								+ store.dataDirPath() + ". With TIGERTEAM_CLUSTER_ENABLED=false, only one can."
+								+ " Stop the other one, or set another TIGERTEAM_DATA_DIR");
+				}
+				startOwnTermLocked(this.epoch);
 				bootstrapped.set(true);
 				sendOrRecordHeartbeat();
 				scheduleSafeFixedDelay("heartbeat", this::sendOrRecordHeartbeat, hbSec, hbSec);
@@ -1284,8 +1290,7 @@ public class TigerTeamClusterService {
 				this.verifiedReplicaReady = true;
 				this.verifiedLocalSeq = store.globalLastEventSeq();
 				tryAcquireLocalHubFileLock();
-				long next = store.allocateNextHubEpoch(epoch + 1L);
-				promoteSelfToHubLocked(next);
+				startOwnTermLocked(epoch + 1L);
 			}
 		}
 	}
@@ -1462,10 +1467,10 @@ public class TigerTeamClusterService {
 
 	/** A new Spoke can still be holding a temporary local ID before the first snapshot. */
 	String adoptedClusterId() {
-		synchronized (electionLock) {
-			return mode == ClusterMode.HUB || verifiedReplicaReady
-					|| store.readPersistedReplicaState().hasDurableVerifiedState() ? store.clusterId() : null;
-		}
+		// Without electionLock, which a search for a Hub can hold for seconds. The ID in the store changes only
+		// together with its rows, so this is the answer from before or after a change that happens meanwhile.
+		return mode == ClusterMode.HUB || verifiedReplicaReady
+				|| store.readPersistedReplicaState().hasDurableVerifiedState() ? store.clusterId() : null;
 	}
 
 	// Only the MCP tool and the operator console may ask for another node's view.
@@ -2819,8 +2824,13 @@ public class TigerTeamClusterService {
 		if (lease != null) {
 			floorEpoch = Math.max(floorEpoch, lease.epoch() + 1L);
 		}
-		long allocatedEpoch = store.allocateNextHubEpoch(floorEpoch);
-		promoteSelfToHubLocked(allocatedEpoch);
+		try {
+			startOwnTermLocked(floorEpoch);
+		} catch (IllegalStateException e) {
+			if (initialBoot)
+				throw e;
+			LOG.errorf("This node does not serve as Hub. %s", e.getMessage());
+		}
 		return null;
 	}
 
@@ -3367,24 +3377,32 @@ public class TigerTeamClusterService {
 					|| !nodeId.equals(state.votedForNodeId()))
 				return ClusterMerge.LATER;
 			try {
-				store.raiseHubEpoch(target, nodeId, voterGeneration, deadline);
+				// A Hub goes on serving. A Spoke has no tasks of its own to end.
+				store.raiseHubEpoch(target, nodeId, voterGeneration, deadline,
+						mode == ClusterMode.HUB ? () -> store.taskHub().begin(target, tasks, participants) : () -> {
+						});
 			} catch (IllegalStateException e) {
 				return e.getMessage();
 			}
 			if (mode != ClusterMode.HUB) {
 				// It finds the term that has just begun.
-				promoteSelfToHubLocked(target, granted, tasks, participants);
+				try {
+					promoteSelfToHubLocked(target, granted, tasks, participants);
+				} catch (IllegalStateException e) {
+					LOG.errorf("This node does not serve as Hub. %s", e.getMessage());
+					return e.getMessage();
+				}
 				lockForRound = false;
 				committed.run();
 				return null;
 			}
+			// This Hub already serves, and its new epoch is saved. Nothing after this can take the round back.
 			epoch = target;
 			activeHubEpoch = target;
 			committed.run();
 			resetStreamVersions();
-			store.taskHub().promote(target, tasks, participants);
-			store.rebaseReplicatedLockLeases(System.currentTimeMillis());
-			store.approvals().promoted();
+			unfinishedTakeover = () -> takeOver(store.taskHub()::finish);
+			finishTakeoverLocked();
 			writeHubLeaseFile();
 			updateMdnsAdvertisement();
 			return null;
@@ -3542,22 +3560,45 @@ public class TigerTeamClusterService {
 		return endpoint.port() > 0 ? endpoint.url() : localBaseUrl;
 	}
 
-	private void promoteSelfToHubLocked(long newEpoch) {
-		promoteSelfToHubLocked(newEpoch, Set.of());
+	/** Serves as Hub in a new epoch, without a vote. If that fails, nobody owns the directory. */
+	private void startOwnTermLocked(long floor) {
+		try {
+			promoteSelfToHubLocked(store.allocateNextHubEpoch(floor), Set.of(), Map.of(), 0);
+		} finally {
+			if (mode != ClusterMode.HUB)
+				releaseLocalHubFileLock();
+		}
 	}
 
-	private void promoteSelfToHubLocked(long newEpoch, Set<String> grantedStores) {
-		promoteSelfToHubLocked(newEpoch, grantedStores, Map.of(), 0);
-	}
-
+	/** If this fails, the node keeps its role. The caller then releases {@code hub.lock}. */
 	private void promoteSelfToHubLocked(
 		long newEpoch, Set<String> grantedStores, Map<String, TigerTeamModel.TaskStamp> taskReports, int participants) {
 		if (newEpoch < this.epoch) {
 			throw new IllegalStateException("Refusing to promote local node " + nodeId
 					+ " with superseded candidate epoch " + newEpoch + " below current epoch " + this.epoch);
 		}
+		// Waiting calls continue as soon as they see the mode. By then, everything that a Hub needs is saved.
+		long seq;
+		boolean stale;
+		try {
+			store.recordLocalHubLeadership(newEpoch);
+			detectLocalAddresses();
+			store.saveClusterVoter(store.storageInstanceId(), nodeId, advertisedClusterUrl(), reconcileSupport);
+			// The votes are the first leases. Without them, the changes below would count as isolated.
+			store.startHubGracePeriod(System.currentTimeMillis(), grantedStores);
+			takeOver(() -> store.taskHub().promote(newEpoch, taskReports, participants));
+			stale = staleCampaignAt != 0 && store.replicaHead().stale();
+			seq = store.globalLastEventSeq();
+		} catch (RuntimeException e) {
+			if (mode != ClusterMode.HUB) {
+				store.stopHubPruning();
+				store.taskHub().stop();
+			}
+			throw e;
+		}
+		unfinishedTakeover = null;
 		stopSpokeReplicationStream();
-		if (staleCampaignAt != 0 && store.replicaHead().stale())
+		if (stale)
 			LOG.warn("Elected with a proven log but possibly stale locks, replay records or tasks");
 		replicaSync.reset(null);
 		replicaFresh = true;
@@ -3567,31 +3608,51 @@ public class TigerTeamClusterService {
 		this.epoch = newEpoch;
 		this.activeHubEpoch = this.epoch;
 		this.activeHubNodeId = this.nodeId;
+		this.activeHubUrl = advertisedClusterUrl();
 		this.verifiedReplicaReady = true;
 		this.verifiedLeaderNodeId = this.nodeId;
-		this.verifiedLocalSeq = store.globalLastEventSeq();
+		this.verifiedLocalSeq = seq;
 		resetCampaignDelay();
-		store.startHubGracePeriod(System.currentTimeMillis(), grantedStores);
-		// Waiting calls continue as soon as they see the mode. Their changes belong to the term of this Hub.
-		store.recordLocalHubLeadership(this.epoch);
 		this.mode = ClusterMode.HUB;
 		awaitingFirstLeader = false;
-		detectLocalAddresses();
-		this.activeHubUrl = advertisedClusterUrl();
-		store.upsertClusterVoter(store.storageInstanceId(), this.nodeId, advertisedClusterUrl(), reconcileSupport);
-		store.taskHub().promote(newEpoch, taskReports, participants);
+		LOG.infof("Node %s elected as HUB (epoch=%d, seq=%d, loopback=%s, lanTls=%s)", nodeId, epoch, seq, localBaseUrl,
+				lan.url().isEmpty() ? "disabled" : lan.url());
+		// It serves from here on, so a failure to tell others about it must not look like a refusal.
+		try {
+			writeHubLeaseFile();
+			updateMdnsAdvertisement();
+			eventHub.onReplicatedSnapshotApplied();
+		} catch (RuntimeException e) {
+			LOG.warnf(e, "This Hub could not announce itself on this machine");
+		}
+	}
+
+	/** Saves what a new Hub changes in the rows of the previous one. It can run again. */
+	private void takeOver(Runnable tasks) {
 		// Lock leases copied from the previous Hub get a full lease from now: this node never saw their renewals.
 		int rebasedLocks = store.rebaseReplicatedLockLeases(System.currentTimeMillis());
 		if (rebasedLocks > 0) {
 			LOG.infof("Re-based %d replicated advisory lock lease(s) on promotion to HUB", rebasedLocks);
 		}
 		store.approvals().promoted();
+		tasks.run();
+	}
 
-		writeHubLeaseFile();
-		updateMdnsAdvertisement();
-		eventHub.onReplicatedSnapshotApplied();
-		LOG.infof("Node %s elected as HUB (epoch=%d, seq=%d, loopback=%s, lanTls=%s)", nodeId, epoch,
-				store.globalLastEventSeq(), localBaseUrl, lan.url().isEmpty() ? "disabled" : lan.url());
+	/** What a Hub that won a round could not save yet. Guarded by {@link #electionLock}. */
+	private volatile Runnable unfinishedTakeover;
+
+	private void finishTakeoverLocked() {
+		Runnable takeover = unfinishedTakeover;
+		if (takeover == null || mode != ClusterMode.HUB)
+			return;
+		try {
+			takeover.run();
+			unfinishedTakeover = null;
+		} catch (RuntimeException e) {
+			LOG.errorf(
+					"This Hub serves in epoch %d, but could not update locks, approvals or tasks. It tries again. %s",
+					epoch, e.getMessage());
+		}
 	}
 
 	void becomeSpoke(String leaderNodeId, String leaderUrl, long leaderEpoch) {
@@ -3644,6 +3705,7 @@ public class TigerTeamClusterService {
 		this.activeHubNodeId = leaderNodeId;
 		this.activeHubUrl = normUrl;
 		this.mode = ClusterMode.SPOKE;
+		unfinishedTakeover = null;
 		awaitingFirstLeader = false;
 		store.stopHubPruning();
 		store.taskHub().stop();
@@ -3808,13 +3870,20 @@ public class TigerTeamClusterService {
 		List<ChannelAgentRef> active, List<ChannelAgentRef> disconnected, long nowMs, long leaseMs, boolean attaching) {
 
 		if (mode == ClusterMode.HUB) {
+			if (unfinishedTakeover != null)
+				synchronized (electionLock) {
+					finishTakeoverLocked();
+				}
 			var head = store.replicaHead();
 			if (store.holdsForeignRows(head)) {
-				// Recording the promotion failed, and the store refuses changes until it succeeds. Nobody can
-				// import while this process holds hub.lock.
+				// An older version replaced the rows. The store refuses changes until this succeeds.
 				synchronized (electionLock) {
 					if (mode == ClusterMode.HUB && holdsLocalHubFileLock())
-						store.recordLocalHubLeadership(epoch);
+						try {
+							store.recordLocalHubLeadership(epoch);
+						} catch (IllegalStateException e) {
+							LOG.errorf("This Hub refuses changes. %s", e.getMessage());
+						}
 				}
 			}
 			NodeHeartbeatRequest hb = new NodeHeartbeatRequest(nodeId, ClusterMode.HUB, epoch, localBaseUrl,
@@ -4567,7 +4636,13 @@ public class TigerTeamClusterService {
 				campaignHealth.forEach((id, h) -> reports.put(id, h.taskState()));
 				for (var response : responses)
 					reports.put(response.voterStorageId(), response.taskState());
-				promoteSelfToHubLocked(term, granted, reports, alone ? granted.size() : 0);
+				try {
+					promoteSelfToHubLocked(term, granted, reports, alone ? granted.size() : 0);
+				} catch (IllegalStateException e) {
+					LOG.errorf("This node was elected but does not serve as Hub. %s", e.getMessage());
+					deferCampaign(leaderEpoch, leader);
+					return;
+				}
 			}
 			announce(peers, ballot.candidateEpoch());
 		} finally {
