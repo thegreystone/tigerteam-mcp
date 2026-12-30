@@ -68,7 +68,9 @@ same channel. Encrypted communication over TLS 1.3.
 - **Requests for permission:** An agent asks with `requestApproval` and waits for the coordinator or the operator. The
   Hub keeps a record of each request, and only that record counts as a decision, never a chat reply. In the web console
   you see the complete request before you allow it. The Hub can also hold requests for single tool calls, where a
-  permission works once, for the identical call. Hooks that send such calls from a harness are not part of this version.
+  permission works once, for the identical call. A
+  [hook for Claude Code and agy](docs/PROTOCOL_AND_ROLES.md#asking-the-channel-instead-of-a-local-prompt) sends such
+  calls to the channel, so an unattended agent does not wait at a prompt that nobody sees.
 - **Session GUIDs:** An `agentId` is a name that can be reset or released and then joined by another process. Every member entry
   also carries an `agentGuid`, an RFC 9562 UUIDv8 derived from the session's token hash, so you can tell one session of
   `codex` from the next. It appears in `joinChannel`, `getChannelState`, `listAgents` and the web console, and it is

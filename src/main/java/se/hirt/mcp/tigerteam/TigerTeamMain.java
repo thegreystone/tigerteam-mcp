@@ -66,6 +66,12 @@ public final class TigerTeamMain {
 			System.exit(TigerTeamWatch.run(args, System.out, System.err));
 			return;
 		}
+		if (java.util.Arrays.stream(args).anyMatch(arg -> arg.split("=", 2)[0].equals("--approval-hook"))) {
+			// Otherwise the first logger warns on stderr, where a harness can show it.
+			System.setProperty("java.util.logging.manager", "org.jboss.logmanager.LogManager");
+			System.exit(TigerTeamApprovalHook.run(args, System.in, System.out, System.err));
+			return;
+		}
 		applyZeroConfigBootstrap(args, System.console() != null, System.getenv(), System.getProperties(),
 				TigerTeamMain::isTcpPortAvailable);
 		Quarkus.run(args);

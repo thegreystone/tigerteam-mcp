@@ -48,7 +48,7 @@ import tools.jackson.databind.node.ObjectNode;
 record ApprovalAction(String harness, String tool, String cwd, String json, String fingerprint) {
 	static final int MAX_BYTES = 64 * 1024;
 
-	private static final JsonMapper EXACT = JsonMapper.builder().enable(StreamReadFeature.STRICT_DUPLICATE_DETECTION)
+	static final JsonMapper EXACT = JsonMapper.builder().enable(StreamReadFeature.STRICT_DUPLICATE_DETECTION)
 			.enable(DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS)
 			.enable(DeserializationFeature.USE_BIG_INTEGER_FOR_INTS)
 			.enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS).build();
@@ -61,8 +61,11 @@ record ApprovalAction(String harness, String tool, String cwd, String json, Stri
 			throw new IllegalArgumentException("The tool input must be a JSON object");
 		ObjectNode fields = (ObjectNode) parsed;
 		// Free text that a model words differently at each attempt. It has no effect on the command.
+		// Only for these two tools: a tool of an MCP server can have a field of the same name that matters.
 		if ("claude-code".equals(harness) && "Bash".equals(tool))
 			fields.remove("description");
+		if ("agy".equals(harness) && "run_command".equals(tool))
+			fields.remove("toolSummary");
 		ObjectNode action = NODES.objectNode();
 		action.put("harness", harness);
 		action.put("tool", tool);

@@ -755,6 +755,101 @@ class TwoProcessReplicationAndFailoverIT {
 		}
 	}
 
+	/** Runs the hook as a harness does, and returns its output once it has ended. */
+	private CompletableFuture<String> approvalHook(LaunchTarget target, Path dataDir, String command, int wait)
+			throws Exception {
+		Process hook = new ProcessBuilder(buildCommand(target, List.of(),
+				List.of("--approval-hook", "claude-code", "--channel", "approvals-live", "--agent", "worker",
+						"--data-dir", dataDir.toString(), "--wait", Integer.toString(wait))))
+				.redirectError(ProcessBuilder.Redirect.DISCARD).start();
+		try (var in = hook.getOutputStream()) {
+			in.write(mapper.writeValueAsBytes(Map.of("cwd", "/w", "hook_event_name", "PermissionRequest", "tool_name",
+					"Bash", "tool_input", Map.of("command", command))));
+		}
+		return CompletableFuture.supplyAsync(() -> {
+			try {
+				String out = new String(hook.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+				assertEquals(0, hook.waitFor());
+				return out;
+			} catch (IOException | InterruptedException e) {
+				throw new IllegalStateException(e);
+			}
+		});
+	}
+
+	@Test
+	void aHarnessHookGetsItsDecisionFromAnotherMachine(
+		@TempDir
+		Path tempRoot) throws Exception {
+		String operator = "operator-of-the-hook";
+		LaunchTarget target = resolveLaunchTarget();
+		Path hubDir = Files.createDirectories(tempRoot.resolve("hub"));
+		Path spokeDir = Files.createDirectories(tempRoot.resolve("spoke"));
+		SpawnedServer hub = startServer(target, hubDir, null, true, true, 0, operator), spoke = null;
+		try {
+			String hubUrl = "http://127.0.0.1:" + hub.boundHttpPort.get(20, TimeUnit.SECONDS);
+			String tls = awaitCondition("the Hub", Duration.ofSeconds(15), () -> {
+				JsonNode status = signedLoopbackGetJson(hubUrl, "/api/cluster/status");
+				return "HUB".equals(status.path("mode").asString()) && status.path("lanTlsUrl").isString()
+						? "https://127.0.0.1:" + URI.create(status.get("lanTlsUrl").asString()).getPort() : null;
+			});
+			spoke = startServer(target, spokeDir, tls, true, true, 0, operator);
+			String url = "http://127.0.0.1:" + spoke.boundHttpPort.get(20, TimeUnit.SECONDS);
+			JsonNode status = awaitCondition("the Spoke", Duration.ofSeconds(15), () -> {
+				JsonNode now = signedLoopbackGetJson(url, "/api/cluster/status");
+				return "SPOKE".equals(now.path("mode").asString()) && now.path("activeHubUrl").asString("").equals(tls)
+						&& now.path("lanTlsUrl").isString() ? now : null;
+			});
+			callMcpTool(url, initializeMcpHttpSession(url), 2, "joinChannel",
+					Map.of("channel", "approvals-live", "agentId", "worker", "harness", "claude-code"));
+
+			var waiting = approvalHook(target, spokeDir, "ls", 30);
+			var list = HttpRequest.newBuilder(URI.create(hubUrl + "/api/channels/approvals-live/approvals"))
+					.header("Authorization", "Bearer " + operator).timeout(Duration.ofSeconds(5)).build();
+			JsonNode request = awaitCondition("the request at the Hub", Duration.ofSeconds(20), () -> {
+				JsonNode found = mapper.readTree(client.send(list, HttpResponse.BodyHandlers.ofString()).body())
+						.path("approvals");
+				return found.isEmpty() ? null : found.get(0);
+			});
+			assertFalse(waiting.isDone());
+			assertEquals("worker", request.path("requesterId").asString());
+			var allowed = decideAsOperator(hubUrl, operator, request.get("approvalId").asString(),
+					Map.of("decision", "ALLOW", "expectedFingerprint", request.get("fingerprint").asString()));
+			assertEquals(200, allowed.statusCode(), allowed.body());
+			assertTrue(waiting.get(20, TimeUnit.SECONDS).contains("\"behavior\":\"allow\""));
+			assertTrue(approvalHook(target, spokeDir, "ls", 0).get(20, TimeUnit.SECONDS).contains("is pending"));
+			// The Hub's machine has no session of the agent.
+			assertTrue(approvalHook(target, hubDir, "ls", 0).get(20, TimeUnit.SECONDS).contains("Join the channel"));
+
+			// The listener for other machines does not have the routes.
+			var lan = HttpClient.newBuilder().sslContext(TigerTeamTlsAndAuth.createClusterClientSslContext()).build();
+			String lanUrl = "https://127.0.0.1:" + URI.create(status.get("lanTlsUrl").asString()).getPort();
+			for (var expected : Map
+					.of(HarnessApprovalBridge.SESSION, 404, HarnessApprovalBridge.DECIDE, 404, "/api/cluster/rpc", 401)
+					.entrySet())
+				assertEquals(expected.getValue(),
+						lan.send(
+								HttpRequest.newBuilder(URI.create(lanUrl + expected.getKey()))
+										.header("Content-Type", "application/json").timeout(Duration.ofSeconds(5))
+										.POST(HttpRequest.BodyPublishers.ofString("{}")).build(),
+								HttpResponse.BodyHandlers.discarding()).statusCode(),
+						expected.getKey());
+
+			spoke.process().destroy();
+			assertTrue(spoke.process().waitFor(20, TimeUnit.SECONDS));
+			// Windows ends a process without a shutdown. The files then stay until the next start.
+			if (!System.getProperty("os.name", "").toLowerCase().contains("win"))
+				try (var left = Files.list(spokeDir.resolve("run"))) {
+					assertEquals(List.of(), left.toList(), "a normal shutdown removes the files");
+				}
+			assertTrue(approvalHook(target, spokeDir, "ls", 0).get(20, TimeUnit.SECONDS).contains("Join the channel"));
+		} finally {
+			if (spoke != null)
+				spoke.close();
+			hub.close();
+		}
+	}
+
 	@Test
 	void threeProcessesWithIsolatedSpokesFailClosedOnHubCrashAndConvergeWhenHubReturns(
 		@TempDir

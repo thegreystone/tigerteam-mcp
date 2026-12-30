@@ -206,7 +206,7 @@ final class CodexDeliveryState implements AutoCloseable {
 	}
 
 	/** A new file with a name of its own. Existing files are never opened or deleted for this. */
-	private static Path scratch(Path file) throws IOException {
+	static Path scratch(Path file) throws IOException {
 		String prefix = "." + file.getFileName() + ".";
 		if (posix(file.getParent()))
 			return Files.createTempFile(file.getParent(), prefix, ".tmp",

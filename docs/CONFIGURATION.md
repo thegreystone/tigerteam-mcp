@@ -52,6 +52,8 @@
 | `TIGERTEAM_MODEL` | — | *(auto-detected)* | Optional default LLM model name (e.g. `Gemini Carbon`) when omitted in `joinChannel`. |
 | `TIGERTEAM_EFFORT` | — | *(auto-detected)* | Optional default reasoning effort (`minimal`, `low`, `medium`, `high`, `xhigh`) when omitted in `joinChannel`. |
 
+The options of `--approval-hook`, which asks the channel instead of showing a permission prompt, are described under [Asking the channel instead of a local prompt](PROTOCOL_AND_ROLES.md#asking-the-channel-instead-of-a-local-prompt). The hook uses `TIGERTEAM_DATA_DIR` too.
+
 ---
 
 ## 2. Common Deployment Recipes

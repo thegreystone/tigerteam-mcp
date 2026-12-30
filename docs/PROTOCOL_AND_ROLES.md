@@ -418,7 +418,7 @@ The Hub keeps one record for each request. Only the record is a decision. A mess
 | `listApprovals(channel, state?, requesterId?)` | Any member | The newest 200 matching records. `open` lists every request of the channel that still waits, without its action. |
 | `waitForApproval(channel, approvalId, timeoutSeconds?)` | Any member | Returns when the request is no longer `PENDING`, or at the timeout. Check `state`. |
 
-**Two types.** A `QUESTION` is advice: nothing enforces the answer, and it does not replace the approval prompt of a harness. An `ACTION` is one exact tool call of a harness. No MCP tool creates one. Hooks that do are not part of this version.
+**Two types.** A `QUESTION` is advice: nothing enforces the answer, and it does not replace the approval prompt of a harness. An `ACTION` is one exact tool call of a harness. No MCP tool creates one. Only the [hook of a harness](#asking-the-channel-instead-of-a-local-prompt) does.
 
 **Who decides.** Nobody can decide their own request. The operator can decide everything in the web console. The coordinator can answer questions and deny tool calls. Whether the coordinator can also allow tool calls is the operator's choice for each channel, under **Approvals** in the console:
 
@@ -443,6 +443,50 @@ After each change of the Hub the last two are suspended until the operator confi
 **Limits.** This records and routes decisions. It is no sandbox: without `TIGERTEAM_OPERATOR_TOKEN`, every process of the same user on the Hub's machine can act as the operator, so an agent that can run `curl` there could allow its own request. Set the token, and `TIGERTEAM_APPROVAL_ALLOW_REQUIRES_OPERATOR_TOKEN=true`, if that matters.
 
 **Mixed versions.** Under a Hub without approvals the tools fail with a message that names it, and `approvalsAvailable` is `false`. `PERMISSION_REQUEST` messages still work there.
+
+### Asking the channel instead of a local prompt
+
+An agent that works unattended can stop at a permission prompt that nobody sees. With `--approval-hook`, the harness asks the channel instead: the same program runs as a hook, sends the exact tool call as an `ACTION` request, waits for the decision and gives it to the harness. The agent must have joined the channel through a TigerTeam server on this machine, because the hook acts for that session.
+
+**Claude Code**, in the project's `.claude/settings.local.json`. `onFailure` needs Claude Code 2.1.295:
+
+```json
+{"hooks": {"PermissionRequest": [{"matcher": "Bash|PowerShell|Edit|Write|NotebookEdit", "hooks": [{
+  "type": "command",
+  "command": "/path/to/tigerteam-mcp-server --approval-hook claude-code --channel team --agent claude --wait 120",
+  "timeout": 150, "onFailure": "block"}]}]}}
+```
+
+**agy**, in `.agents/hooks.json`:
+
+```json
+{"tigerteam-approvals": {"PreToolUse": [{"matcher": "run_command", "hooks": [{
+  "type": "command",
+  "command": "/path/to/tigerteam-mcp-server --approval-hook agy --channel team --agent gemini --wait 120",
+  "timeout": 150}]}]}}
+```
+
+- **Timeout.** Set it 30 seconds above `--wait`. agy stops a hook after 30 seconds by default, and it runs the call if a hook is missing, is stopped or fails.
+- **One agent per hook.** `--agent` names the session that the hook acts for. Two sessions on one machine need a hook in their own project each.
+- **TigerTeam's own tools.** The server must be called `tigerteam` or `tigerteam-mcp` in the configuration of the harness. Put `mcp__tigerteam__*` on the allow list of Claude Code. An agent that needs a permission to read its permission cannot continue.
+- **Which calls.** Claude Code asks its hook only when it would show a prompt. agy asks before every call, so commands in its sandbox, reading, searching files and TigerTeam's own tools stay with its own rules, and commands with `BypassSandbox` go to the channel. An approval is given to agy as `auto_approve`, because `allow` there still shows the prompt. An allowed call still has to pass the deny rules and the sandbox of the harness.
+
+| Option | Meaning |
+|---|---|
+| `--channel NAME`, `--agent ID` | The session. With one of them, a missing session means no permission. |
+| `--mode team\|auto` | `auto` is the default without a name: the hook leaves the harness alone if no agent on this machine is in a channel, and acts for the session if there is exactly one. |
+| `--wait SECONDS` | How long to wait for the decision, 120 by default, at most 3600. |
+| `--on-unavailable deny\|local` | If no decision is possible, for example without a Hub: deny (default), or the harness's own prompt. |
+| `--never-route REGEX` | Deny a matching call here and do not send it. Can be repeated. |
+| `--data-dir DIR`, `--endpoint http://127.0.0.1:PORT` | Which server, if it does not use the default directory or if there are several. |
+
+**If the decision takes longer.** The call is denied with the text that the request is pending. The request stays open, the decision mentions the agent, and the identical call then runs without a new request. Only the text that describes a command does not count for this: `description` of `Bash` in Claude Code and `toolSummary` of `run_command` in agy.
+
+**Secrets.** Every member can read a request. The hook therefore denies a call that seems to contain a credential, such as a private key, a token of a common service, a password in a URL or `NAME_TOKEN=value`, and does not send it. This and `--never-route` also apply to calls that would stay with agy's own rules, such as messages to the channel. Only the `reconnectToken` of `joinChannel` is allowed. This helps against accidents and finds only common forms. Let commands read secrets from files or variables.
+
+**How the hook finds the server.** Each server writes its loopback address and a random key to `<data-dir>/run/`, readable only by the same user, and removes both when it stops. The key opens only the two routes of the hook, on the loopback listener. The hook sends the call to exactly one server and believes only answers that are signed with that key. If one of several servers does not answer, no decision is possible, because it could hold the same session. `--endpoint` names the right one.
+
+Other harnesses have no such hook yet. Codex threads that are started with `--watch --codex` decline what needs approval.
 
 ### Channel tasks
 

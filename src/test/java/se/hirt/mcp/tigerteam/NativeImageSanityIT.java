@@ -438,6 +438,19 @@ class NativeImageSanityIT {
 			assertTrue(mapper.readTree(docRevsResp.body()).path("revisions").size() >= 2,
 					"Expected >=2 PLAN.md revisions in native mode: " + docRevsResp.body());
 
+			// 10. The approval hook as a process of its own, with the call of a harness on stdin
+			Process hook = new ProcessBuilder(binary.toAbsolutePath().toString(), "--approval-hook", "agy", "--channel",
+					"native-smoke", "--agent", "gemini", "--data-dir", tempDataDir.toString(), "--wait", "0").start();
+			try (var in = hook.getOutputStream()) {
+				in.write(("{\"cwd\":\"/w\",\"hookEventName\":\"PreToolUse\",\"toolCall\":{\"name\":\"run_command\","
+						+ "\"args\":{\"CommandLine\":\"ls\",\"BypassSandbox\":true}}}")
+						.getBytes(StandardCharsets.UTF_8));
+			}
+			String verdict = new String(hook.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+			assertEquals(0, hook.waitFor());
+			assertEquals("deny", mapper.readTree(verdict).path("decision").asString(""), verdict);
+			assertTrue(verdict.contains("is pending"), verdict);
+
 			HttpResponse<String> mcpHttpInit = http.send(HttpRequest.newBuilder(URI.create(loopbackBaseUrl + "/mcp"))
 					.timeout(Duration.ofSeconds(5)).header("Content-Type", "application/json")
 					.header("Accept", "application/json, text/event-stream")
