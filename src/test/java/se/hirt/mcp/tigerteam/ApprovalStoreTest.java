@@ -31,6 +31,7 @@ package se.hirt.mcp.tigerteam;
 import java.lang.reflect.Proxy;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -747,7 +748,8 @@ class ApprovalStoreTest {
 	}
 
 	/**
-	 * The full constructors from before approvals. Code that was compiled with them still works.
+	 * The full constructors from before approvals, and from before carried items. Code that was
+	 * compiled with them still works.
 	 */
 	@Test
 	void theFormerWireConstructorsStillWork() throws Exception {
@@ -756,14 +758,16 @@ class ApprovalStoreTest {
 		copy.importClusterSnapshotWithOutcome(store.exportClusterSnapshot("hub", 5));
 		var sent = ReplicaDelta.Request.from(copy.replicaHead(), true);
 		request(LS);
-		formerConstructor(store.exportClusterSnapshot("hub", 5), 3);
-		formerConstructor(store.exportDelta("hub", 5, sent), 4);
+		for (String last : List.of("quietProgress", "approvalPolicies"))
+			formerConstructor(store.exportClusterSnapshot("hub", 5), last);
+		for (String last : List.of("quietProgress", "approvalIds"))
+			formerConstructor(store.exportDelta("hub", 5, sent), last);
 	}
 
-	private static void formerConstructor(Object now, int added) throws Exception {
+	private static void formerConstructor(Object now, String last) throws Exception {
 		var parts = now.getClass().getRecordComponents();
-		int before = parts.length - added;
-		assertEquals("quietProgress", parts[before - 1].getName());
+		int before = 1 + Arrays.stream(parts).map(p -> p.getName()).toList().indexOf(last);
+		assertTrue(before > 0 && before < parts.length);
 		var types = new Class<?>[before];
 		var values = new Object[before];
 		for (int i = 0; i < before; i++) {

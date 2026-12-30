@@ -261,6 +261,19 @@ public class OperatorWebConsole {
 			});
 		});
 
+		// The copy and its job are on this machine, so this one does not need the Hub.
+		router.post("/api/history-copies/retry").handler(bodyHandler).handler(ctx -> {
+			if (!authorizeOperator(ctx, true)) {
+				return;
+			}
+			runBlocking(ctx, () -> {
+				String file = str(parseBody(ctx).get("file"));
+				if (file == null || !cluster.carryOver().retry(file))
+					throw new IllegalArgumentException("No failed carry-over for this copy on this machine");
+				writeJson(ctx, 200, Map.of("file", file, "carryOver", CarryOver.WAITING));
+			});
+		});
+
 		router.get("/api/channels/:channel/reserved-members").handler(ctx -> {
 			if (!authorizeOperator(ctx, false)) {
 				return;

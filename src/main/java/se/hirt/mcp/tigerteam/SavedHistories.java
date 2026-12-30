@@ -93,12 +93,13 @@ final class SavedHistories {
 	static List<SplitReport> waiting(Connection c, String node) throws SQLException {
 		Map<String, SplitReport> reports = new LinkedHashMap<>();
 		try (Statement st = c.createStatement();
-				var rs = st.executeQuery(
-						"SELECT file,channel,changes,at_least,saved_at FROM " + TABLE + " ORDER BY saved_at,file")) {
+				var rs = st.executeQuery("SELECT file,channel,changes,at_least,saved_at,file IN (SELECT file FROM "
+						+ CarryOver.TABLE + ") FROM " + TABLE + " ORDER BY saved_at,file")) {
 			while (rs.next()) {
 				String file = rs.getString(1), channel = rs.getString(2), at = rs.getString(5);
+				Boolean carryOver = rs.getBoolean(6) ? true : null;
 				var report = reports.computeIfAbsent(file,
-						f -> new SplitReport(node, f, at, new LinkedHashMap<>(), new LinkedHashSet<>()));
+						f -> new SplitReport(node, f, at, new LinkedHashMap<>(), new LinkedHashSet<>(), carryOver));
 				report.changes().put(channel, rs.getInt(3));
 				if (rs.getBoolean(4))
 					report.atLeast().add(channel);
@@ -118,13 +119,17 @@ final class SavedHistories {
 		String machine = WorkingAlone.host(report.node());
 		int changes = report.changes().get(channel);
 		boolean atLeast = report.atLeast() != null && report.atLeast().contains(channel);
+		boolean carryOver = Boolean.TRUE.equals(report.carryOver());
 		Map<String, Object> details = new LinkedHashMap<>();
 		details.put("kind", KIND);
-		details.put("subject", "Changes from " + machine + " were not taken over");
+		details.put("subject",
+				"Changes from " + machine + (carryOver ? " are being carried over" : " were not taken over"));
 		details.put("body",
 				(atLeast ? "At least " : "") + (changes == 1 ? "1 change" : changes + " changes") + " made on "
 						+ machine + " while it worked apart from the other machines " + (changes == 1 ? "is" : "are")
-						+ " not in this channel. A complete copy is on that machine: " + report.file());
+						+ " not in this channel. " + (carryOver
+								? "Messages and documents follow now, and then a summary as a reply to this. " : "")
+						+ "A complete copy is on that machine: " + report.file());
 		details.put("machine", machine);
 		details.put("changes", changes);
 		if (atLeast)
@@ -134,8 +139,8 @@ final class SavedHistories {
 		return details;
 	}
 
-	/** The newest copies first. */
-	static List<HistoryCopy> list(Path dataDir) {
+	/** The newest copies first. {@code jobs} has the progress of those that are carried over. */
+	static List<HistoryCopy> list(Path dataDir, Map<String, CarryOver.Job> jobs) {
 		Path folder = dataDir.resolve(FOLDER);
 		if (!Files.isDirectory(folder))
 			return List.of();
@@ -143,8 +148,10 @@ final class SavedHistories {
 		try (var files = Files.newDirectoryStream(folder, "*.{db,json}")) {
 			for (Path file : files) {
 				try {
+					var job = jobs.get(file.toString());
 					copies.add(new HistoryCopy(file.toString(), Files.size(file),
-							Files.getLastModifiedTime(file).toInstant().toString()));
+							Files.getLastModifiedTime(file).toInstant().toString(), job == null ? null : job.state(),
+							job == null || job.reason().isEmpty() ? null : job.reason()));
 				} catch (IOException gone) {
 					// Somebody removes old copies right now.
 				}

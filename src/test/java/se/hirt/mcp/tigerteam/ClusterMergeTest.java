@@ -244,11 +244,123 @@ class ClusterMergeTest extends ClusterTestNodes {
 				n[i].post("hub " + i + " says " + k);
 		}
 		cut.clear();
-		// The third one made most changes. The two last voters are off, so nobody has a majority.
-		joined(n[2], n[0], n[1]);
-		// It may have followed the second one for a while, and that history also ended.
-		assertTrue(n[0].copies() >= 1 && n[0].copies() <= 2);
-		assertEquals(1, n[1].copies());
+		// The two last voters are off, so nobody has a majority. The one with most changes wins, and the work that
+		// a Hub has taken over from another one counts too.
+		await(() -> "not one Hub: " + state(), 30,
+				() -> List.of(n[0], n[1], n[2]).stream().filter(Node::hub).count() == 1);
+		var hub = List.of(n[0], n[1], n[2]).stream().filter(Node::hub).findFirst().orElseThrow();
+		var others = List.of(n[0], n[1], n[2]).stream().filter(node -> node != hub).toArray(Node[]::new);
+		joined(hub, others);
+		// Whatever the order was, everything arrives once.
+		await(() -> "not carried over: " + texts(hub), 30, () -> texts(hub).size() >= 6);
+		joined(hub, others);
+		for (Node node : List.of(n[0], n[1], n[2]))
+			assertEquals(List.of("hub 0 says 0", "hub 1 says 0", "hub 1 says 1", "hub 2 says 0", "hub 2 says 1",
+					"hub 2 says 2"), texts(node));
+		assertEquals(0, hub.copies());
+	}
+
+	/** All messages without the first line of those that were carried over. */
+	private static List<String> texts(Node node) {
+		return node.store.pollEventsWithCursor(CH, 0, 500, java.util.Set.of(), null).events().stream()
+				.filter(e -> "operator".equals(e.actorId()) && e.details().get("body") != null)
+				.map(e -> e.details().get("body").toString().replaceFirst("(?s)^> \\*Carried.*?\\*\n\n", "")).sorted()
+				.toList();
+	}
+
+	@Test
+	void aFormerHubBringsItsLastMessage() throws Exception {
+		var n = cluster(3);
+		Node old = n[0], hub = n[1];
+		old.start();
+		old.serve();
+		old.post("everybody has this");
+		separate(List.of(old), List.of(hub, n[2]));
+		old.post("nobody else has this");
+		old.halt();
+		hub.start();
+		hub.serve();
+		n[2].start();
+		joined(hub, n[2]);
+		hub.post("the next Hub");
+		cut.clear();
+		old.open();
+		old.start();
+		await(() -> "not carried over: " + state(), 25, () -> n[2].tookOver("nobody else has this"));
+		joined(hub, old, n[2]);
+		assertTrue(old.has("the next Hub"));
+		await("no summary", 10, () -> old.has("Work from "));
+		await("not done", 10, () -> CarryOver.DONE
+				.equals(old.cluster.getLocalClusterStatus().historyCopies().getFirst().carryOver()));
+		assertEquals(1, texts(old).stream().filter("nobody else has this"::equals).count());
+	}
+
+	@Test
+	void anotherHubTakesOverInTheMiddle() throws Exception {
+		var n = cluster(3);
+		Node lone = n[0], hub = n[1], next = n[2];
+		separate(List.of(lone), List.of(hub, next));
+		hub.start();
+		hub.serve();
+		next.start();
+		joined(hub, next);
+		hub.post("majority");
+		lone.start();
+		lone.serve();
+		for (int i = 0; i < 450; i++)
+			lone.post("message " + (1000 + i));
+		await("majority", 8, () -> hub.store.hasLiveVoterMajority(System.currentTimeMillis()));
+		var calls = new java.util.concurrent.atomic.AtomicInteger();
+		sending = request -> {
+			// The Hub has a part of the messages that nobody else has yet.
+			if (request.equals("0>1" + CarryOver.PATH) && calls.incrementAndGet() == 3) {
+				cut.add("0>1");
+				cut.add("2>1");
+				cut.add("1>0");
+				cut.add("1>2");
+			}
+		};
+		cut.clear();
+		await("not started", 30, () -> calls.get() >= 3);
+		await(() -> "no other Hub: " + state(), 40, () -> next.hub() || lone.hub());
+		Node leader = next.hub() ? next : lone;
+		await(() -> "not all: " + texts(leader).size() + state(), 40, () -> texts(leader).size() >= 451);
+		cut.clear();
+		// Either of the two Hubs can win. The other one then brings what the winner does not have.
+		await(() -> "not one history: " + state(), 60,
+				() -> List.of(n).stream().filter(Node::hub).count() == 1 && texts(lone).equals(texts(hub))
+						&& texts(next).equals(texts(hub))
+						&& List.of(n).stream().flatMap(node -> node.store.historyCopies().stream())
+								.allMatch(copy -> CarryOver.DONE.equals(copy.carryOver())));
+		var expected = java.util.stream.IntStream.range(0, 450).mapToObj(i -> "message " + (1000 + i)).toList();
+		assertEquals(expected, texts(hub).stream().filter(t -> t.startsWith("message")).toList());
+		assertEquals(1, texts(hub).stream().filter("majority"::equals).count());
+	}
+
+	@Test
+	void anOlderHubLeavesTheWorkInTheCopy() throws Exception {
+		var n = cluster(3);
+		Node lone = n[0], hub = n[1];
+		separate(List.of(lone), List.of(hub, n[2]));
+		hub.support = ClusterVoters.CONFIRMS;
+		hub.start();
+		hub.serve();
+		n[2].start();
+		joined(hub, n[2]);
+		hub.post("majority");
+		lone.start();
+		lone.serve();
+		lone.post("from the other side");
+		await("majority", 8, () -> hub.store.hasLiveVoterMajority(System.currentTimeMillis()));
+		cut.clear();
+		joined(hub, lone, n[2]);
+		await("no copy", 10, () -> lone.copies() == 1);
+		Thread.sleep(3000);
+		assertEquals(CarryOver.WAITING, lone.cluster.getLocalClusterStatus().historyCopies().getFirst().carryOver());
+		assertFalse(hub.tookOver("from the other side"));
+		// The same Hub after an update.
+		hub.cluster.setReconcileSupportForTest(ClusterMerge.SUPPORT);
+		await("not carried over", 15, () -> lone.tookOver("from the other side"));
 	}
 
 	@Test

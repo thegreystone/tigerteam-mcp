@@ -777,6 +777,16 @@ public class TigerTeamClusterService {
 					.onSuccess(res -> writeJson(ctx, 200, res)).onFailure(err -> writeError(ctx, err));
 		});
 
+		router.post(CarryOver.PATH).handler(bodyHandler).handler(ctx -> {
+			if (!authorizeClusterRequest(ctx, tlsServer, true) || !requireActiveHubForClusterEndpoint(ctx))
+				return;
+			ctx.vertx()
+					.executeBlocking(
+							() -> takeOver(mapper.readValue(ctx.body().asString(), TigerTeamModel.CarryRequest.class)),
+							false)
+					.onSuccess(res -> writeJson(ctx, 200, res)).onFailure(err -> writeError(ctx, err));
+		});
+
 		router.post("/api/cluster/announce-leader").handler(bodyHandler).handler(ctx -> {
 			if (!authorizeClusterRequest(ctx, tlsServer, true)) {
 				return;
@@ -1002,6 +1012,7 @@ public class TigerTeamClusterService {
 		scheduleSafeFixedDelay("spoke-health", this::checkSpokeHubHealth, 2, 2);
 		alone().restart();
 		scheduleSafeFixedDelay("alone", () -> background(alone()::tick), 1, 1);
+		scheduleSafeFixedDelay("carry-over", () -> background(carryOver()::tick), 2, 1);
 		scheduleSafeFixedDelay("network", () -> background(this::followNetworkChange), 5, 5);
 	}
 
@@ -1354,6 +1365,69 @@ public class TigerTeamClusterService {
 
 	HistorySide historyForTest(HistorySide other) {
 		return merge().side(other, List.of());
+	}
+
+	private volatile CarryOver carryOver;
+
+	CarryOver carryOver() {
+		var current = carryOver;
+		return current != null ? current : createCarryOver();
+	}
+
+	private synchronized CarryOver createCarryOver() {
+		if (carryOver == null)
+			carryOver = new CarryOver(new CarryOver.Node() {
+				@Override
+				public String nodeId() {
+					return TigerTeamClusterService.this.nodeId();
+				}
+
+				@Override
+				public CarryOver.Hub carryTarget() {
+					return TigerTeamClusterService.this.carryTarget();
+				}
+
+				@Override
+				public void reportSavedHistories() {
+					TigerTeamClusterService.this.reportSavedHistories();
+				}
+
+				@Override
+				public boolean stopping() {
+					return shuttingDown.get();
+				}
+			}, store, mapper);
+		return carryOver;
+	}
+
+	/** During a merge round, it waits like every other change. */
+	private TigerTeamModel.CarryReply takeOver(TigerTeamModel.CarryRequest request) {
+		if (merge().holding())
+			merge().awaitOutcome();
+		if (mode != ClusterMode.HUB)
+			throw new IllegalStateException(nodeId + " is not a Hub");
+		return store.carried().handle(request);
+	}
+
+	private CarryOver.Hub carryTarget() {
+		if (mode == ClusterMode.HUB)
+			return this::takeOver;
+		String url = activeHubUrl, hub = activeHubNodeId;
+		long term = activeHubEpoch;
+		if (!verifiedReplicaReady || !replicaFresh || !isRemotePeerUrl(url))
+			return null;
+		HubHealth h = health(url, 1200);
+		if (h == null || h.mode() != ClusterMode.HUB || h.reconcile() == null
+				|| h.reconcile().version() < CarryOver.CARRIES)
+			return null;
+		return request -> {
+			var response = sendClusterRequest(url, "POST", CarryOver.PATH, mapper.writeValueAsBytes(request),
+					Duration.ofSeconds(30), HttpResponse.BodyHandlers.ofString(), hub, term,
+					Map.of("Content-Type", "application/json"));
+			if (response.statusCode() != 200)
+				throw new IOException("The Hub answered with HTTP " + response.statusCode());
+			return mapper.readValue(response.body(), TigerTeamModel.CarryReply.class);
+		};
 	}
 
 	String mergeNotice() {

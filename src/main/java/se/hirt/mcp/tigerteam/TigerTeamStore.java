@@ -170,6 +170,12 @@ public class TigerTeamStore implements AutoCloseable {
 		return approvals;
 	}
 
+	private final CarriedItems carried = new CarriedItems(this);
+
+	CarriedItems carried() {
+		return carried;
+	}
+
 	TigerTeamTaskHub taskHub() {
 		return taskHub;
 	}
@@ -322,6 +328,30 @@ public class TigerTeamStore implements AutoCloseable {
 		}
 	}
 
+	/**
+	 * Changes of the Markdown mirrors that belong to the current transaction. Only a commit makes
+	 * them.
+	 */
+	private final List<Runnable> mirrorChanges = new ArrayList<>();
+
+	int mirrorChanges() {
+		return mirrorChanges.size();
+	}
+
+	/** After going back to a savepoint: forgets the changes made since then. */
+	void forgetMirrorChanges(int before) {
+		mirrorChanges.subList(before, mirrorChanges.size()).clear();
+	}
+
+	private void changeMirrors() {
+		for (var change : mirrorChanges)
+			try {
+				change.run();
+			} catch (RuntimeException e) {
+				LOG.warn("The change was saved, but document mirroring failed", e);
+			}
+	}
+
 	final class WriteTransaction implements AutoCloseable {
 		final Connection connection;
 		private final long baseline;
@@ -351,6 +381,7 @@ public class TigerTeamStore implements AutoCloseable {
 			finished = true;
 			if (changed)
 				committedWrites++;
+			changeMirrors();
 		}
 
 		void commitHubChange() throws SQLException {
@@ -390,6 +421,7 @@ public class TigerTeamStore implements AutoCloseable {
 				discardWriter();
 				throw failure;
 			} finally {
+				mirrorChanges.clear();
 				lastWriteNanos = System.nanoTime();
 				writing = false;
 			}
@@ -1179,7 +1211,7 @@ public class TigerTeamStore implements AutoCloseable {
 		Set<String> atLeast = Set.of();
 		long quiet = local.progress() - split.progress();
 		if (quiet > 0) {
-			var channels = channelsWithChangedTasks(conn, local, split);
+			var channels = changedTasks(conn, local, split).keySet();
 			// One counter covers the quiet reports of all channels. So their number is only known for one channel.
 			if (channels.size() == 1)
 				changes.merge(channels.iterator().next(), (int) Math.min(quiet, Integer.MAX_VALUE), Integer::sum);
@@ -1191,8 +1223,11 @@ public class TigerTeamStore implements AutoCloseable {
 		return new SavedHistories.Changes(changes, atLeast);
 	}
 
-	/** A quiet progress report leaves no event. Only its task shows the channel. */
-	private Set<String> channelsWithChangedTasks(Connection conn, ClusterHistory.Tail local, ClusterHistory.Split split)
+	/**
+	 * How many tasks per channel have changed. A quiet progress report leaves no event, only its
+	 * task shows the channel.
+	 */
+	static Map<String, Integer> changedTasks(Connection conn, ClusterHistory.Tail local, ClusterHistory.Split split)
 			throws SQLException {
 		var later = new LinkedHashSet<String>();
 		for (var term : local.terms()) {
@@ -1201,7 +1236,7 @@ public class TigerTeamStore implements AutoCloseable {
 			else
 				later.add(term.termId());
 		}
-		var channels = new LinkedHashSet<String>();
+		var channels = new LinkedHashMap<String, Integer>();
 		try (Statement st = conn.createStatement(); ResultSet rs = st.executeQuery("""
 				SELECT channel, json_extract(payload,'$.lastChange.termId'),
 					json_extract(payload,'$.lastChange.taskRevision') FROM channel_tasks ORDER BY channel
@@ -1210,7 +1245,7 @@ public class TigerTeamStore implements AutoCloseable {
 				String term = rs.getString(2);
 				if (term != null && (later.contains(term)
 						|| term.equals(split.termId()) && rs.getLong(3) > split.taskRevision()))
-					channels.add(rs.getString(1));
+					channels.merge(rs.getString(1), 1, Integer::sum);
 			}
 		}
 		return channels;
@@ -1281,8 +1316,27 @@ public class TigerTeamStore implements AutoCloseable {
 		}
 	}
 
+	/** Changes a table that belongs to this store alone and is not replicated. */
+	int updateLocal(String sql, Object ... values) {
+		synchronized (writeLock) {
+			try (var tx = beginWrite(); var p = tx.connection.prepareStatement(sql)) {
+				for (int i = 0; i < values.length; i++)
+					p.setObject(i + 1, values[i]);
+				int changed = p.executeUpdate();
+				tx.finish();
+				return changed;
+			} catch (SQLException e) {
+				throw new IllegalStateException("Cannot update the local state", e);
+			}
+		}
+	}
+
 	List<TigerTeamModel.HistoryCopy> historyCopies() {
-		return SavedHistories.list(dataDirPath);
+		try (Connection conn = openConnection()) {
+			return SavedHistories.list(dataDirPath, CarryOver.jobs(conn));
+		} catch (SQLException e) {
+			throw new IllegalStateException("Cannot read the state of the saved histories", e);
+		}
 	}
 
 	/** Voters without a valid lease. */
@@ -1766,8 +1820,13 @@ public class TigerTeamStore implements AutoCloseable {
 				}
 				if (history != null)
 					ClusterHistory.copied(conn, history, copy);
-				if (local.known() && other.known())
-					SavedHistories.add(conn, copy, changedChannels(conn, local, ClusterHistory.split(local, other)));
+				if (local.known() && other.known()) {
+					var split = ClusterHistory.split(local, other);
+					SavedHistories.add(conn, copy, changedChannels(conn, local, split));
+					// Without a common term, nobody can tell what is new in it.
+					if (split.termId() != null)
+						CarryOver.add(conn, copy, split);
+				}
 				backupError = null;
 				return true;
 			} catch (Exception e) {
@@ -1780,8 +1839,7 @@ public class TigerTeamStore implements AutoCloseable {
 		void committed() {
 			committed = true;
 			if (copy != null)
-				LOG.warnf("The Hub does not have all local changes. Saved a copy for manual reconciliation in %s",
-						copy);
+				LOG.warnf("The Hub does not have all local changes. Saved a copy in %s", copy);
 		}
 
 		@Override
@@ -2185,7 +2243,7 @@ public class TigerTeamStore implements AutoCloseable {
 		}
 	}
 
-	private ChannelEvent findEventBySeqInTx(Connection conn, long seq) throws SQLException {
+	ChannelEvent findEventBySeqInTx(Connection conn, long seq) throws SQLException {
 		try (PreparedStatement ps = conn.prepareStatement(
 				"""
 						SELECT seq, channel, event_type, actor_id, target_id, summary, details_json, mentions_json, created_at, channel_seq, housekeeping
@@ -2334,14 +2392,15 @@ public class TigerTeamStore implements AutoCloseable {
 		}
 	}
 
-	private static final Map<String, List<String>> STALE_OPERATIONS = Map.of("channels", List.of("INSERT", "DELETE"),
-			"channel_locks", List.of("INSERT", "UPDATE", "DELETE"), "processed_requests",
-			List.of("INSERT", "UPDATE", "DELETE"), ReservedMembers.TABLE, List.of("INSERT", "UPDATE", "DELETE"),
-			ClusterHistory.TABLE, List.of("INSERT", "UPDATE", "DELETE"), "cluster_meta",
-			List.of("UPDATE OF task_digest", "UPDATE OF quiet_progress"), "cluster_voters",
-			List.of("UPDATE OF pending_change", "UPDATE OF last_contact_ms"), ApprovalStore.REQUESTS,
-			List.of("INSERT", "UPDATE", "DELETE"), ApprovalStore.POLICY, List.of("INSERT", "UPDATE", "DELETE"),
-			ApprovalStore.EXACT, List.of("INSERT", "UPDATE", "DELETE"));
+	private static final List<String> EVERY_CHANGE = List.of("INSERT", "UPDATE", "DELETE");
+	private static final Map<String, List<String>> STALE_OPERATIONS = Map.ofEntries(
+			Map.entry("channels", List.of("INSERT", "DELETE")), Map.entry("channel_locks", EVERY_CHANGE),
+			Map.entry("processed_requests", EVERY_CHANGE), Map.entry(ReservedMembers.TABLE, EVERY_CHANGE),
+			Map.entry(ClusterHistory.TABLE, EVERY_CHANGE),
+			Map.entry("cluster_meta", List.of("UPDATE OF task_digest", "UPDATE OF quiet_progress")),
+			Map.entry("cluster_voters", List.of("UPDATE OF pending_change", "UPDATE OF last_contact_ms")),
+			Map.entry(ApprovalStore.REQUESTS, EVERY_CHANGE), Map.entry(ApprovalStore.POLICY, EVERY_CHANGE),
+			Map.entry(ApprovalStore.EXACT, EVERY_CHANGE), Map.entry(CarriedItems.TABLE, EVERY_CHANGE));
 
 	private static String staleTrigger(String table, String operation) {
 		return "stale_" + table + "_" + operation.replace(' ', '_');
@@ -2366,7 +2425,8 @@ public class TigerTeamStore implements AutoCloseable {
 				"idx_channel_events_channel_cseq", "idx_channel_events_channel_seq", "idx_member_offline_event",
 				"voter_generation_INSERT", "voter_generation_DELETE", "voter_generation_CHANGE", ReservedMembers.TABLE,
 				ClusterHistory.TABLE, ClusterHistory.COPIES, ClusterHistory.SOURCE_TRIGGER, HistoryResets.TABLE,
-				SavedHistories.TABLE, ApprovalStore.REQUESTS, ApprovalStore.POLICY, ApprovalStore.EXACT)))
+				SavedHistories.TABLE, ApprovalStore.REQUESTS, ApprovalStore.POLICY, ApprovalStore.EXACT,
+				CarriedItems.TABLE, CarryOver.TABLE)))
 			return false;
 		if (!hasColumn(st.getConnection(), "channel_members", "last_tool_call_at")
 				|| !hasColumn(st.getConnection(), "channel_members", "waiting_until_ms")
@@ -2685,6 +2745,8 @@ public class TigerTeamStore implements AutoCloseable {
 				ReservedMembers.init(conn);
 				ClusterHistory.init(conn);
 				ApprovalStore.init(conn);
+				CarriedItems.init(conn);
+				CarryOver.init(conn);
 				// Persistent guards also run for older binaries sharing this file.
 				for (var entry : STALE_OPERATIONS.entrySet()) {
 					String table = entry.getKey();
@@ -4712,7 +4774,7 @@ public class TigerTeamStore implements AutoCloseable {
 						ps.setString(2, docName);
 						ps.executeUpdate();
 					}
-					deleteMirroredDocument(channel, docName);
+					mirrorChanges.add(() -> deleteMirroredDocument(channel, docName));
 					touchChannel(conn, channel, now);
 
 					ChannelEvent ev = insertEvent(conn, channel, EventType.DOCUMENT_DELETED, actorId, docName,
@@ -5255,7 +5317,7 @@ public class TigerTeamStore implements AutoCloseable {
 							}
 							ThreadAccumulator acc = byRoot.computeIfAbsent(rootSeq, k -> new ThreadAccumulator());
 							acc.replyCount++;
-							if (!ApprovalStore.bySystem(ev)) {
+							if (!ApprovalStore.bySystem(ev) && !CarriedItems.carried(ev)) {
 								acc.replyActors.add(ev.actorId());
 								if (TigerTeamModel.OPERATOR_ACTOR.equals(ev.actorId())) {
 									acc.hasOperatorAdvice = true;
@@ -5348,7 +5410,7 @@ public class TigerTeamStore implements AutoCloseable {
 								continue;
 							}
 							replyCount++;
-							if (!ApprovalStore.bySystem(ev)) {
+							if (!ApprovalStore.bySystem(ev) && !CarriedItems.carried(ev)) {
 								participants.add(ev.actorId());
 								allReplyActorIds.add(ev.actorId());
 								if (TigerTeamModel.OPERATOR_ACTOR.equals(ev.actorId())) {
@@ -5398,6 +5460,9 @@ public class TigerTeamStore implements AutoCloseable {
 	}
 
 	public static boolean matchesAgentAttention(ChannelEvent ev, String agentId, boolean isCoordinator) {
+		// Old work is no reason to wake somebody. The summary does that once.
+		if (CarriedItems.carried(ev))
+			return false;
 		if (ev.type() == EventType.COORDINATOR_CHANGED) {
 			return true;
 		}
@@ -6373,6 +6438,15 @@ public class TigerTeamStore implements AutoCloseable {
 		Connection conn, String channel, String docName, String mimeType, String content, Long expectedVersion,
 		AccessLevel coordAcc, AccessLevel collabAcc, Map<String, AccessLevel> initialAgentGrants, String actorId,
 		String changeSummary, String now, List<StoreMutation> emitted) throws SQLException {
+		return upsertDocumentInternal(conn, channel, docName, mimeType, content, expectedVersion, coordAcc, collabAcc,
+				initialAgentGrants, actorId, changeSummary, now, emitted, Map.of());
+	}
+
+	/** {@code more} is added to the details of the event. */
+	DocumentSummary upsertDocumentInternal(
+		Connection conn, String channel, String docName, String mimeType, String content, Long expectedVersion,
+		AccessLevel coordAcc, AccessLevel collabAcc, Map<String, AccessLevel> initialAgentGrants, String actorId,
+		String changeSummary, String now, List<StoreMutation> emitted, Map<String, Object> more) throws SQLException {
 		RawDocRow existing = findRawDoc(conn, channel, docName);
 		if (expectedVersion != null && expectedVersion >= 0) {
 			long actual = existing == null ? 0L : existing.version;
@@ -6461,7 +6535,7 @@ public class TigerTeamStore implements AutoCloseable {
 			rev.executeUpdate();
 		}
 
-		mirrorDocumentToDisk(channel, docName, utf8);
+		mirrorChanges.add(() -> mirrorDocumentToDisk(channel, docName, utf8));
 
 		Map<String, Object> details = new LinkedHashMap<>();
 		details.put("document", docName);
@@ -6469,6 +6543,7 @@ public class TigerTeamStore implements AutoCloseable {
 		details.put("sizeBytes", utf8.length);
 		details.put("sha256", sha);
 		details.put("summary", changeSummary);
+		details.putAll(more);
 		ChannelEvent ev = insertEvent(conn, channel, isNew ? EventType.DOCUMENT_CREATED : EventType.DOCUMENT_UPDATED,
 				actorId, docName,
 				actorId + (isNew ? " created " : " updated ") + docName + " (v" + nextVersion + "): " + changeSummary,
@@ -6651,7 +6726,7 @@ public class TigerTeamStore implements AutoCloseable {
 		}
 	}
 
-	private RawDocRow findRawDoc(Connection conn, String channel, String docName) throws SQLException {
+	RawDocRow findRawDoc(Connection conn, String channel, String docName) throws SQLException {
 		try (PreparedStatement ps = conn.prepareStatement("""
 				SELECT channel, name, mime_type, content, version, size_bytes, sha256,
 				       coordinator_access, collaborator_access, created_by, updated_by, updated_at
@@ -6666,8 +6741,7 @@ public class TigerTeamStore implements AutoCloseable {
 		}
 	}
 
-	private Map<String, AccessLevel> loadAgentOverrides(Connection conn, String channel, String docName)
-			throws SQLException {
+	Map<String, AccessLevel> loadAgentOverrides(Connection conn, String channel, String docName) throws SQLException {
 		Map<String, AccessLevel> out = new LinkedHashMap<>();
 		try (PreparedStatement ps = conn.prepareStatement("""
 				SELECT agent_id, access_level
@@ -6960,7 +7034,7 @@ public class TigerTeamStore implements AutoCloseable {
 				new DocumentAcl(row.coordinatorAccess, row.collaboratorAccess, overrides));
 	}
 
-	private ChannelEvent readEvent(ResultSet rs) throws SQLException {
+	ChannelEvent readEvent(ResultSet rs) throws SQLException {
 		Map<String, Object> details;
 		List<String> mentions;
 		try {
@@ -6979,7 +7053,15 @@ public class TigerTeamStore implements AutoCloseable {
 				rs.getInt("housekeeping") != 0 ? Boolean.TRUE : null);
 	}
 
-	private String toJson(Object value) {
+	Map<String, Object> fromJson(String json) {
+		try {
+			return mapper.readValue(json, MAP_TYPE);
+		} catch (RuntimeException e) {
+			throw new IllegalStateException("Unreadable JSON in the database", e);
+		}
+	}
+
+	String toJson(Object value) {
 		try {
 			return mapper.writeValueAsString(value);
 		} catch (Exception e) {
@@ -6987,7 +7069,7 @@ public class TigerTeamStore implements AutoCloseable {
 		}
 	}
 
-	private static Set<String> listChannelMemberIds(Connection conn, String channel) throws SQLException {
+	static Set<String> listChannelMemberIds(Connection conn, String channel) throws SQLException {
 		Set<String> ids = new LinkedHashSet<>();
 		try (PreparedStatement ps = conn.prepareStatement("SELECT agent_id FROM channel_members WHERE channel = ?")) {
 			ps.setString(1, channel);
@@ -8247,6 +8329,7 @@ public class TigerTeamStore implements AutoCloseable {
 				List<ChannelLock> locks = exportLocksInTx(conn, System.currentTimeMillis());
 				List<ReplicatedReservedMember> reserved = ReservedMembers.list(conn);
 				var approvalRows = ApprovalStore.export(conn, request == null ? null : request.version());
+				var carriedRows = CarriedItems.export(conn, request == null ? null : request.version());
 				// Terms change only with the epoch. A replica that names ours has them all.
 				var terms = request != null && request.term() != null ? null : ClusterHistory.export(conn, hubEpoch);
 
@@ -8263,7 +8346,7 @@ public class TigerTeamStore implements AutoCloseable {
 							omitTasks ? null : taskState.ancestors(), replica.version(), replica.error(), reserved,
 							request.version(), request.seq(), omitTasks, List.copyOf(changed.keySet()),
 							ReplicaDelta.digest(conn), terms, replica.quietProgress(), approvalRows.records(),
-							approvalRows.sessions(), approvalRows.policies(), approvalRows.ids());
+							approvalRows.sessions(), approvalRows.policies(), approvalRows.ids(), carriedRows);
 				}
 				return new ClusterSnapshot(hubNodeId, hubEpoch, maxSeq, dataDirPath.toString(), exportedClusterId,
 						exportedStorageId, channels, members, memberTokenHashes, documents, events, voters,
@@ -8272,7 +8355,7 @@ public class TigerTeamStore implements AutoCloseable {
 						taskState.stamp().taskRevision(), taskState.stamp().taskDigest(), taskState.history(),
 						taskState.ancestors(), replica.version(), replica.error(), reserved, terms,
 						replica.quietProgress(), approvalRows.records(), approvalRows.sessions(),
-						approvalRows.policies());
+						approvalRows.policies(), carriedRows);
 			} finally {
 				conn.rollback();
 			}
@@ -8489,6 +8572,7 @@ public class TigerTeamStore implements AutoCloseable {
 						}
 						ReservedMembers.replace(conn, snapshot.reservedMembers());
 						ApprovalStore.install(conn, snapshot.approvalRows());
+						CarriedItems.install(conn, snapshot.carriedItems());
 						var mirrors = mirrorHashes(conn);
 						var installed = finishImport(conn, snapshot, incomplete, true);
 						tx.finish();
@@ -8526,6 +8610,7 @@ public class TigerTeamStore implements AutoCloseable {
 					installEvents(conn, ordered, false);
 					installSmallTables(conn, snapshot);
 					ApprovalStore.install(conn, snapshot.approvalRows());
+					CarriedItems.install(conn, snapshot.carriedItems());
 
 					long importedMaxSeq = ordered.isEmpty() ? 0L : ordered.get(ordered.size() - 1).seq();
 					boolean seqVerified = (importedMaxSeq == snapshot.globalLastSeq());
@@ -8673,6 +8758,7 @@ public class TigerTeamStore implements AutoCloseable {
 				installSmallTables(conn, rows);
 				if (!ApprovalStore.install(conn, delta.approvalRows()))
 					return Outcome.FULL;
+				CarriedItems.install(conn, delta.carriedItems());
 				boolean replace = action == TigerTeamTaskReplication.Import.REPLACE;
 				boolean tasksFollow = replace || keptTasksFollow(conn, local, rows);
 				if (replace)
@@ -8975,7 +9061,7 @@ public class TigerTeamStore implements AutoCloseable {
 		insertProcessedRequestsInTx(conn, snapshot);
 	}
 
-	private record RawDocRow(String channel, String name, String mimeType, String content, long version, int sizeBytes,
+	record RawDocRow(String channel, String name, String mimeType, String content, long version, int sizeBytes,
 			String sha256, AccessLevel coordinatorAccess, AccessLevel collaboratorAccess, String createdBy,
 			String updatedBy, String updatedAt) {
 	}

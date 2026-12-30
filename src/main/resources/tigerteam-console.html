@@ -370,8 +370,9 @@
           </details>
           <details id="savedCopies" style="display:none">
             <summary id="savedCopiesSummary"></summary>
-            <div class="muted" style="margin-top:5px">Changes from before two Hubs joined. Folder <code>isolated-backups</code> in the data directory:</div>
+            <div class="muted" style="margin-top:5px">Changes from before two Hubs joined, on this machine. Folder <code>isolated-backups</code> in the data directory:</div>
             <div id="savedCopiesList" style="margin-top:5px;display:flex;flex-direction:column;gap:3px;overflow-wrap:anywhere"></div>
+            <div id="savedCopiesErr" class="inline-err"></div>
           </details>
         </div>
 
@@ -1412,7 +1413,8 @@
 
     while (i < len) {
       const ch = text[i];
-    if (ctx?.mode==='message' && ch==='T' && (i===0 || !isIdentChar(text[i-1]))) {
+    // Task numbers in an old message belong to the history of the other machine.
+    if (ctx?.mode==='message' && !ctx.carriedOver && ch==='T' && (i===0 || !isIdentChar(text[i-1]))) {
       const hit=/^T-\d{1,12}\b/.exec(text.slice(i,i+15));
       if(hit){flushText(i);parent.appendChild(taskRef(hit[0],hit[0]));i+=hit[0].length;bufStart=i;continue;}
     }
@@ -1691,6 +1693,7 @@
     }
     const ctx = {
       mode: options.mode || 'document',
+      carriedOver: options.carriedOver === true,
       eventMentionsLower: mentionsLower
     };
     const root = makeEl('div', 'md-body');
@@ -1705,7 +1708,8 @@
     if (cached) {
       return cloneInteractiveMarkdown(cached);
     }
-    const rendered = renderMarkdown(body, { mode: 'message', mentions: ev.mentions || [] });
+    const rendered = renderMarkdown(body, { mode: 'message', mentions: ev.mentions || [],
+      carriedOver: Boolean(ev.details && ev.details.carriedOver) });
     if (messageRenderCache.size > 600) messageRenderCache.clear();
     messageRenderCache.set(cacheKey, rendered);
     return cloneInteractiveMarkdown(rendered);
@@ -2601,6 +2605,8 @@
     if (rawKind === 'SUGGESTION') return { cls: 'kind-SUGGESTION', label: '💡 SUGGESTION' };
     if (rawKind === 'ADVICE') return { cls: 'kind-ADVICE', label: '🧭 ADVICE' };
     if (rawKind === 'PERMISSION_REQUEST') return { cls: 'kind-PERMISSION_REQUEST', label: '🔐 PERMISSION REQUEST' };
+    if (rawKind === 'CARRIED_OVER') return { cls: 'kind-CHAT', label: 'OLD MESSAGE' };
+    if (rawKind === 'CARRY_OVER_SUMMARY') return { cls: 'kind-DIRECTIVE', label: 'CARRIED OVER' };
     return { cls: 'kind-' + rawKind, label: rawKind };
   }
 
@@ -3296,13 +3302,56 @@
     }
   }
 
+  let retryingCopy = null;
+  let savedCopiesShown = '';
+
+  async function retryCarryOver(file) {
+    if (retryingCopy !== null) return;
+    retryingCopy = file;
+    showInlineError('savedCopiesErr', null);
+    renderSavedCopies();
+    try {
+      await api('/api/history-copies/retry', { method: 'POST', body: JSON.stringify({ file }) });
+      await loadChannels();
+    } catch (err) {
+      showInlineError('savedCopiesErr', 'Could not start again \u2014 '
+        + (err && err.message ? err.message : 'request failed'));
+    } finally {
+      retryingCopy = null;
+      renderSavedCopies();
+    }
+  }
+
+  const CARRY_OVER_TEXT = {
+    WAITING: 'waiting to be carried over',
+    RUNNING: 'being carried over',
+    DONE: 'carried over',
+    FAILED: 'not carried over'
+  };
+
   function renderSavedCopies() {
     const copies = Array.isArray(clusterStatus.historyCopies) ? clusterStatus.historyCopies : [];
+    // A poll without a change must not take the focus from a button.
+    const shown = JSON.stringify([copies, retryingCopy]);
+    if (shown === savedCopiesShown) return;
+    savedCopiesShown = shown;
     byId('savedCopies').style.display = copies.length ? 'block' : 'none';
     byId('savedCopiesSummary').textContent = 'Saved histories (' + copies.length + ')';
     byId('savedCopiesList').replaceChildren(...copies.map(c => {
       const row = makeEl('div', 'muted', c.file);
       row.title = 'Saved ' + c.savedAt + ', ' + (c.sizeBytes / 1048576).toFixed(1) + ' MB';
+      if (c.carryOver) {
+        row.appendChild(document.createTextNode(' \u00B7 ' + (CARRY_OVER_TEXT[c.carryOver] || c.carryOver)
+          + (c.carryOverReason ? ': ' + c.carryOverReason : '')));
+      }
+      if (c.carryOver === 'FAILED') {
+        const retry = makeEl('button', 'ghost', 'Try again');
+        retry.type = 'button';
+        retry.disabled = retryingCopy !== null;
+        retry.addEventListener('click', () => retryCarryOver(c.file));
+        row.appendChild(document.createTextNode(' '));
+        row.appendChild(retry);
+      }
       return row;
     }));
   }

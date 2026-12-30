@@ -71,6 +71,14 @@ final class ClusterHistory {
 			return known() ? terms.getLast().termId() : null;
 		}
 
+		/** Whether an event of this term is also in this history, under the same number. */
+		boolean has(String termId, long seq) {
+			for (int i = 0; i < terms.size(); i++)
+				if (terms.get(i).termId().equals(termId))
+					return seq <= end(i).seq();
+			return false;
+		}
+
 		private Split end(int term) {
 			if (term + 1 == terms.size())
 				return new Split(terms.get(term).termId(), seq, progress, taskRevision);

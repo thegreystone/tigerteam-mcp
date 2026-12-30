@@ -274,8 +274,18 @@ abstract class ClusterTestNodes {
 			cluster.postMessage(CH, "operator", "CHAT", null, text, List.of(), null, null);
 		}
 
+		/** Whether this history has the text itself, and did not take it over from another one. */
 		boolean has(String text) {
+			return has(text, false);
+		}
+
+		boolean tookOver(String text) {
+			return has(text, true);
+		}
+
+		private boolean has(String text, boolean carried) {
 			return store.pollEventsWithCursor(CH, 0, 500, Set.of(), null).events().stream()
+					.filter(e -> CarriedItems.carried(e) == carried)
 					.anyMatch(e -> e.summary().contains(text) || String.valueOf(e.details()).contains(text));
 		}
 

@@ -70,10 +70,11 @@ final class ClusterMerge {
 
 	/**
 	 * What a store supports. 1: these rounds. 2: it also understands a pending change of the voters
-	 * and reports the version of the rows it holds, see {@link ClusterVoters}. Any value is enough
+	 * and reports the version of the rows it holds, see {@link ClusterVoters}. 3: as Hub, it also
+	 * takes over the work of a history that gave way, see {@link CarryOver}. Any value is enough
 	 * for a round.
 	 */
-	static final int SUPPORT = ClusterVoters.CONFIRMS;
+	static final int SUPPORT = CarryOver.CARRIES;
 	static final String PATH = "/api/cluster/reconcile";
 	static final String EXCHANGE = "EXCHANGE", PREPARE = "PREPARE", YIELD = "YIELD", GRANT = "GRANT", HINT = "HINT";
 	/**

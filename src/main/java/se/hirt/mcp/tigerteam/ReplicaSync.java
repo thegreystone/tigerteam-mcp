@@ -326,12 +326,17 @@ final class ReplicaSync implements AutoCloseable {
 	}
 
 	static <T> T withLock(Path directory, Work<T> work) throws Exception {
-		Path lock = directory.toRealPath().resolve("replica-sync.lock");
+		return withLock(directory, "replica-sync", work);
+	}
+
+	/** Null without a call if another process, or another thread, holds this lock of the store. */
+	static <T> T withLock(Path directory, String name, Work<T> work) throws Exception {
+		Path lock = directory.toRealPath().resolve(name + ".lock");
 		if (!OWNED.add(lock))
 			return null;
 		try (var file = FileChannel.open(lock, StandardOpenOption.CREATE, StandardOpenOption.WRITE);
 				var held = file.tryLock()) {
-			return held == null ? null : work.run(directory.resolve("replica-sync.retry"));
+			return held == null ? null : work.run(directory.resolve(name + ".retry"));
 		} catch (OverlappingFileLockException busy) {
 			return null;
 		} finally {

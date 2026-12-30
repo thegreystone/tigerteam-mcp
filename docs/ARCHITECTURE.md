@@ -82,7 +82,7 @@ Before Quarkus starts, `TigerTeamMain` inspects how the process was launched and
   - An empty voter list in a delta triggers a full snapshot before the installer can change local quorum membership. A malformed answer or failed delta import also triggers a snapshot in the same round. A locked local database (`SQLITE_BUSY` or `SQLITE_LOCKED`) says nothing about the delta, so the replica worker tries again later without a snapshot. Transport errors get one retry before fallback. An interruption or a change of leader cancels the old request.
   - **Before voting**, the candidate checks each peer's signed health against the expected cluster and storage IDs. A peer checks the candidate's cluster, storage and node IDs by calling back. A failed pre-vote consumes no term. A real ballot can advance the term even if the election fails. The candidate checks its membership generation, voter endpoints, verified log and persisted ballot again before promotion.
   - **While a majority is live**, the Hub refuses competing ballots except for handoff. Each voter store counts once. The Hub counts its own store and, for one lease period after election, the stores that granted its ballot. After that, each other store needs a live heartbeat received by this Hub. A sibling heartbeat cannot replace the Hub's voter endpoint. The node that owns a voter endpoint can change it during a live lease. A sibling must wait for the lease to expire. Loopback cannot displace a LAN address. Heartbeats have a dedicated thread. Discovery probes run separately with a 700 ms limit and back off by node and URL from 5 to 60 seconds.
-  - **During a partition**, the current Hub keeps accepting writes even after losing its majority. Another partition may elect a Hub, and a machine that is needed can [work alone](#working-alone). Replication is asynchronous. When the Hubs meet, [one history continues](#when-hubs-meet) and the changes of the other are saved, not combined. On the isolated Hub, each application write sets a durable local marker in the same transaction, even for a lock renewal that emits no event. Heartbeats, disconnects, lease sweeps and rebasing replicated lock deadlines leave that marker alone.
+  - **During a partition**, the current Hub keeps accepting writes even after losing its majority. Another partition may elect a Hub, and a machine that is needed can [work alone](#working-alone). Replication is asynchronous. When the Hubs meet, [one history continues](#when-hubs-meet), and the changes of the other are saved and [carried over](#carrying-work-over). On the isolated Hub, each application write sets a durable local marker in the same transaction, even for a lock renewal that emits no event. Heartbeats, disconnects, lease sweeps and rebasing replicated lock deadlines leave that marker alone.
   - **On rejoining**, a store checks the cluster ID and snapshot term. If the incoming history lacks any of its changes, it runs SQLite `VACUUM INTO` before replacing its data (see [Comparing two histories](#comparing-two-histories)). The durable marker decides instead if either side has no usable terms. The backup copies committed WAL contents into `<data-dir>/isolated-backups/tigerteam-<time>-<uuid>.db`. The copy is owner-only on POSIX filesystems. A concurrent writer or failed backup stops the import. A rollback discards the tentative copy. The marker is cleared in the transaction that replaces the data. Treat the copy as sensitive and compare it with the active Hub for manual reconciliation. The backup cannot recover an unreplicated write lost in a hard crash.
   - Mutating Spoke-to-Hub RPCs commit their `requestId` deduplication pointer (`processed_requests`, storing zero plaintext tokens or response blobs) **atomically inside the same SQLite transaction** as the mutation and replicate those records in `ClusterSnapshot`, preventing duplicate messages or false `expectedVersion` conflicts even when retried across Hub promotion. Non-Hub nodes fence `/api/cluster/rpc` with HTTP `409`, and `/api/cluster/rpc` requires per-agent `reconnectToken` proof (`agentToken`) whenever acting on behalf of a claimed channel member.
 - **Event ordering** — The global `channel_events.seq` drives paging, replication and lock generations. The Hub assigns a per-channel `channel_seq` in the same transaction as each insert. The non-unique index on `(channel, channel_seq)` permits repeated zeros from older writers. Startup and the next append repair missing ordinals in global order. A snapshot contains complete append-only history, so a replica can reconstruct missing ordinals when importing from an older Hub. Pruning would require a preserved starting ordinal or a change to the minimum supported protocol.
@@ -187,10 +187,84 @@ decides, as after every vote.
 A quiet progress report has no event, so `lastChange` of the tasks shows its channel. One counter covers the quiet
 reports of all channels. If tasks changed in several channels, their numbers are lower limits (`atLeast`).
 
+The message says whether the changes are being [carried over](#carrying-work-over).
+
 **Readers.** Events after the split point can have numbers that a reader has already passed. `history_resets` is a local
 table with one row per import that replaced such events. `pollEvents`, `waitForEvents`, the watcher and the Console use
 it to go back to the split point ([protocol guide](PROTOCOL_AND_ROLES.md#event-cursors-and-smaller-responses)). Session
 bindings compare departures with the lowered number, so that an old removal cannot end a newer session.
+
+### Carrying work over
+
+The store that made a copy brings its messages and documents into the history that continues. The store reads the copy
+(`CarryOver`), and the Hub decides about each item against its current state (`CarriedItems`).
+
+**The job.** The import that makes the copy also adds a row to the local table `carry_over_jobs`, in the same
+transaction. That needs terms on both sides and a common one, because otherwise nobody knows what is new in the copy.
+One process per data directory works on the jobs, protected by `carry-over.lock`. It starts when the replica is current,
+the Hub supports it (`reconcile.version` 3 or higher) and the `HISTORY_SPLIT` message is out. Then it sends signed calls
+to `POST /api/cluster/carry-over`:
+
+1. the keys of all items, to learn which ones have a result already
+2. the others, at most 200 or 4 MB per call. Each call is one transaction of the Hub. A larger item goes alone, up to
+   15 MB
+3. one summary per channel
+
+A job is done when its own replica has a result for every item. An answer alone does not count, because a Hub can
+disappear before others have its last changes. After any problem, the job starts again with step 1. It waits 1 to 60
+seconds, and it gives up after 30 days. The Hub works on one copy at a time.
+
+**At most once.** Each item has a key that it keeps for ever: `M:<term>:<number>` for a message,
+`D:<term>:<number of its last change>:<channel>/<name>` for a document. `carried_items` holds one result per key:
+
+| Outcome | Meaning |
+|---|---|
+| `CARRIED` | It is here now |
+| `DUPLICATE` | It was here already, for example because a client had sent it again |
+| `BESIDE` | A document under another name |
+| `NOT_CARRIED` | With a reason |
+
+Each result names an event as its anchor, with a hash of that event. It counts only while this event is in the log. An
+older Hub does not know the table and continues with other events, and the same number then means something else. The key
+is also in the event itself (`details.carriedOver.key`), so results that an older Hub lost can be restored.
+
+If a history that took items over gives way later, they are carried over again under their first keys, with their first
+origin. The results of that history go along as well. If the new Hub has the term of such a key up to that number, it
+has the original itself. Then the item is a `DUPLICATE`, and answers to it join the original.
+
+`carried_items` is replicated. Snapshots carry all rows, a delta those added since its base version. An import only adds
+rows, also if the Hub sends none.
+
+**Messages** get a new number and the present time. `details.kind` is `CARRIED_OVER`, the first line of the text says
+where and when it was written, and `details.carriedOver` has its key, machine, number, time, kind and mentions.
+`agentGuid` is there only if the copy proves that the author had the same session until the end. Such messages have no
+mentions and do not count as advice of the operator. Answers stay in their thread. Notices about tasks, locks and splits
+are left out.
+
+**Documents.** The base is the version at the split.
+
+| There | Here | Result |
+|---|---|---|
+| changed | unchanged | new version, if nobody can read more because of it. Otherwise beside it |
+| changed | changed or deleted | the present one stays, the other version is beside it |
+| new | not here | created |
+| deleted, or only new permissions | any | stays, `NOT_CARRIED` |
+
+A change of permissions here also counts as a change. `status/` documents that both sides changed are not put beside
+each other.
+
+`foo.md` from `laptop` becomes `foo.from-laptop-20261224.md`. Its permissions are the lower ones of both sides. An
+exception for an agent counts only for the same proven session (`agentGuid`) on both sides. Otherwise the agent gets
+`NONE`. The server is the creator of such a document, because a creator can change permissions.
+
+**The summary** (`CARRY_OVER_SUMMARY`) answers the `HISTORY_SPLIT` message. It mentions the coordinator and the agents
+that an old message had named, but not groups. Documents that not everyone can read appear only as a number. This holds
+for the permissions on both sides, and here for those at the time of the summary. `details.carryId` names the job, so
+there is only one summary for it, also if an older Hub lost the results. Neither this message nor `HISTORY_SPLIT` counts
+as a change of the history.
+
+A channel that existed only there is created without members, so the first coordinator that joins gets it. Tasks, locks,
+memberships and permissions are not carried over. The summary counts the tasks and locks.
 
 ### Working alone
 

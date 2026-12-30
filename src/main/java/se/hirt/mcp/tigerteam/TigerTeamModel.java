@@ -549,10 +549,16 @@ public final class TigerTeamModel {
 	 *
 	 * @param atLeast
 	 *            the channels that can have more changes than their number says
+	 * @param carryOver
+	 *            whether the machine is going to carry them over
 	 */
 	@RegisterForReflection
 	public record SplitReport(String node, String file, String savedAt, Map<String, Integer> changes,
-			Set<String> atLeast) {
+			Set<String> atLeast, @JsonInclude(JsonInclude.Include.NON_NULL) Boolean carryOver) {
+		public SplitReport(String node, String file, String savedAt, Map<String, Integer> changes,
+				Set<String> atLeast) {
+			this(node, file, savedAt, changes, atLeast, null);
+		}
 	}
 
 	@RegisterForReflection
@@ -980,7 +986,101 @@ public final class TigerTeamModel {
 
 	/** A saved history on this machine that no longer continues. */
 	@RegisterForReflection
-	public record HistoryCopy(String file, long sizeBytes, String savedAt) {
+	public record HistoryCopy(String file, long sizeBytes, String savedAt,
+			@JsonInclude(JsonInclude.Include.NON_NULL) String carryOver,
+			@JsonInclude(JsonInclude.Include.NON_NULL) String carryOverReason) {
+		public HistoryCopy(String file, long sizeBytes, String savedAt) {
+			this(file, sizeBytes, savedAt, null, null);
+		}
+	}
+
+	// ── Carrying work over after a split, see CarryOver ────────────────────
+
+	/** An event number in the history that gave way, and the name that its item keeps for ever. */
+	@RegisterForReflection
+	public record CarryRef(Long seq, String key) {
+	}
+
+	/**
+	 * @param guid
+	 *            the session of the author, only if the saved history proves it
+	 * @param earlier
+	 *            the origin of a message that was carried over once before
+	 */
+	@RegisterForReflection
+	@JsonInclude(JsonInclude.Include.NON_NULL)
+	public record CarryMessage(String author, String guid, String kind, String subject, String body,
+			List<String> mentions, String createdAt, CarryRef root, CarryRef parent, Boolean broadcast,
+			String requestId, Map<String, Object> earlier) {
+	}
+
+	/**
+	 * The last state of a document on the side that gave way.
+	 *
+	 * @param change
+	 *            {@code CONTENT}, {@code NEW}, {@code DELETED} or {@code ACCESS}
+	 * @param baseVersion
+	 *            its version at the split, or null if that is not certain
+	 * @param guids
+	 *            the proven sessions of the agents there
+	 * @param earlier
+	 *            the origin of a version that was carried over once before
+	 */
+	@RegisterForReflection
+	@JsonInclude(JsonInclude.Include.NON_NULL)
+	public record CarryDocument(String name, String change, String content, String mimeType, String sha256,
+			Integer versions, Long baseVersion, String baseSha256, String author, String summary, String changedAt,
+			String creator, AccessLevel coordinatorAccess, AccessLevel collaboratorAccess,
+			Map<String, AccessLevel> exceptions, Map<String, String> guids, Map<String, Object> earlier) {
+	}
+
+	/**
+	 * @param machine
+	 *            whose numbers the item uses
+	 * @param sameAs
+	 *            for an item that this history had already taken over: the item that holds it now
+	 * @param problem
+	 *            why its content is missing
+	 */
+	@RegisterForReflection
+	@JsonInclude(JsonInclude.Include.NON_NULL)
+	public record CarryItem(CarryRef at, String channel, String machine, CarryMessage message, CarryDocument document,
+			String sameAs, String problem) {
+	}
+
+	/** What the summary of a channel says beside the results of its {@code items}. */
+	@RegisterForReflection
+	@JsonInclude(JsonInclude.Include.NON_NULL)
+	public record CarrySummary(String channel, String from, String to, Integer items, Integer locks, Integer tasks,
+			String file) {
+	}
+
+	/**
+	 * One batch. {@code terms} and {@code seq} describe the saved history, so that the Hub finds
+	 * the split itself.
+	 */
+	@RegisterForReflection
+	@JsonInclude(JsonInclude.Include.NON_NULL)
+	public record CarryRequest(String clusterId, String storageId, String carryId, String node, String machine,
+			List<ClusterTerm> terms, Long seq, Map<String, String> channels, List<String> ask, List<CarryItem> items,
+			CarrySummary summary) {
+	}
+
+	@RegisterForReflection
+	public record CarryReply(boolean ok, String reason, List<CarriedItem> results) {
+	}
+
+	/**
+	 * The result for one item. It counts only in a history that has the anchor event.
+	 *
+	 * @param outcome
+	 *            {@code CARRIED}, {@code DUPLICATE}, {@code BESIDE} or {@code NOT_CARRIED}
+	 * @param target
+	 *            JSON that describes the document
+	 */
+	@RegisterForReflection
+	public record CarriedItem(String key, String channel, String carryId, String outcome, String target, String reason,
+			long anchorSeq, String anchorHash) {
 	}
 
 	/**
@@ -1164,7 +1264,28 @@ public final class TigerTeamModel {
 			List<ReplicatedReservedMember> reservedMembers, long sinceVersion, long sinceSeq, boolean tasksUnchanged,
 			List<DeletedDocument> deletedDocuments, String replicaDigest, List<ClusterTerm> terms, Long quietProgress,
 			List<ApprovalRecord> approvals, Map<String, String> approvalSessionHashes,
-			List<ApprovalPolicy> approvalPolicies, List<String> approvalIds) {
+			List<ApprovalPolicy> approvalPolicies, List<String> approvalIds, List<CarriedItem> carriedItems) {
+		/** Without carried items, as before they existed. */
+		public ClusterDelta(String hubNodeId, long hubEpoch, long globalLastSeq, String clusterId,
+				String hubStorageInstanceId, List<ReplicatedChannelDump> channels, List<ChannelMember> members,
+				Map<String, String> memberTokenHashes, List<ReplicatedDocumentDump> documents,
+				List<ChannelEvent> events, List<ClusterVoter> voters, List<ProcessedRequestRecord> processedRequests,
+				int protocolVersion, int minProtocolVersion, List<ChannelLock> locks, List<TaskRow> tasks,
+				List<TaskRow> taskCounters, List<TaskRow> taskRequests, String tasksState, Long taskEpoch,
+				Long taskRevision, String taskDigest, String taskHistoryId, List<TaskAncestor> taskAncestors,
+				long stateVersion, String taskError, List<ReplicatedReservedMember> reservedMembers, long sinceVersion,
+				long sinceSeq, boolean tasksUnchanged, List<DeletedDocument> deletedDocuments, String replicaDigest,
+				List<ClusterTerm> terms, Long quietProgress, List<ApprovalRecord> approvals,
+				Map<String, String> approvalSessionHashes, List<ApprovalPolicy> approvalPolicies,
+				List<String> approvalIds) {
+			this(hubNodeId, hubEpoch, globalLastSeq, clusterId, hubStorageInstanceId, channels, members,
+					memberTokenHashes, documents, events, voters, processedRequests, protocolVersion,
+					minProtocolVersion, locks, tasks, taskCounters, taskRequests, tasksState, taskEpoch, taskRevision,
+					taskDigest, taskHistoryId, taskAncestors, stateVersion, taskError, reservedMembers, sinceVersion,
+					sinceSeq, tasksUnchanged, deletedDocuments, replicaDigest, terms, quietProgress, approvals,
+					approvalSessionHashes, approvalPolicies, approvalIds, null);
+		}
+
 		/** Without approvals, as before they existed. */
 		public ClusterDelta(String hubNodeId, long hubEpoch, long globalLastSeq, String clusterId,
 				String hubStorageInstanceId, List<ReplicatedChannelDump> channels, List<ChannelMember> members,
@@ -1209,7 +1330,26 @@ public final class TigerTeamModel {
 			Long taskRevision, String taskDigest, String taskHistoryId, List<TaskAncestor> taskAncestors,
 			Long stateVersion, String taskError, List<ReplicatedReservedMember> reservedMembers,
 			List<ClusterTerm> terms, Long quietProgress, List<ApprovalRecord> approvals,
-			Map<String, String> approvalSessionHashes, List<ApprovalPolicy> approvalPolicies) {
+			Map<String, String> approvalSessionHashes, List<ApprovalPolicy> approvalPolicies,
+			List<CarriedItem> carriedItems) {
+		/** Without carried items, as before they existed. */
+		public ClusterSnapshot(String hubNodeId, long hubEpoch, long globalLastSeq, String hubDataDir, String clusterId,
+				String hubStorageInstanceId, List<ReplicatedChannelDump> channels, List<ChannelMember> members,
+				Map<String, String> memberTokenHashes, List<ReplicatedDocumentDump> documents,
+				List<ChannelEvent> events, List<ClusterVoter> voters, List<ProcessedRequestRecord> processedRequests,
+				int protocolVersion, int minProtocolVersion, List<ChannelLock> locks, List<TaskRow> tasks,
+				List<TaskRow> taskCounters, List<TaskRow> taskRequests, String tasksState, Long taskEpoch,
+				Long taskRevision, String taskDigest, String taskHistoryId, List<TaskAncestor> taskAncestors,
+				Long stateVersion, String taskError, List<ReplicatedReservedMember> reservedMembers,
+				List<ClusterTerm> terms, Long quietProgress, List<ApprovalRecord> approvals,
+				Map<String, String> approvalSessionHashes, List<ApprovalPolicy> approvalPolicies) {
+			this(hubNodeId, hubEpoch, globalLastSeq, hubDataDir, clusterId, hubStorageInstanceId, channels, members,
+					memberTokenHashes, documents, events, voters, processedRequests, protocolVersion,
+					minProtocolVersion, locks, tasks, taskCounters, taskRequests, tasksState, taskEpoch, taskRevision,
+					taskDigest, taskHistoryId, taskAncestors, stateVersion, taskError, reservedMembers, terms,
+					quietProgress, approvals, approvalSessionHashes, approvalPolicies, null);
+		}
+
 		ApprovalStore.Copy approvalRows() {
 			return new ApprovalStore.Copy(approvals, approvalSessionHashes, approvalPolicies, null);
 		}

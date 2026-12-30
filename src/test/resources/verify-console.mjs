@@ -2651,6 +2651,8 @@ console.log('[PASS] TT-9d: reserved names, confirmed release, refresh after even
     assert.equal(t.taskWatching(),true);
     h.docObj.hidden=true;assert.equal(t.taskWatching(),false);h.docObj.hidden=false;
     assert.ok(h.api.renderMarkdown('See T-17 and T-8',{mode:'message'}).querySelectorAll('.task-ref').length===2);
+    for(const [seq,more,links] of [[9001,{},1],[9002,{carriedOver:{key:'M:t:4',machine:'laptop'}},0]])
+        assert.equal(h.api.renderCachedEventMarkdown(msgEv(seq,seq,'ch','codex','CARRIED_OVER','See T-17 and #12',more)).querySelectorAll('.task-ref').length,links);
     assert.equal(t.prominentTask({details:{action:'HOLDER_LEFT'}}),true);
     assert.equal(t.prominentTask({details:{action:'CLAIMED'}}),false);
     console.log('[PASS] TT-10b real positions, paging, filtered moves, queue order, attention, linked timeline, member counts');
@@ -2930,6 +2932,51 @@ console.log('[PASS] TT-9d: reserved names, confirmed release, refresh after even
   assert.equal(el('machines').style.display, 'none');
 }
 console.log('[PASS] TT-8c2: machines, last contact, confirmed forgetting');
+
+// The copies on this machine, and what became of their work.
+{
+  const sent = [];
+  let copies = [
+    { file: 'a.db', sizeBytes: 1048576, savedAt: '2026-12-28T10:00:00Z', carryOver: 'FAILED', carryOverReason: 'The copy is damaged' },
+    { file: 'b.db', sizeBytes: 1048576, savedAt: '2026-12-28T09:00:00Z', carryOver: 'DONE' },
+    { file: 'c.db', sizeBytes: 1048576, savedAt: '2026-12-28T08:00:00Z' }
+  ];
+  let retry = () => jsonResp(400, { error: 'It is gone.' });
+  const h = createHarness(async (url, init) => {
+    if (url === '/api/history-copies/retry') {
+      sent.push([init.method, JSON.parse(init.body)]);
+      return retry();
+    }
+    if (url === '/api/channels' || url.startsWith('/api/channels?')) {
+      return jsonResp(200, { channels: [], cluster: { mode: 'SPOKE', historyCopies: copies } });
+    }
+    return jsonResp(200, { agents: [], channels: [] });
+  });
+  const list = () => h.elementsById.get('savedCopiesList');
+  h.api.bindUiEvents();
+  await h.api.loadChannels();
+  await flushMicrotasks(10);
+  assert.deepEqual(Array.from(list().childNodes).map(row => row.textContent), [
+    'a.db \u00B7 not carried over: The copy is damaged Try again', 'b.db \u00B7 carried over', 'c.db']);
+  const button = list().querySelectorAll('button')[0];
+  button.focus();
+  await h.api.loadChannels();
+  assert.ok(list().querySelectorAll('button')[0] === button, 'a poll keeps the button');
+  button.click();
+  await flushMicrotasks(20);
+  assert.deepEqual(sent, [['POST', { file: 'a.db' }]]);
+  assert.equal(h.elementsById.get('savedCopiesErr').textContent, 'Could not start again \u2014 It is gone.');
+  retry = () => {
+    copies = [{ ...copies[0], carryOver: 'WAITING', carryOverReason: undefined }, ...copies.slice(1)];
+    return jsonResp(200, { file: 'a.db', carryOver: 'WAITING' });
+  };
+  list().querySelectorAll('button')[0].click();
+  await flushMicrotasks(20);
+  assert.equal(list().childNodes[0].textContent, 'a.db \u00B7 waiting to be carried over');
+  assert.equal(list().querySelectorAll('button').length, 0);
+  assert.equal(h.elementsById.get('savedCopiesErr').textContent, '');
+}
+console.log('[PASS] TT-8d: saved copies, their state and another try');
 
 // Another Hub's history replaces what the page shows.
 {

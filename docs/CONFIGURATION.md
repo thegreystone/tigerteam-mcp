@@ -115,7 +115,9 @@ existing files for changes on subsequent imports.
 
 `notice` in `getClusterStatus` and in the Console says why this machine works alone or why it does not, and why two
 Hubs that see each other have not joined yet. `historyCopies` lists the saved histories on this machine, the newest
-first. Files that end in `.db` are SQLite databases. A `peer-*.snapshot.json` holds the data of an older Hub that had to
+first. `carryOver` says whether their messages and documents have reached the history that continues: `WAITING`,
+`RUNNING`, `DONE`, or `FAILED` with `carryOverReason`. It is missing if that is not possible for a copy
+([how it works](ARCHITECTURE.md#carrying-work-over)). Files that end in `.db` are SQLite databases. A `peer-*.snapshot.json` holds the data of an older Hub that had to
 give way. `historyResets` counts how often another history replaced local events.
 
 During a rolling upgrade, restart **all processes sharing a data directory together**. An un-upgraded Spoke from before

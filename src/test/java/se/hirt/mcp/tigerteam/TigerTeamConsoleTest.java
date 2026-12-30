@@ -139,6 +139,31 @@ class TigerTeamConsoleTest {
 	}
 
 	@Test
+	void onlyAFailedCarryOverOfThisMachineCanStartAgain() throws Exception {
+		String url = "/api/history-copies/retry", file = "C:/copies/" + UUID.randomUUID() + ".db";
+		try (var c = store.openConnection();
+				var p = c.prepareStatement(
+						"INSERT INTO carry_over_jobs VALUES(?,?,'t',1,0,0,?,'FAILED','The copy is missing',0)")) {
+			p.setString(1, file);
+			p.setString(2, file);
+			p.setLong(3, System.currentTimeMillis());
+			p.executeUpdate();
+		}
+		try {
+			RestAssured.given().contentType(ContentType.JSON).header("Origin", "https://example.org")
+					.body(Map.of("file", file)).post(url).then().statusCode(403);
+			post(url, Map.of(), 400);
+			post(url, Map.of("file", file + "x"), 400);
+			assertEquals("WAITING", post(url, Map.of("file", file), 200).path("carryOver").asString());
+		} finally {
+			try (var c = store.openConnection(); var p = c.prepareStatement("DELETE FROM carry_over_jobs")) {
+				p.executeUpdate();
+			}
+		}
+		RestAssured.given().contentType(ContentType.JSON).body("{}").post(CarryOver.PATH).then().statusCode(401);
+	}
+
+	@Test
 	void staleTransferAndEditsReturnTheCurrentTaskAndQueues() {
 		String url = api(channel());
 		var a = post(url, Map.of("name", "one", "description", "first"), 200);

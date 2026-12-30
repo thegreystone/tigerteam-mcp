@@ -308,8 +308,16 @@ for reviews, selectors and transfers.
   with a majority of the machines continues, then the one with more running machines. Before importing the other
   history, the server checks whether that Hub already has every change made here. If not, it saves a SQLite
   copy under `isolated-backups/` in its data directory. This also covers a last change that did not reach the other
-  machines before a normal failover. Each affected channel gets a message with the machine, the number of changes and
-  the file. The Console lists the copies under **Saved histories**. Keep them private and carry changes over by hand.
+  machines before a normal failover. The machine with the copy then brings its messages and documents into the history
+  that continues, usually within seconds:
+  - Messages appear again as new ones, marked as old, with their machine and time. They wake nobody.
+  - A document that changed only there gets that version. If both sides changed it, the other version is put beside it,
+    for example `design.from-laptop-20261224.md`. Nothing here is overwritten.
+  - Tasks, locks, deletions and changed permissions stay in the copy.
+
+  Each affected channel gets a message with the machine, the number of changes and the file, and a summary as a reply
+  once this is done. On the machine with the copy, the Console shows its state under **Saved histories**. If it failed,
+  click **Try again** there. Keep the copies private.
   If the copy fails, the Console reports the error and replication waits for a successful backup. A machine that still
   runs the `0.1.0` release makes no copy when it returns to the others, so update it first. While older versions
   take part, a copy can exist even if all writes replicated. Delete old copies once you have checked that nothing
