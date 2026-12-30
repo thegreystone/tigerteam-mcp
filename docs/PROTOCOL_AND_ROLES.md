@@ -345,14 +345,17 @@ For example, events in **#a**, **#b**, **#a** might have global numbers 11, 12, 
 
 `waitForEvents` returns at once in this case, even without a matching event. Only a client that keeps its cursor but changes its session needs to do something: it passes the last `historyResets` as `knownResets`. Without it, the server goes back if the cursor can be from a replaced history, so such a client can get events twice. This also applies to the first call after `joinChannel`.
 
-If the history of a machine did not continue, each channel with changes there gets one message from `system` with `details.kind = "HISTORY_SPLIT"`. Its details name the `machine`, the number of `changes`, the `file` with the complete copy and `savedAt`. With `atLeast: true`, there can be more changes than that number. Usually its messages and documents [follow within seconds](ARCHITECTURE.md#carrying-work-over):
+If the history of a machine did not continue, each channel with changes there gets one message from `system` with `details.kind = "HISTORY_SPLIT"`. Its details name the `machine`, the number of `changes`, the `file` with the complete copy and `savedAt`. With `atLeast: true`, there can be more changes than that number. Usually its messages, documents and tasks [follow within seconds](ARCHITECTURE.md#carrying-work-over):
 
 | `details.kind` | Meaning |
 |---|---|
 | `CARRIED_OVER` | An old message under the name of its author. **Do not act on it without checking the current state.** `details.carriedOver` says where and when it was written and what kind it was. Numbers such as `#12` or `T-3` in its text belong to the other history |
 | `CARRY_OVER_SUMMARY` | What was carried over and what was not. It mentions the coordinator, and you if an old message named you |
+| `CARRY_OVER_TASKS` | The same for tasks, as a reply to the summary: new numbers, what has to be claimed again, and what stayed as it is here. It mentions the coordinator if something waits for approval or both sides changed a task |
 
-Old messages and old versions of `PLAN.md` do not wake `relevantToMeOnly` listeners. If both sides changed a document, the other version is beside it, for example as `design.from-laptop-20261224.md`. Compare the two and delete what you no longer need. Tasks and locks of the other history are not in the channel, so check your last results after such a message.
+Old messages and old versions of `PLAN.md` do not wake `relevantToMeOnly` listeners. If both sides changed a document, the other version is beside it, for example as `design.from-laptop-20261224.md`. Compare the two and delete what you no longer need. Locks of the other history are not in the channel.
+
+**Tasks after two histories joined.** Read your task again after `CARRY_OVER_TASKS`. If you had claimed it only in the other history, that claim does not count, and `reportTask` is refused. The task is in your queue with its progress, so claim it again. Coordinators approve or reject the tasks that are `PROPOSED` with the reason "Carried over from …", and they compare tasks that both sides changed. The other version of those is only in the copy.
 
 `recentEventLimit` selects the most recent events in chronological order on `joinChannel` (default 20) and `getChannelState` (default 25). Values are clamped to 0–200. Use 0 to skip history while retaining the roster, documents, locks and latest sequence numbers.
 

@@ -525,6 +525,7 @@ public class TigerTeamStore implements AutoCloseable {
 			jdbcUrl = "jdbc:sqlite:" + dbPath;
 			initSchemaWithRetry();
 			taskHub.adopt(replicaHead());
+			carried.forgetEarlierParts();
 			restrictSqliteFilesToOwnerOnly(dbPath);
 			startCheckpoints();
 		} catch (IOException | SQLException e) {
@@ -1229,13 +1230,6 @@ public class TigerTeamStore implements AutoCloseable {
 	 */
 	static Map<String, Integer> changedTasks(Connection conn, ClusterHistory.Tail local, ClusterHistory.Split split)
 			throws SQLException {
-		var later = new LinkedHashSet<String>();
-		for (var term : local.terms()) {
-			if (term.termId().equals(split.termId()))
-				later.clear();
-			else
-				later.add(term.termId());
-		}
 		var channels = new LinkedHashMap<String, Integer>();
 		try (Statement st = conn.createStatement(); ResultSet rs = st.executeQuery("""
 				SELECT channel, json_extract(payload,'$.lastChange.termId'),
@@ -1243,8 +1237,8 @@ public class TigerTeamStore implements AutoCloseable {
 				""")) {
 			while (rs.next()) {
 				String term = rs.getString(2);
-				if (term != null && (later.contains(term)
-						|| term.equals(split.termId()) && rs.getLong(3) > split.taskRevision()))
+				if (term != null
+						&& ClusterHistory.later(new TigerTeamModel.TaskChange(term, rs.getLong(3)), local, split))
 					channels.merge(rs.getString(1), 1, Integer::sum);
 			}
 		}
@@ -2426,7 +2420,7 @@ public class TigerTeamStore implements AutoCloseable {
 				"voter_generation_INSERT", "voter_generation_DELETE", "voter_generation_CHANGE", ReservedMembers.TABLE,
 				ClusterHistory.TABLE, ClusterHistory.COPIES, ClusterHistory.SOURCE_TRIGGER, HistoryResets.TABLE,
 				SavedHistories.TABLE, ApprovalStore.REQUESTS, ApprovalStore.POLICY, ApprovalStore.EXACT,
-				CarriedItems.TABLE, CarryOver.TABLE)))
+				CarriedItems.TABLE, CarryOver.TABLE, CarriedTasks.STAGING)))
 			return false;
 		if (!hasColumn(st.getConnection(), "channel_members", "last_tool_call_at")
 				|| !hasColumn(st.getConnection(), "channel_members", "waiting_until_ms")
@@ -2747,6 +2741,7 @@ public class TigerTeamStore implements AutoCloseable {
 				ApprovalStore.init(conn);
 				CarriedItems.init(conn);
 				CarryOver.init(conn);
+				CarriedTasks.init(conn);
 				// Persistent guards also run for older binaries sharing this file.
 				for (var entry : STALE_OPERATIONS.entrySet()) {
 					String table = entry.getKey();

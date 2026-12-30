@@ -35,15 +35,19 @@ import java.sql.SQLException;
 import java.sql.Statement;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Properties;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -58,8 +62,11 @@ import se.hirt.mcp.tigerteam.TigerTeamModel.CarryRef;
 import se.hirt.mcp.tigerteam.TigerTeamModel.CarryReply;
 import se.hirt.mcp.tigerteam.TigerTeamModel.CarryRequest;
 import se.hirt.mcp.tigerteam.TigerTeamModel.CarrySummary;
+import se.hirt.mcp.tigerteam.TigerTeamModel.CarryTask;
+import se.hirt.mcp.tigerteam.TigerTeamModel.CarryTasks;
 import se.hirt.mcp.tigerteam.TigerTeamModel.ChannelEvent;
 import se.hirt.mcp.tigerteam.TigerTeamModel.EventType;
+import se.hirt.mcp.tigerteam.TigerTeamModel.TaskChange;
 import tools.jackson.databind.ObjectMapper;
 
 /**
@@ -74,8 +81,10 @@ import tools.jackson.databind.ObjectMapper;
 final class CarryOver {
 	static final String TABLE = "carry_over_jobs", PATH = "/api/cluster/carry-over";
 	/** A Hub with this level of support takes items over, see {@link ClusterMerge#SUPPORT}. */
-	static final int CARRIES = 3;
-	static final String WAITING = "WAITING", RUNNING = "RUNNING", DONE = "DONE", FAILED = "FAILED";
+	static final int CARRIES = 3, CARRIES_TASKS = 4;
+	/** With {@code TASKS_WAITING}, only tasks are left. The Hub cannot change its own yet. */
+	static final String WAITING = "WAITING", RUNNING = "RUNNING", TASKS_WAITING = "TASKS_WAITING", DONE = "DONE",
+			FAILED = "FAILED";
 	static final int MAX_BATCH_BYTES = 4 * 1024 * 1024;
 	/** Leaves room for the rest of the request, because a call is limited to 16 MB. */
 	static final int MAX_ITEM_BYTES = 15 * 1024 * 1024;
@@ -83,12 +92,16 @@ final class CarryOver {
 	private static final int SQLITE_CORRUPT = 11, SQLITE_NOTADB = 26;
 	/** Messages of the server. Their content is covered by other means. */
 	private static final Set<String> NOTICES = Set.of("TASK", TigerTeamModel.LOCK_EVENT_KIND, SavedHistories.KIND,
-			CarriedItems.SUMMARY);
+			CarriedItems.SUMMARY, CarriedTasks.REPORT);
 	private static final Logger LOG = Logger.getLogger(CarryOver.class);
 
 	/** The Hub that takes over items now. */
 	interface Hub {
 		CarryReply send(CarryRequest request) throws Exception;
+
+		default boolean takesTasks() {
+			return true;
+		}
 	}
 
 	/** What {@link CarryOver} needs from the cluster service. */
@@ -111,7 +124,12 @@ final class CarryOver {
 	record Job(String id, String file, ClusterHistory.Split split, long sinceMs, String state, String reason,
 			int tasks) {
 		boolean open() {
-			return state.equals(WAITING) || state.equals(RUNNING);
+			return state.equals(WAITING) || state.equals(RUNNING) || onlyTasks();
+		}
+
+		/** The first version with these jobs left the tasks in the copy and only counted them. */
+		boolean onlyTasks() {
+			return state.equals(TASKS_WAITING) || state.equals(DONE) && tasks > 0;
 		}
 	}
 
@@ -120,6 +138,8 @@ final class CarryOver {
 	private final ObjectMapper mapper;
 	private final AtomicBoolean active = new AtomicBoolean();
 	private long pauseMs = 100, delayMs, next = System.nanoTime();
+	/** Copies that the Hub does not take yet, by job. The others go on without them. */
+	private final Map<String, Pause> pauses = new ConcurrentHashMap<>();
 	private int batchItems = CarriedItems.MAX_ITEMS;
 
 	CarryOver(Node node, TigerTeamStore store, ObjectMapper mapper) {
@@ -202,6 +222,7 @@ final class CarryOver {
 		boolean found = store.updateLocal(
 				"UPDATE carry_over_jobs SET state=?,reason='',since_ms=? WHERE file=? AND state=?", WAITING,
 				System.currentTimeMillis(), file, FAILED) > 0;
+		pauses.clear();
 		synchronized (this) {
 			delayMs = 0;
 			next = System.nanoTime();
@@ -261,16 +282,32 @@ final class CarryOver {
 				fail(job, "The copy is missing");
 				continue;
 			}
+			var pause = pauses.get(job.id());
+			if (pause != null && System.nanoTime() - pause.next() < 0)
+				continue;
 			var hub = node.carryTarget();
 			if (hub == null || node.stopping())
 				return;
+			if (job.onlyTasks() && !hub.takesTasks()) {
+				later(job);
+				continue;
+			}
 			node.reportSavedHistories();
 			if (store.waitingSplitReports(node.nodeId()).stream().anyMatch(r -> r.file().equals(job.file())))
-				return;
+				continue;
 			try (var copy = new Copy(job)) {
-				state(job, RUNNING, "", job.tasks());
-				if (new Transfer(job, copy, hub).run())
-					state(job, DONE, "", copy.tasks.values().stream().mapToInt(Integer::intValue).sum());
+				if (!job.onlyTasks())
+					state(job, RUNNING, "", job.tasks());
+				String state = new Transfer(job, copy, hub).run();
+				state(job, state, "",
+						state.equals(DONE) ? 0 : copy.tasks.values().stream().mapToInt(t -> t.changed).sum());
+				if (state.equals(TASKS_WAITING))
+					later(job);
+				else
+					pauses.remove(job.id());
+			} catch (Refused e) {
+				LOG.infof("The changes in %s have to wait: %s", job.file(), e.getMessage());
+				later(job);
 			} catch (SQLException e) {
 				int code = e.getErrorCode() & 0xff;
 				if (code != SQLITE_CORRUPT && code != SQLITE_NOTADB)
@@ -280,9 +317,28 @@ final class CarryOver {
 		}
 	}
 
+	private void later(Job job) {
+		pauses.compute(job.id(), (id, last) -> {
+			long millis = last == null ? 1000 : Math.min(60_000, 2 * last.millis());
+			return new Pause(millis, System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(millis));
+		});
+	}
+
 	private void fail(Job job, String reason) {
 		LOG.warnf("Cannot carry over the changes in %s: %s", job.file(), reason);
 		state(job, FAILED, reason, job.tasks());
+	}
+
+	private record Pause(long millis, long next) {
+	}
+
+	/** The Hub answered, but does not take this copy now. */
+	private static final class Refused extends Exception {
+		private static final long serialVersionUID = 1L;
+
+		Refused(String reason) {
+			super(reason);
+		}
 	}
 
 	/** One attempt for one copy. */
@@ -301,28 +357,46 @@ final class CarryOver {
 		private List<CarriedItem> send(
 			Map<String, String> channels, List<String> ask, List<CarryItem> items, CarrySummary summary)
 				throws Exception {
-			if (node.stopping())
-				throw new InterruptedException();
-			var reply = hub.send(new CarryRequest(store.clusterId(), store.storageInstanceId(), job.id(), node.nodeId(),
-					copy.machine, copy.tail.terms(), copy.tail.seq(), channels, ask, items, summary));
-			if (reply == null || !reply.ok())
-				throw new IllegalStateException(
-						reply == null || reply.reason() == null ? "no answer" : switch (reply.reason()) {
-						case CarriedItems.BUSY -> "the Hub takes over the changes of another copy now";
-						case CarriedItems.UNKNOWN_HISTORY -> "the Hub does not know the history of this copy";
-						case CarriedItems.UNKNOWN_STORE -> "the Hub does not know this machine yet";
-						default -> reply.reason();
-						});
-			return reply.results() == null ? List.of() : reply.results();
+			return checked(call(channels, ask, items, summary, null)).results();
 		}
 
-		/** True if this store has the results of all items. */
-		boolean run() throws Exception {
+		private CarryReply call(
+			Map<String, String> channels, List<String> ask, List<CarryItem> items, CarrySummary summary,
+			CarryTasks tasks) throws Exception {
+			if (node.stopping())
+				throw new InterruptedException();
+			return hub.send(request(channels, ask, items, summary, tasks));
+		}
+
+		private CarryRequest request(
+			Map<String, String> channels, List<String> ask, List<CarryItem> items, CarrySummary summary,
+			CarryTasks tasks) {
+			return new CarryRequest(store.clusterId(), store.storageInstanceId(), job.id(), node.nodeId(), copy.machine,
+					copy.tail.terms(), copy.tail.seq(), channels, ask, items, summary, tasks);
+		}
+
+		private static CarryReply checked(CarryReply reply) throws Refused {
+			if (reply == null || !reply.ok() || reply.results() == null)
+				throw new Refused(reply == null || reply.reason() == null ? "no answer" : switch (reply.reason()) {
+				case CarriedItems.BUSY -> "the Hub takes over the changes of another copy now";
+				case CarriedItems.UNKNOWN_HISTORY -> "the Hub does not know the history of this copy";
+				case CarriedItems.UNKNOWN_STORE -> "the Hub does not know this machine yet";
+				default -> reply.reason();
+				});
+			return reply;
+		}
+
+		/** The state of the job after this attempt. */
+		String run() throws Exception {
+			boolean tasks = hub.takesTasks();
 			var keys = new ArrayList<String>();
 			for (var work : copy.channels.values()) {
 				work.items.forEach(item -> keys.add(item.key()));
 				keys.add(CarriedItems.summaryKey(job.id(), work.channel));
 			}
+			if (tasks)
+				for (var work : copy.tasks.values())
+					keys.addAll(work.keys(job.id()));
 			for (int i = 0; i < keys.size(); i += CarriedItems.MAX_ASKED)
 				for (var row : send(null, keys.subList(i, Math.min(keys.size(), i + CarriedItems.MAX_ASKED)), null,
 						null))
@@ -350,11 +424,72 @@ final class CarryOver {
 				if (!batch.isEmpty())
 					deliver(channels, batch);
 				if (!known.contains(CarriedItems.summaryKey(job.id(), work.channel)))
-					send(channels, null, null, copy.summary(work, job.file()));
+					send(channels, null, null, copy.summary(work, job.file(), tasks ? known : null));
 			}
+			for (var work : copy.tasks.values())
+				if (tasks && !known.containsAll(work.keys(job.id())) && !tasks(work)) {
+					copy.tasks.values().forEach(w -> keys.removeAll(w.keys(job.id())));
+					tasks = false;
+				}
 			// The Hub may start with the next copy.
 			send(null, List.of(), null, null);
-			return arrived(keys);
+			return !arrived(keys) ? RUNNING : tasks || copy.tasks.isEmpty() ? DONE : TASKS_WAITING;
+		}
+
+		/** Sends the tasks of one channel. False if the Hub cannot change tasks yet. */
+		private boolean tasks(TaskWork work) throws Exception {
+			var items = work.items.stream().filter(i -> !known.contains(i.key())).toList();
+			var channels = Map.of(work.channel, copy.description(work.channel));
+			var keys = items.stream().map(TaskEntry::key).toList();
+			List<String> parts = new ArrayList<>();
+			List<StringBuilder> texts = new ArrayList<>();
+			// What each call needs besides the tasks: the keys, a hash for each part, and a few numbers.
+			long rest = 100 + 70L * items.size()
+					+ mapper.writeValueAsBytes(
+							request(channels, null, null, null, new CarryTasks(work.channel, copy.tail.taskRevision(),
+									keys, List.copyOf(work.earlier), List.of(), 0L, null, null, job.file()))).length;
+			long bytes = 0, room = 0;
+			int count = 0;
+			for (var item : items) {
+				String text = mapper.writeValueAsString(copy.read(work.channel, item));
+				// It goes as text inside JSON, so this is what it needs there.
+				int size = mapper.writeValueAsBytes(text).length;
+				bytes += size > MAX_ITEM_BYTES ? CarriedTasks.MAX_BYTES + 1 : size;
+				if (bytes > CarriedTasks.MAX_BYTES) {
+					// The Hub gives them their results without the content.
+					texts.clear();
+					break;
+				}
+				if (texts.isEmpty() || count == batchItems || room + size > MAX_BATCH_BYTES) {
+					texts.add(new StringBuilder());
+					count = 0;
+					room = rest;
+				}
+				texts.getLast().append(count++ == 0 ? "[" : ",").append(text);
+				room += size;
+			}
+			texts.forEach(text -> parts.add(text.append(']').toString()));
+			var hashes = parts.stream().map(CarriedTasks::hash).toList();
+			Integer part = null;
+			for (int i = 0; i <= 2 * parts.size() + 1; i++) {
+				var reply = call(channels, null, null, null,
+						new CarryTasks(work.channel, copy.tail.taskRevision(), keys, List.copyOf(work.earlier), hashes,
+								bytes, part, part == null ? null : parts.get(part), job.file()));
+				if (reply != null && CarriedItems.TASKS_PENDING.equals(reply.reason()))
+					return false;
+				checked(reply);
+				if (reply.missing() == null || reply.missing().isEmpty()) {
+					var results = new HashSet<>(known);
+					reply.results().forEach(row -> results.add(row.key()));
+					if (!results.containsAll(work.keys(job.id())))
+						throw new IllegalStateException("the Hub gave no result for some tasks");
+					Thread.sleep(pauseMs);
+					return true;
+				}
+				part = reply.missing().getFirst();
+				Thread.sleep(pauseMs);
+			}
+			throw new IllegalStateException("the Hub lost parts of the tasks");
 		}
 
 		private void deliver(Map<String, String> channels, List<CarryItem> batch) throws Exception {
@@ -402,6 +537,31 @@ final class CarryOver {
 		}
 	}
 
+	/** A task or a queue of the copy. {@code queue} is null for a task. */
+	private record TaskEntry(String key, TigerTeamTasks.Task task, String queue, List<String> order) {
+	}
+
+	/** The changed tasks of one channel. */
+	private static final class TaskWork {
+		final String channel;
+		final List<TaskEntry> items = new ArrayList<>();
+		/** Keys that this history took over from others. */
+		final Set<String> earlier = new LinkedHashSet<>();
+		/** How many of the tasks and queues changed for sure. */
+		int changed, queues;
+
+		TaskWork(String channel) {
+			this.channel = channel;
+		}
+
+		List<String> keys(String carryId) {
+			List<String> keys = new ArrayList<>(earlier);
+			items.forEach(item -> keys.add(item.key()));
+			keys.add(CarriedTasks.reportKey(carryId, channel));
+			return keys;
+		}
+	}
+
 	private static final class Work {
 		final String channel;
 		final List<Entry> items = new ArrayList<>();
@@ -425,7 +585,8 @@ final class CarryOver {
 		private final Connection c;
 		final ClusterHistory.Tail tail;
 		final Map<String, Work> channels = new LinkedHashMap<>();
-		final Map<String, Integer> tasks;
+		final Map<String, TaskWork> tasks = new LinkedHashMap<>();
+		private final ClusterHistory.Split split;
 		/** The machine whose Hub wrote the history. */
 		final String machine;
 		private final long after;
@@ -433,9 +594,12 @@ final class CarryOver {
 		private final Map<Long, String> requests = new HashMap<>();
 		private final Map<String, String> machines = new HashMap<>();
 		private final Map<String, Integer> locks = new HashMap<>();
+		/** By channel, the tasks that were there before the split. */
+		private final Map<String, Set<String>> before = new HashMap<>();
 
 		Copy(Job job) throws SQLException {
-			after = job.split().seq();
+			split = job.split();
+			after = split.seq();
 			c = JDBC.createConnection("jdbc:sqlite:" + Path.of(job.file()).toUri() + "?mode=ro&immutable=1",
 					new Properties());
 			try {
@@ -450,7 +614,7 @@ final class CarryOver {
 						rs -> requests.put(rs.getLong(1), rs.getString(2)));
 				query("SELECT channel,COUNT(*) FROM channel_locks WHERE acquired_seq>" + after + " GROUP BY channel",
 						rs -> locks.put(rs.getString(1), rs.getInt(2)));
-				tasks = TigerTeamStore.changedTasks(c, tail, job.split());
+				readTasks();
 				readChanges();
 			} catch (SQLException | RuntimeException e) {
 				c.close();
@@ -521,7 +685,10 @@ final class CarryOver {
 				}
 				work.at(e.createdAt());
 			}, after);
-			tasks.keySet().forEach(channel -> channels.computeIfAbsent(channel, Work::new));
+			for (var work : tasks.values())
+				if (work.changed + work.queues > 0)
+					channels.computeIfAbsent(work.channel, Work::new);
+			tasks.values().forEach(work -> work.items.forEach(item -> seen.add(item.key())));
 			for (var work : channels.values()) {
 				for (var d : work.documents.values()) {
 					base(work.channel, d);
@@ -538,11 +705,15 @@ final class CarryOver {
 				work.items.addAll(messages.getOrDefault(work.channel, List.of()));
 			}
 			for (var row : CarriedItems.export(c, null)) {
-				if (row.anchorSeq() <= after || row.key().startsWith("S:") || !CarriedItems.valid(c, row)
-						|| !seen.add(row.key()))
+				if (row.anchorSeq() <= after || row.key().startsWith("S:") || row.key().startsWith("R:")
+						|| !CarriedItems.valid(c, row) || !seen.add(row.key()))
 					continue;
 				// This history took the item over from another one. Its key must not come back later.
 				var event = store.findEventBySeqInTx(c, row.anchorSeq());
+				if (row.key().startsWith("T:") || row.key().startsWith("Q:")) {
+					tasks.computeIfAbsent(event.channel(), TaskWork::new).earlier.add(row.key());
+					continue;
+				}
 				var work = channels.computeIfAbsent(event.channel(), Work::new);
 				var document = work.documents.get(Objects.requireNonNullElse(event.targetId(), ""));
 				String holder = row.outcome().equals(CarriedItems.NOT_CARRIED) ? null
@@ -550,6 +721,68 @@ final class CarryOver {
 								: document == null ? null : document.key;
 				work.items.add(new Entry(row.key(), row.anchorSeq(), null, holder == null ? "" : holder));
 			}
+		}
+
+		private void readTasks() throws SQLException {
+			Map<String, List<TigerTeamTasks.Task>> all = new LinkedHashMap<>();
+			query("SELECT channel,payload FROM channel_tasks WHERE channel IN (SELECT name FROM channels) "
+					+ "ORDER BY channel,item_key", rs -> {
+						var t = mapper.readValue(rs.getString(2), TigerTeamTasks.Task.class);
+						all.computeIfAbsent(rs.getString(1), n -> new ArrayList<>()).add(t);
+						String key;
+						if (t.lastChange == null)
+							key = CarriedTasks.UNKNOWN_KEY + CarriedTasks.hash(rs.getString(2)) + ":" + t.taskId;
+						else if (ClusterHistory.later(t.lastChange, tail, split))
+							key = key(t);
+						else
+							return;
+						var work = tasks.computeIfAbsent(rs.getString(1), TaskWork::new);
+						work.items.add(new TaskEntry(key, t, null, null));
+						if (t.lastChange != null)
+							work.changed++;
+					});
+			// Orders that this history took over from others. They keep their keys.
+			Map<String, List<CarriedItem>> orders = new HashMap<>();
+			for (var row : CarriedItems.export(c, null))
+				if (row.key().startsWith("Q:"))
+					orders.computeIfAbsent(CarriedTasks.subject(row.key()), n -> new ArrayList<>()).add(row);
+			for (var channel : all.entrySet()) {
+				Map<String, List<TigerTeamTasks.Task>> queues = new TreeMap<>();
+				channel.getValue().stream().filter(t -> !t.closed() && !t.status.equals("PROPOSED"))
+						.sorted(TigerTeamTasks.ORDER)
+						.forEach(t -> queues.computeIfAbsent(t.assignee, n -> new ArrayList<>()).add(t));
+				for (var one : queues.entrySet()) {
+					String queue = one.getKey(), of = channel.getKey() + "/" + queue;
+					var list = one.getValue();
+					var last = list.stream().map(t -> t.queueChange)
+							.filter(change -> ClusterHistory.later(change, tail, split))
+							.max(Comparator.comparingInt((TaskChange change) -> position(change.termId()))
+									.thenComparingLong(TaskChange::taskRevision));
+					if (last.isEmpty())
+						continue;
+					String first = CarriedTasks.orderKey(store, c, orders.get("Q:" + of), last.get());
+					var work = tasks.computeIfAbsent(channel.getKey(), TaskWork::new);
+					work.items.add(new TaskEntry(
+							first != null ? first
+									: "Q:" + last.get().termId() + ":" + last.get().taskRevision() + ":" + of,
+							null, queue, list.stream().map(t -> t.taskId).toList()));
+					work.queues++;
+				}
+			}
+		}
+
+		private int position(String termId) {
+			for (int i = 0; i < tail.terms().size(); i++)
+				if (tail.terms().get(i).termId().equals(termId))
+					return i;
+			return -1;
+		}
+
+		/** A task that nobody changed since it was carried over keeps its key. */
+		private static String key(TigerTeamTasks.Task t) {
+			var from = t.carriedOver;
+			return CarriedTasks.marks(from, t.lastChange) ? String.valueOf(from.get("key"))
+					: "T:" + t.lastChange.termId() + ":" + t.lastChange.taskRevision() + ":" + t.taskId;
 		}
 
 		private static boolean isMessage(ChannelEvent e) {
@@ -594,10 +827,36 @@ final class CarryOver {
 			return text[0];
 		}
 
-		CarrySummary summary(Work work, String file) {
+		/** {@code known} has the keys with a result, or is null if the Hub does not take tasks. */
+		CarrySummary summary(Work work, String file, Set<String> known) {
 			long items = work.items.stream().filter(i -> i.sameAs() == null).count();
+			var t = tasks.get(work.channel);
+			var follow = t == null ? List.<TaskEntry> of() : t.items.stream().filter(
+					i -> !i.key().startsWith(CarriedTasks.UNKNOWN_KEY) && (known == null || !known.contains(i.key())))
+					.toList();
+			int queues = (int) follow.stream().filter(i -> i.queue() != null).count();
 			return new CarrySummary(work.channel, work.from, work.to, (int) items, locks.getOrDefault(work.channel, 0),
-					tasks.getOrDefault(work.channel, 0), file);
+					follow.size() - queues, file, known == null ? null : queues);
+		}
+
+		CarryTask read(String channel, TaskEntry entry) throws SQLException {
+			var t = entry.task();
+			if (t == null)
+				return new CarryTask(entry.key(), null, null, null, null, null, entry.queue(), entry.order());
+			if (before.get(channel) == null) {
+				var ids = new HashSet<String>();
+				query("SELECT DISTINCT target_id FROM channel_events WHERE channel=? AND seq<=? "
+						+ "AND event_type='MESSAGE_POSTED' AND target_id IS NOT NULL", rs -> ids.add(rs.getString(1)),
+						channel, after);
+				before.put(channel, ids);
+			}
+			String reviewed = null;
+			if (t.subject.get("document") instanceof String name && !t.subject.containsKey("sha256")) {
+				var doc = store.findRawDoc(c, channel, name);
+				reviewed = doc == null ? null : doc.sha256();
+			}
+			return new CarryTask(entry.key(), t, before.get(channel).contains(t.taskId), ref(t.sourceEventSeq),
+					sessions.members(channel).get(t.assignee), reviewed, null, null);
 		}
 
 		CarryItem read(String channel, Entry entry) throws SQLException {

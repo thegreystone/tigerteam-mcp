@@ -1012,7 +1012,10 @@ public class TigerTeamClusterService {
 		scheduleSafeFixedDelay("spoke-health", this::checkSpokeHubHealth, 2, 2);
 		alone().restart();
 		scheduleSafeFixedDelay("alone", () -> background(alone()::tick), 1, 1);
-		scheduleSafeFixedDelay("carry-over", () -> background(carryOver()::tick), 2, 1);
+		scheduleSafeFixedDelay("carry-over", () -> background(() -> {
+			carryOver().tick();
+			store.carried().forgetParts(System.currentTimeMillis() - Duration.ofHours(1).toMillis());
+		}), 2, 1);
 		scheduleSafeFixedDelay("network", () -> background(this::followNetworkChange), 5, 5);
 	}
 
@@ -1420,13 +1423,22 @@ public class TigerTeamClusterService {
 		if (h == null || h.mode() != ClusterMode.HUB || h.reconcile() == null
 				|| h.reconcile().version() < CarryOver.CARRIES)
 			return null;
-		return request -> {
-			var response = sendClusterRequest(url, "POST", CarryOver.PATH, mapper.writeValueAsBytes(request),
-					Duration.ofSeconds(30), HttpResponse.BodyHandlers.ofString(), hub, term,
-					Map.of("Content-Type", "application/json"));
-			if (response.statusCode() != 200)
-				throw new IOException("The Hub answered with HTTP " + response.statusCode());
-			return mapper.readValue(response.body(), TigerTeamModel.CarryReply.class);
+		boolean tasks = h.reconcile().version() >= CarryOver.CARRIES_TASKS;
+		return new CarryOver.Hub() {
+			@Override
+			public TigerTeamModel.CarryReply send(TigerTeamModel.CarryRequest request) throws Exception {
+				var response = sendClusterRequest(url, "POST", CarryOver.PATH, mapper.writeValueAsBytes(request),
+						Duration.ofSeconds(30), HttpResponse.BodyHandlers.ofString(), hub, term,
+						Map.of("Content-Type", "application/json"));
+				if (response.statusCode() != 200)
+					throw new IOException("The Hub answered with HTTP " + response.statusCode());
+				return mapper.readValue(response.body(), TigerTeamModel.CarryReply.class);
+			}
+
+			@Override
+			public boolean takesTasks() {
+				return tasks;
+			}
 		};
 	}
 

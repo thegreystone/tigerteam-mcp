@@ -2939,7 +2939,8 @@ console.log('[PASS] TT-8c2: machines, last contact, confirmed forgetting');
   let copies = [
     { file: 'a.db', sizeBytes: 1048576, savedAt: '2026-12-28T10:00:00Z', carryOver: 'FAILED', carryOverReason: 'The copy is damaged' },
     { file: 'b.db', sizeBytes: 1048576, savedAt: '2026-12-28T09:00:00Z', carryOver: 'DONE' },
-    { file: 'c.db', sizeBytes: 1048576, savedAt: '2026-12-28T08:00:00Z' }
+    { file: 'c.db', sizeBytes: 1048576, savedAt: '2026-12-28T08:00:00Z' },
+    { file: 'd.db', sizeBytes: 1048576, savedAt: '2026-12-28T07:00:00Z', carryOver: 'TASKS_WAITING' }
   ];
   let retry = () => jsonResp(400, { error: 'It is gone.' });
   const h = createHarness(async (url, init) => {
@@ -2957,7 +2958,8 @@ console.log('[PASS] TT-8c2: machines, last contact, confirmed forgetting');
   await h.api.loadChannels();
   await flushMicrotasks(10);
   assert.deepEqual(Array.from(list().childNodes).map(row => row.textContent), [
-    'a.db \u00B7 not carried over: The copy is damaged Try again', 'b.db \u00B7 carried over', 'c.db']);
+    'a.db \u00B7 not carried over: The copy is damaged Try again', 'b.db \u00B7 carried over', 'c.db',
+    'd.db \u00B7 carried over except for tasks, which wait for the Hub']);
   const button = list().querySelectorAll('button')[0];
   button.focus();
   await h.api.loadChannels();

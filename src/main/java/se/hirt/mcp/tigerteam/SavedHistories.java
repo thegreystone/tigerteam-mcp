@@ -128,7 +128,7 @@ final class SavedHistories {
 				(atLeast ? "At least " : "") + (changes == 1 ? "1 change" : changes + " changes") + " made on "
 						+ machine + " while it worked apart from the other machines " + (changes == 1 ? "is" : "are")
 						+ " not in this channel. " + (carryOver
-								? "Messages and documents follow now, and then a summary as a reply to this. " : "")
+								? "Messages, documents and tasks follow now, with a summary as a reply to this. " : "")
 						+ "A complete copy is on that machine: " + report.file());
 		details.put("machine", machine);
 		details.put("changes", changes);

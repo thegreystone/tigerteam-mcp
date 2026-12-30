@@ -351,6 +351,8 @@ class ClusterMergeTest extends ClusterTestNodes {
 		lone.start();
 		lone.serve();
 		lone.post("from the other side");
+		lone.store.taskHub().promote(lone.epoch(), Map.of(), 1);
+		lone.store.taskHub().operator("createTask", CH, Map.of("name", "Theirs", "description", "Split"));
 		await("majority", 8, () -> hub.store.hasLiveVoterMajority(System.currentTimeMillis()));
 		cut.clear();
 		joined(hub, lone, n[2]);
@@ -358,9 +360,17 @@ class ClusterMergeTest extends ClusterTestNodes {
 		Thread.sleep(3000);
 		assertEquals(CarryOver.WAITING, lone.cluster.getLocalClusterStatus().historyCopies().getFirst().carryOver());
 		assertFalse(hub.tookOver("from the other side"));
-		// The same Hub after an update.
-		hub.cluster.setReconcileSupportForTest(ClusterMerge.SUPPORT);
+		// The same Hub after an update to the first version that took messages over, but no tasks.
+		hub.cluster.setReconcileSupportForTest(CarryOver.CARRIES);
 		await("not carried over", 15, () -> lone.tookOver("from the other side"));
+		await("the tasks do not wait", 15, () -> CarryOver.TASKS_WAITING
+				.equals(lone.cluster.getLocalClusterStatus().historyCopies().getFirst().carryOver()));
+		assertTrue(hub.store.pollEventsWithCursor(CH, 0, 500, java.util.Set.of(), null).events().stream()
+				.anyMatch(e -> String.valueOf(e.details().get("body")).contains("Not carried over: 1 changed task")));
+		// And to this one.
+		hub.cluster.setReconcileSupportForTest(ClusterMerge.SUPPORT);
+		await("tasks not carried over", 75,
+				() -> lone.store.taskHub().operator("listTasks", CH, Map.of()).toString().contains("name=Theirs"));
 	}
 
 	@Test
@@ -1079,6 +1089,7 @@ class ClusterMergeTest extends ClusterTestNodes {
 		quietProgress(true);
 	}
 
+	@SuppressWarnings("unchecked")
 	private void quietProgress(boolean alsoElsewhere) throws Exception {
 		limits = new WorkingAlone.Limits(1500, 1000, 9000, 9000);
 		var n = cluster(3);
@@ -1127,6 +1138,20 @@ class ClusterMergeTest extends ClusterTestNodes {
 			assertTrue(details.get("body").toString()
 					.startsWith(alsoElsewhere ? "At least 1 change made" : "1 change made"), details.toString());
 		}
+		// The same claim goes on with what was reported there.
+		await(() -> "tasks not carried over: " + state(), 20, () -> CarryOver.DONE
+				.equals(lone.cluster.getLocalClusterStatus().historyCopies().getFirst().carryOver()));
+		joined(hub, lone, n[2]);
+		for (Node node : n) {
+			var shared = node.store.taskHub().operator("getTask", CH,
+					Map.of("taskId", ((Map<String, Object>) claim.get("task")).get("taskId")));
+			assertTrue(shared.toString().contains("step 2"), shared.toString());
+			assertEquals("IN_PROGRESS", ((Map<String, Object>) shared.get("task")).get("status"));
+			assertEquals(alsoElsewhere,
+					node.store.taskHub().operator("listTasks", "other", Map.of()).toString().contains("name=New"));
+		}
+		// The agent is still connected to the same machine, which now asks the Hub.
+		report(lone, claim, 3);
 	}
 
 	@SuppressWarnings("unchecked")

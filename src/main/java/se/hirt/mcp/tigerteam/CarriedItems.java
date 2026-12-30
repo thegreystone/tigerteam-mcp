@@ -86,13 +86,14 @@ final class CarriedItems {
 	 * Why something is beside the document here or was not carried over, beside {@link #ACCESS}.
 	 */
 	private static final String STATUS = "STATUS";
-	static final String BUSY = "BUSY", UNKNOWN_HISTORY = "UNKNOWN_HISTORY", UNKNOWN_STORE = "UNKNOWN_STORE";
+	static final String BUSY = "BUSY", UNKNOWN_HISTORY = "UNKNOWN_HISTORY", UNKNOWN_STORE = "UNKNOWN_STORE",
+			TASKS_PENDING = "TASKS_PENDING";
 	static final int MAX_ITEMS = 200, MAX_ASKED = 2000;
 	private static final int MAX_NAME_BYTES = 240, LISTED = 20;
-	private static final String SYSTEM = "system";
+	static final String SYSTEM = "system";
 	private static final Set<String> GROUPS = Set.of("all", "coordinator", "collaborators");
 	private static final String CONTENT_EVENTS = "'DOCUMENT_CREATED','DOCUMENT_UPDATED','DOCUMENT_DELETED'";
-	private static final int SQLITE_CONSTRAINT = 19;
+	static final int SQLITE_CONSTRAINT = 19;
 	private static final DateTimeFormatter TIME = DateTimeFormatter.ofPattern("d MMM HH:mm 'UTC'", Locale.ENGLISH)
 			.withZone(ZoneOffset.UTC), DAY = DateTimeFormatter.ofPattern("yyyyMMdd").withZone(ZoneOffset.UTC);
 	private static final Logger LOG = Logger.getLogger(CarriedItems.class);
@@ -101,6 +102,8 @@ final class CarriedItems {
 	// One history after the other, because several machines can hold copies of the same one.
 	private String active;
 	private long activeNanos;
+	/** Whether this process may have left parts of tasks in the database. */
+	private volatile boolean parts;
 
 	CarriedItems(TigerTeamStore store) {
 		this.store = store;
@@ -157,7 +160,7 @@ final class CarriedItems {
 		}
 	}
 
-	private static List<CarriedItem> rows(Connection c, String where, Object ... values) throws SQLException {
+	static List<CarriedItem> rows(Connection c, String where, Object ... values) throws SQLException {
 		List<CarriedItem> rows = new ArrayList<>();
 		try (var p = c.prepareStatement(
 				"SELECT item_key,channel,carry_id,outcome,target,reason,anchor_seq,anchor_hash FROM carried_items WHERE "
@@ -235,11 +238,11 @@ final class CarriedItems {
 				&& origin.get("key") instanceof String key && !key.isBlank() ? key : null;
 	}
 
-	private static long lastSeq(Connection c) throws SQLException {
+	static long lastSeq(Connection c) throws SQLException {
 		return number(c, "SELECT COALESCE(MAX(seq),0) FROM channel_events");
 	}
 
-	private static long number(Connection c, String sql, Object ... values) throws SQLException {
+	static long number(Connection c, String sql, Object ... values) throws SQLException {
 		try (var p = c.prepareStatement(sql)) {
 			for (int i = 0; i < values.length; i++)
 				p.setObject(i + 1, values[i]);
@@ -423,15 +426,17 @@ final class CarriedItems {
 				finished();
 			return new CarryReply(true, null, List.copyOf(known(req.ask()).values()));
 		}
+		if (req.tasks() != null)
+			return tasks(req);
 		List<StoreMutation> emitted = new ArrayList<>();
 		List<CarriedItem> results = new ArrayList<>();
 		synchronized (store.writeLock) {
 			try (var tx = store.beginWrite()) {
 				var batch = new Batch(tx.connection, req, emitted);
-				if (!batch.fromThisCluster())
-					return refuse(UNKNOWN_STORE);
-				if (batch.split == null)
-					return refuse(UNKNOWN_HISTORY);
+				if (batch.refusal() != null) {
+					finished();
+					return refuse(batch.refusal());
+				}
 				batch.createChannels();
 				if (req.items() != null)
 					for (var item : req.items())
@@ -446,6 +451,58 @@ final class CarriedItems {
 		}
 		store.fireMutations(emitted);
 		return new CarryReply(true, null, results);
+	}
+
+	/** Keeps one part of a channel's tasks. With the last one, all are applied together. */
+	private CarryReply tasks(CarryRequest req) {
+		if (!CarriedTasks.complete(req.tasks()))
+			return refuse("BAD_REQUEST");
+		List<StoreMutation> emitted = new ArrayList<>();
+		List<CarriedItem> results;
+		synchronized (store.writeLock) {
+			if (!store.taskHub().established())
+				return refuse(TASKS_PENDING);
+			try (var tx = store.beginWrite()) {
+				var batch = new Batch(tx.connection, req, emitted);
+				if (batch.refusal() != null) {
+					finished();
+					return refuse(batch.refusal());
+				}
+				var tasks = new CarriedTasks(store, batch, req, emitted);
+				var missing = tasks.missing();
+				if (!missing.isEmpty()) {
+					parts = true;
+					tx.finish();
+					return new CarryReply(true, null, List.of(), missing);
+				}
+				batch.createChannels();
+				results = tasks.apply();
+				tx.commitHubChange();
+			} catch (SQLException e) {
+				throw new IllegalStateException("Cannot carry over tasks from " + req.machine(), e);
+			}
+		}
+		store.fireMutations(emitted);
+		return new CarryReply(true, null, results, List.of());
+	}
+
+	/** Forgets parts that nobody has asked about since then. The other store sends them again. */
+	void forgetParts(long before) {
+		if (!parts)
+			return;
+		synchronized (store.writeLock) {
+			try {
+				parts = CarriedTasks.forget(store, before);
+			} catch (SQLException | IllegalStateException e) {
+				LOG.warn("Cannot delete the parts of tasks from another machine yet", e);
+			}
+		}
+	}
+
+	/** Those that a process left which stopped in between. */
+	void forgetEarlierParts() {
+		parts = true;
+		forgetParts(Long.MAX_VALUE);
 	}
 
 	private static CarryReply refuse(String reason) {
@@ -489,21 +546,21 @@ final class CarriedItems {
 		return name.substring(0, slash) + start + end;
 	}
 
-	private static final Pattern FIRST_KEY = Pattern.compile("[MD]:([^:]+):(\\d{1,18})(?::.*)?", Pattern.DOTALL);
+	static final Pattern FIRST_KEY = Pattern.compile("[MD]:([^:]+):(\\d{1,18})(?::.*)?", Pattern.DOTALL);
 
 	private record Text(String kind, String subject, String body, long thread, long replyTo) {
 	}
 
 	/** One transaction of the Hub. */
-	private final class Batch {
-		private final Connection c;
+	final class Batch {
+		final Connection c;
 		private final CarryRequest req;
 		private final List<StoreMutation> emitted;
-		private final String now = Instant.now().toString();
-		private final ClusterHistory.Tail own;
-		private final ClusterHistory.Split split;
+		final String now = Instant.now().toString();
+		final ClusterHistory.Tail own, there;
+		final ClusterHistory.Split split;
 		private final long version;
-		private final String machine;
+		final String machine;
 		private final Set<String> documents = new LinkedHashSet<>();
 		private final Map<String, Map<String, Long>> carriedKeys = new HashMap<>();
 		private final Map<List<String>, Map<Text, Long>> texts = new HashMap<>();
@@ -515,14 +572,20 @@ final class CarriedItems {
 			this.emitted = emitted;
 			sessions = new Sessions(c);
 			own = ClusterHistory.tail(c);
-			var there = new ClusterHistory.Tail(req.terms(), req.seq(), 0, 0);
+			there = new ClusterHistory.Tail(req.terms(), req.seq(), 0,
+					req.tasks() == null ? 0 : req.tasks().taskRevision());
 			var found = own.known() && there.known() ? ClusterHistory.split(own, there) : null;
 			split = found == null || found.termId() == null ? null : found;
 			version = number(c, "SELECT state_version+1 FROM cluster_meta WHERE id=1");
 			machine = plain(req.machine());
 		}
 
-		boolean fromThisCluster() throws SQLException {
+		/** Why nothing of this request can be decided, or null. */
+		String refusal() throws SQLException {
+			return !fromThisCluster() ? UNKNOWN_STORE : split == null ? UNKNOWN_HISTORY : null;
+		}
+
+		private boolean fromThisCluster() throws SQLException {
 			return store.storageInstanceId().equals(req.storageId())
 					|| number(c, "SELECT COUNT(*) FROM cluster_voters WHERE storage_instance_id=?", req.storageId()) > 0
 					|| number(c, "SELECT COUNT(*) FROM cluster_nodes WHERE lease_storage_id=?", req.storageId()) > 0;
@@ -675,7 +738,7 @@ final class CarriedItems {
 			return save(item.at().key(), counts ? item.channel() : "", outcome, target, reason, anchor);
 		}
 
-		private CarriedItem save(String key, String channel, String outcome, String target, String reason, long anchor)
+		CarriedItem save(String key, String channel, String outcome, String target, String reason, long anchor)
 				throws SQLException {
 			String hash = hash(c, anchor);
 			var row = new CarriedItem(key, channel, req.carryId(), outcome, target, reason, hash == null ? 0 : anchor,
@@ -759,7 +822,7 @@ final class CarriedItems {
 		}
 
 		/** The message that an item of the other history is here, or null. */
-		private ChannelEvent place(String channel, CarryRef ref) throws SQLException {
+		ChannelEvent place(String channel, CarryRef ref) throws SQLException {
 			if (ref == null)
 				return null;
 			Long seq = ref.seq() <= split.seq() ? ref.seq() : null;
@@ -946,6 +1009,15 @@ final class CarriedItems {
 
 		// ── Summary ────────────────────────────────────────────────────────
 
+		/** The number of the message of this kind about this copy, or 0. */
+		long told(String channel, String kind) throws SQLException {
+			return number(c, """
+					SELECT COALESCE(MIN(seq),0) FROM channel_events WHERE channel=? AND actor_id='system'
+					AND event_type='MESSAGE_POSTED' AND json_extract(details_json,'$.kind')=?
+					AND json_extract(details_json,'$.carryId')=?
+					""", channel, kind, req.carryId());
+		}
+
 		CarriedItem summarize() throws SQLException {
 			var s = req.summary();
 			String channel = TigerTeamStore.normalizeChannelName(s.channel()), key = summaryKey(req.carryId(), channel);
@@ -955,11 +1027,7 @@ final class CarriedItems {
 			if (!channelExists(channel))
 				return save(key, "", NOT_CARRIED, "", "no such channel", lastSeq(c));
 			// An older Hub keeps this message too and loses its result.
-			long told = number(c, """
-					SELECT COALESCE(MIN(seq),0) FROM channel_events WHERE channel=? AND actor_id='system'
-					AND event_type='MESSAGE_POSTED' AND json_extract(details_json,'$.kind')=?
-					AND json_extract(details_json,'$.carryId')=?
-					""", channel, SUMMARY, req.carryId());
+			long told = told(channel, SUMMARY);
 			if (told > 0)
 				return save(key, "", CARRIED, "", "", told);
 			List<CarriedItem> items = new ArrayList<>();
@@ -1020,15 +1088,27 @@ final class CarriedItems {
 				return items.stream().filter(i -> i.key().startsWith(prefix) && i.outcome().equals(outcome)).toList();
 			}
 
+			/** The changed tasks and queues that come after this summary. */
+			private String follow() {
+				if (extra.queues() == null)
+					return "";
+				int tasks = extra.tasks() == null ? 0 : extra.tasks();
+				return (tasks > 0 ? count(tasks, "changed task") : "")
+						+ (tasks > 0 && extra.queues() > 0 ? " and " : "")
+						+ (extra.queues() > 0 ? "the order of " + count(extra.queues(), "queue") : "");
+			}
+
 			/** Whether there is something that a person may want to look at. */
 			private boolean work() {
-				return extra.tasks() != null && extra.tasks() > 0
+				return extra.tasks() != null && extra.tasks() > 0 || !follow().isEmpty()
 						|| items.stream().anyMatch(i -> !i.outcome().equals(DUPLICATE));
 			}
 
 			String title(String from) {
 				if (items.stream().anyMatch(i -> i.outcome().equals(CARRIED) || i.outcome().equals(BESIDE)))
 					return "Work from " + from + " was carried over";
+				if (!follow().isEmpty())
+					return "Tasks from " + from + " are being carried over";
 				if (work())
 					return "Changes from " + from + " were not carried over";
 				return extra.items() != null && extra.items() > 0 ? "Everything from " + from + " was already here"
@@ -1064,6 +1144,8 @@ final class CarriedItems {
 				if (before > 0 && work())
 					lines.add(count(before, "change") + (before == 1 ? " was" : " were") + " carried over earlier");
 				missing();
+				if (!follow().isEmpty())
+					lines.add("Still to come, in a reply: " + follow());
 				if (work()) {
 					mentions.add("coordinator");
 					named(messages);
@@ -1118,7 +1200,7 @@ final class CarriedItems {
 				messages.forEach((reason, n) -> parts.add(count(n, "message") + " (" + reason + ")"));
 				if (extra.locks() != null && extra.locks() > 0)
 					parts.add(count(extra.locks(), "lock"));
-				if (extra.tasks() != null && extra.tasks() > 0)
+				if (extra.queues() == null && extra.tasks() != null && extra.tasks() > 0)
 					parts.add(count(extra.tasks(), "changed task"));
 				if (!parts.isEmpty())
 					lines.add("Not carried over: " + String.join("; ", parts));
@@ -1169,7 +1251,7 @@ final class CarriedItems {
 		return "S:" + carryId + ":" + channel;
 	}
 
-	private static String count(int n, String what) {
+	static String count(int n, String what) {
 		return n + " " + what + (n == 1 ? "" : "s");
 	}
 }

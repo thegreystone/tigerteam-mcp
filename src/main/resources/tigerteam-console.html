@@ -2607,6 +2607,7 @@
     if (rawKind === 'PERMISSION_REQUEST') return { cls: 'kind-PERMISSION_REQUEST', label: '🔐 PERMISSION REQUEST' };
     if (rawKind === 'CARRIED_OVER') return { cls: 'kind-CHAT', label: 'OLD MESSAGE' };
     if (rawKind === 'CARRY_OVER_SUMMARY') return { cls: 'kind-DIRECTIVE', label: 'CARRIED OVER' };
+    if (rawKind === 'CARRY_OVER_TASKS') return { cls: 'kind-DIRECTIVE', label: 'TASKS CARRIED OVER' };
     return { cls: 'kind-' + rawKind, label: rawKind };
   }
 
@@ -3325,6 +3326,7 @@
   const CARRY_OVER_TEXT = {
     WAITING: 'waiting to be carried over',
     RUNNING: 'being carried over',
+    TASKS_WAITING: 'carried over except for tasks, which wait for the Hub',
     DONE: 'carried over',
     FAILED: 'not carried over'
   };

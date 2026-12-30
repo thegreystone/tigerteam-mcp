@@ -111,6 +111,9 @@ final class TigerTeamTasks {
 		// Absent if a version without terms wrote the task last. The order of a queue is stored on its tasks.
 		@JsonInclude(JsonInclude.Include.NON_NULL)
 		public TaskChange lastChange, queueChange;
+		// Where it was before, if another history had it, and the change that brought it here. See CarriedTasks.
+		@JsonInclude(JsonInclude.Include.NON_NULL)
+		public Map<String, Object> carriedOver;
 
 		boolean closed() {
 			return CLOSED.contains(status);
@@ -139,7 +142,7 @@ final class TigerTeamTasks {
 		}
 	}
 
-	private static final Comparator<Task> ORDER = Comparator.comparing((Task t) -> t.assignee)
+	static final Comparator<Task> ORDER = Comparator.comparing((Task t) -> t.assignee)
 			.thenComparingLong(t -> t.position).thenComparingLong(t -> t.number);
 	private final TigerTeamStore store;
 	private final ObjectMapper mapper;
@@ -147,8 +150,8 @@ final class TigerTeamTasks {
 	private final String channel, actor, iso;
 	private final long now;
 	private final List<StoreMutation> emitted;
-	private final Map<String, ChannelMember> members = new TreeMap<>();
-	private final Map<String, Task> tasks = new LinkedHashMap<>();
+	final Map<String, ChannelMember> members = new TreeMap<>();
+	final Map<String, Task> tasks = new LinkedHashMap<>();
 	private final Map<String, String> original = new HashMap<>();
 	private final Set<String> dirty = new LinkedHashSet<>();
 	private final Set<String> quietReasons = new LinkedHashSet<>();
@@ -165,7 +168,7 @@ final class TigerTeamTasks {
 	private final ChannelMember me;
 	private final boolean coordinator;
 	private final String leader;
-	private long counter;
+	long counter;
 	private boolean counterChanged;
 	private final Map<String, TigerTeamStore.TaskDoc> docs = new HashMap<>();
 	private final Map<String, Set<String>> reverseFamilies = new HashMap<>();
@@ -227,7 +230,7 @@ final class TigerTeamTasks {
 		return s.isEmpty() ? 0 : Long.parseLong(s);
 	}
 
-	private static void require(boolean ok, String reason) {
+	static void require(boolean ok, String reason) {
 		if (!ok)
 			throw new IllegalArgumentException(reason);
 	}
@@ -286,18 +289,18 @@ final class TigerTeamTasks {
 		return tasks.values().stream().sorted(ORDER).toList();
 	}
 
-	private List<Task> queue(String id) {
+	List<Task> queue(String id) {
 		return ordered().stream().filter(t -> !t.closed() && !t.status.equals("PROPOSED") && t.assignee.equals(id))
 				.toList();
 	}
 
-	private static void resetAssignment(Task t) {
+	static void resetAssignment(Task t) {
 		t.headSince = 0;
 		t.flags.clear();
 		t.notified.clear();
 	}
 
-	private void place(Task t, String queue, boolean first) {
+	void place(Task t, String queue, boolean first) {
 		if (!t.assignee.equals(queue)) {
 			resetAssignment(t);
 			t.queueChange = null;
@@ -325,7 +328,7 @@ final class TigerTeamTasks {
 		};
 	}
 
-	private Map<String, Object> requirements(Object raw) {
+	Map<String, Object> requirements(Object raw) {
 		require(raw instanceof Map, "requirements must be an object");
 		Map<String, Object> result = new TreeMap<>();
 		for (var e : ((Map<?, ?>) raw).entrySet()) {
@@ -574,18 +577,53 @@ final class TigerTeamTasks {
 		require(t.dependsOn.size() <= 20, "At most 20 prerequisites");
 		for (String id : t.references())
 			require(!id.equals(t.taskId) && tasks.containsKey(id), "Invalid task reference or deleted prerequisite");
-		visit(t, new HashSet<>(), new HashSet<>());
+		require(visit(t.taskId, new HashSet<>(), new HashSet<>()) == null, "Task dependency cycle");
 	}
 
-	private void visit(Task t, Set<String> path, Set<String> seen) {
-		if (seen.contains(t.taskId))
-			return;
-		require(path.add(t.taskId), "Task dependency cycle");
-		for (String id : t.dependsOn)
-			if (tasks.containsKey(id))
-				visit(tasks.get(id), path, seen);
-		path.remove(t.taskId);
-		seen.add(t.taskId);
+	/** Returns a task that needs itself, or null. {@code path} then ends inside the cycle. */
+	private String visit(String id, Set<String> path, Set<String> seen) {
+		if (seen.contains(id) || !tasks.containsKey(id))
+			return null;
+		if (!path.add(id))
+			return id;
+		for (String needed : tasks.get(id).dependsOn) {
+			String again = visit(needed, path, seen);
+			if (again != null)
+				return again;
+		}
+		path.remove(id);
+		seen.add(id);
+		return null;
+	}
+
+	/** Tasks that need each other, or an empty set. */
+	Set<String> cycle() {
+		var seen = new HashSet<String>();
+		for (String id : tasks.keySet()) {
+			var path = new LinkedHashSet<String>();
+			String again = visit(id, path, seen);
+			if (again != null) {
+				while (!path.getFirst().equals(again))
+					path.removeFirst();
+				return path;
+			}
+		}
+		return Set.of();
+	}
+
+	/** Another version of a task, or null to forget it. */
+	void replace(String id, Task version) {
+		indexed = false;
+		if (version == null)
+			tasks.remove(id);
+		else
+			tasks.put(id, version);
+	}
+
+	/** Numbers up to this one are in use. */
+	void count(long number) {
+		counter = Math.max(counter, number);
+		counterChanged = true;
 	}
 
 	private String dependency(Task t) throws SQLException {
@@ -612,13 +650,13 @@ final class TigerTeamTasks {
 		return "";
 	}
 
-	private void ready(Task t) throws SQLException {
+	void ready(Task t) throws SQLException {
 		t.reason = dependency(t);
 		t.status = t.reason.isEmpty() ? "READY" : "BLOCKED";
 		t.blockedBy = t.reason.isEmpty() ? "" : "DEPENDENCIES";
 	}
 
-	private void changed(Task t) {
+	void changed(Task t) {
 		if (!automatic)
 			touched.add(t.taskId);
 		revised(t);
@@ -724,7 +762,7 @@ final class TigerTeamTasks {
 			diagnostics(t, obj(), true);
 	}
 
-	private static void archive(Task task, Map<String, Object> item) {
+	static void archive(Task task, Map<String, Object> item) {
 		task.history.add(item);
 		limit(task.history, 20);
 	}
@@ -996,16 +1034,23 @@ final class TigerTeamTasks {
 			return;
 		}
 		require(actual.size() == wanted.size() && wanted.containsAll(actual), "Provide a permutation of the queue");
+		order(id, wanted);
+		String target = wanted.isEmpty() ? "" : wanted.getFirst();
+		event("REORDERED", target, "Task queue reordered", List.of());
+		out.put("order", wanted);
+	}
+
+	/** Puts these tasks of a queue first. The others follow in their present order. */
+	void order(String queue, List<String> wanted) {
+		var ids = new LinkedHashSet<>(wanted);
+		queue(queue).forEach(t -> ids.add(t.taskId));
 		int position = 0;
-		for (String uuid : wanted) {
+		for (String uuid : ids) {
 			Task t = tasks.get(uuid);
 			t.position = ++position;
 			revised(t);
 			reordered.add(uuid);
 		}
-		String target = wanted.isEmpty() ? "" : wanted.getFirst();
-		event("REORDERED", target, "Task queue reordered", List.of());
-		out.put("order", wanted);
 	}
 
 	private static List<String> order(Object raw) {
@@ -1192,6 +1237,8 @@ final class TigerTeamTasks {
 				t.lastFamily, "heldByCaller", mine(t));
 		if (full)
 			out.putAll(obj("description", t.description, "history", t.history, "progress", t.progress));
+		if (full && t.carriedOver != null)
+			out.put("carriedOver", t.carriedOver);
 		if (!t.claim.isEmpty()) {
 			var claim = new LinkedHashMap<>(t.claim);
 			if (!mine(t))

@@ -1048,11 +1048,61 @@ public final class TigerTeamModel {
 			String sameAs, String problem) {
 	}
 
-	/** What the summary of a channel says beside the results of its {@code items}. */
+	/**
+	 * A changed task, or the order of a queue.
+	 *
+	 * @param existed
+	 *            whether the task was there before the split
+	 * @param source
+	 *            the message that {@code sourceEventSeq} names
+	 * @param guid
+	 *            the session that has the name of the assignee there
+	 * @param reviewed
+	 *            the SHA-256 of the document under review, if the task does not fix its version
+	 * @param order
+	 *            the open tasks of {@code queue}
+	 */
+	@RegisterForReflection
+	@JsonInclude(JsonInclude.Include.NON_NULL)
+	public record CarryTask(String key, TigerTeamTasks.Task task, Boolean existed, CarryRef source, String guid,
+			String reviewed, String queue, List<String> order) {
+	}
+
+	/**
+	 * All changed tasks of a channel. They need several calls if there are many, and the Hub
+	 * applies them together. Every call describes all parts and brings one at most.
+	 *
+	 * @param taskRevision
+	 *            the end of the saved history
+	 * @param earlier
+	 *            keys of tasks that this history took over from others
+	 * @param parts
+	 *            the SHA-256 of each part
+	 * @param bytes
+	 *            the size of all parts
+	 * @param content
+	 *            the JSON of the part with the number {@code part}, a list of {@link CarryTask}
+	 */
+	@RegisterForReflection
+	@JsonInclude(JsonInclude.Include.NON_NULL)
+	public record CarryTasks(String channel, Long taskRevision, List<String> keys, List<String> earlier,
+			List<String> parts, Long bytes, Integer part, String content, String file) {
+	}
+
+	/**
+	 * What the summary of a channel says beside the results of its {@code items}.
+	 *
+	 * @param queues
+	 *            how many queues have another order. Null if the sender does not send tasks
+	 */
 	@RegisterForReflection
 	@JsonInclude(JsonInclude.Include.NON_NULL)
 	public record CarrySummary(String channel, String from, String to, Integer items, Integer locks, Integer tasks,
-			String file) {
+			String file, Integer queues) {
+		public CarrySummary(String channel, String from, String to, Integer items, Integer locks, Integer tasks,
+				String file) {
+			this(channel, from, to, items, locks, tasks, file, null);
+		}
 	}
 
 	/**
@@ -1063,11 +1113,24 @@ public final class TigerTeamModel {
 	@JsonInclude(JsonInclude.Include.NON_NULL)
 	public record CarryRequest(String clusterId, String storageId, String carryId, String node, String machine,
 			List<ClusterTerm> terms, Long seq, Map<String, String> channels, List<String> ask, List<CarryItem> items,
-			CarrySummary summary) {
+			CarrySummary summary, CarryTasks tasks) {
+		public CarryRequest(String clusterId, String storageId, String carryId, String node, String machine,
+				List<ClusterTerm> terms, Long seq, Map<String, String> channels, List<String> ask,
+				List<CarryItem> items, CarrySummary summary) {
+			this(clusterId, storageId, carryId, node, machine, terms, seq, channels, ask, items, summary, null);
+		}
 	}
 
+	/**
+	 * @param missing
+	 *            the parts of {@link CarryTasks} that the Hub still needs
+	 */
 	@RegisterForReflection
-	public record CarryReply(boolean ok, String reason, List<CarriedItem> results) {
+	@JsonInclude(JsonInclude.Include.NON_NULL)
+	public record CarryReply(boolean ok, String reason, List<CarriedItem> results, List<Integer> missing) {
+		public CarryReply(boolean ok, String reason, List<CarriedItem> results) {
+			this(ok, reason, results, null);
+		}
 	}
 
 	/**
@@ -1076,7 +1139,7 @@ public final class TigerTeamModel {
 	 * @param outcome
 	 *            {@code CARRIED}, {@code DUPLICATE}, {@code BESIDE} or {@code NOT_CARRIED}
 	 * @param target
-	 *            JSON that describes the document
+	 *            JSON that describes the document or the task
 	 */
 	@RegisterForReflection
 	public record CarriedItem(String key, String channel, String carryId, String outcome, String target, String reason,

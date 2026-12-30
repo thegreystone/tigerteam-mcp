@@ -196,8 +196,8 @@ bindings compare departures with the lowered number, so that an old removal cann
 
 ### Carrying work over
 
-The store that made a copy brings its messages and documents into the history that continues. The store reads the copy
-(`CarryOver`), and the Hub decides about each item against its current state (`CarriedItems`).
+The store that made a copy brings its messages, documents and tasks into the history that continues. The store reads the
+copy (`CarryOver`), and the Hub decides about each item against its current state (`CarriedItems`, `CarriedTasks`).
 
 **The job.** The import that makes the copy also adds a row to the local table `carry_over_jobs`, in the same
 transaction. That needs terms on both sides and a common one, because otherwise nobody knows what is new in the copy.
@@ -209,13 +209,18 @@ to `POST /api/cluster/carry-over`:
 2. the others, at most 200 or 4 MB per call. Each call is one transaction of the Hub. A larger item goes alone, up to
    15 MB
 3. one summary per channel
+4. the tasks of one channel after another, if the Hub supports that (`reconcile.version` 4 or higher)
 
 A job is done when its own replica has a result for every item. An answer alone does not count, because a Hub can
 disappear before others have its last changes. After any problem, the job starts again with step 1. It waits 1 to 60
-seconds, and it gives up after 30 days. The Hub works on one copy at a time.
+seconds, and it gives up after 30 days. The Hub works on one copy at a time. If only tasks are left because the Hub
+cannot change its own yet, or is too old for them, the job is `TASKS_WAITING`. Each copy that the Hub does not take yet
+has its own pause, so the others can go on. A connection error stops all of them for a while.
 
 **At most once.** Each item has a key that it keeps for ever: `M:<term>:<number>` for a message,
-`D:<term>:<number of its last change>:<channel>/<name>` for a document. `carried_items` holds one result per key:
+`D:<term>:<number of its last change>:<channel>/<name>` for a document,
+`T:<term>:<task revision of its last change>:<task id>` for a task. `Q:` stands for the order of a queue, `S:` and `R:`
+for the two messages about a channel. `carried_items` holds one result per key:
 
 | Outcome | Meaning |
 |---|---|
@@ -263,8 +268,56 @@ for the permissions on both sides, and here for those at the time of the summary
 there is only one summary for it, also if an older Hub lost the results. Neither this message nor `HISTORY_SPLIT` counts
 as a change of the history.
 
-A channel that existed only there is created without members, so the first coordinator that joins gets it. Tasks, locks,
-memberships and permissions are not carried over. The summary counts the tasks and locks.
+A channel that existed only there is created without members, so the first coordinator that joins gets it. Locks,
+memberships and permissions are not carried over. The summary counts the locks and names the number of tasks that follow.
+
+**Tasks** depend on each other, so nobody may see only some of them. The Hub applies all of a channel in one
+transaction, together with the orders of the queues, their results and the report. If something in that transaction
+fails, none of them is there. The sender first describes all parts (keys, and a SHA-256 for each part), and the Hub
+answers which parts it needs. Each call brings one part, with at most 200 tasks or 4 MB including the keys. A larger
+task goes alone. The Hub keeps the parts in `carry_over_staging`. This table is local and no state of the cluster: it is
+not replicated, and changes of it do not count as a new version. It is empty after a restart, after a change of the Hub
+and one hour after the last call. The sender then starts again. A channel can have 64 MB of changed tasks. Beyond that,
+all stay in the copy.
+
+The Hub decides when it has all parts, so what happens during the transfer counts:
+
+| There | Here | Result |
+|---|---|---|
+| changed | unchanged since the split | that version, with a higher revision |
+| changed | changed | the present one stays, also if it only got another assignee. The report shows both states |
+| changed | no longer there | stays in the copy |
+| new | not here | created |
+| last written by a version without terms | any | the present one stays |
+
+Two equal versions are a `DUPLICATE`.
+
+**Several copies of one history.** Two machines can have the same history up to different points, and their copies can
+arrive in any order. An earlier version that came first does not count as a change here, so the later one replaces it. An
+earlier version that comes last is a `DUPLICATE` if the later one was taken over.
+
+All tasks of one copy get the same task revision here, so each task and each queue needs its own proof of where it came
+from. For a task, this is the key in `carriedOver`, and for a queue the result of its `Q:` key. The result of `R:` has
+the terms of the copy, which show whether its history contained a version. If the two histories separated before both
+changed a task, the version that came first stays, and the report shows both.
+
+- **Claims.** A claim from before the split continues with its `claimId`. If the agent works on something else here now,
+  the task is `BLOCKED`. A claim that exists only there moves to the history of the task. The task then is at the end of
+  that agent's queue.
+- **Approval.** An open task becomes `PROPOSED` if it is new and somebody changed tasks of this channel here since the
+  split, if the assignee is not proven to be the same session (`agentGuid`), if a prerequisite is missing or was not
+  carried over, or if the document to review is not here.
+- **Numbers** that are in use here keep their meaning. The other task gets a new one, and the report says so. IDs do not
+  change, so dependencies stay correct.
+- **Documents** in reviews and results are looked up by their SHA-256, also under the name beside the present one. If the
+  content is not here, the reference gets `unavailable: true`. An approval of such a document releases nothing.
+- **Limits.** A channel has at most 200 open tasks. New ones beyond that stay in the copy, and so do new closed ones if
+  they would displace closed ones here.
+- **The order** of a queue counts if nobody changed tasks here since the split. Otherwise the present order stays, and
+  new tasks go to the end.
+
+`carriedOver` of a task (in `getTask`) has its key, machine and first number. **The report** (`CARRY_OVER_TASKS`) answers
+the summary. It mentions the coordinator only if something waits for approval or both sides changed a task.
 
 ### Working alone
 

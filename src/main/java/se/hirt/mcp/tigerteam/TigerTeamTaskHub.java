@@ -118,6 +118,7 @@ final class TigerTeamTaskHub {
 			conflicts = Map.of();
 			reported = 0;
 			quorum = 0;
+			store.carried().forgetParts(Long.MAX_VALUE);
 		}
 	}
 
@@ -259,9 +260,17 @@ final class TigerTeamTaskHub {
 	void reconcile(Connection c, String channel, List<StoreMutation> events) throws SQLException {
 		if (!established())
 			return;
-		var engine = new TigerTeamTasks(store, c, channel, "system", System.currentTimeMillis(), events);
-		engine.reconcile();
-		if (engine.flush())
+		save(c, tasks(c, channel, events));
+	}
+
+	/** The tasks of a channel for a change by the server, inside its transaction. */
+	TigerTeamTasks tasks(Connection c, String channel, List<StoreMutation> events) throws SQLException {
+		return new TigerTeamTasks(store, c, channel, "system", System.currentTimeMillis(), events);
+	}
+
+	void save(Connection c, TigerTeamTasks tasks) throws SQLException {
+		tasks.reconcile();
+		if (tasks.flush())
 			TigerTeamTaskReplication.advance(c, store.mapper, epoch, false);
 	}
 

@@ -73,10 +73,21 @@ final class ClusterHistory {
 
 		/** Whether an event of this term is also in this history, under the same number. */
 		boolean has(String termId, long seq) {
+			var end = end(termId);
+			return end != null && seq <= end.seq();
+		}
+
+		/** Whether a task change of this term is also in this history. */
+		boolean has(TaskChange change) {
+			var end = end(change.termId());
+			return end != null && change.taskRevision() <= end.taskRevision();
+		}
+
+		private Split end(String termId) {
 			for (int i = 0; i < terms.size(); i++)
 				if (terms.get(i).termId().equals(termId))
-					return seq <= end(i).seq();
-			return false;
+					return end(i);
+			return null;
 		}
 
 		private Split end(int term) {
@@ -400,6 +411,20 @@ final class ClusterHistory {
 		try (Statement st = c.createStatement()) {
 			st.executeUpdate("UPDATE cluster_meta SET quiet_progress=quiet_progress+1 WHERE id=1");
 		}
+	}
+
+	/** Whether this history made the change after the split. */
+	static boolean later(TaskChange change, Tail own, Split split) {
+		if (change == null)
+			return false;
+		boolean after = false;
+		for (var term : own.terms()) {
+			boolean last = term.termId().equals(split.termId());
+			if (term.termId().equals(change.termId()))
+				return after || last && change.taskRevision() > split.taskRevision();
+			after |= last;
+		}
+		return false;
 	}
 
 	/** The mark for a task change that the running transaction commits, or null without a term. */
