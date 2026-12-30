@@ -259,9 +259,39 @@ tt --watch --codex --state /private/tt/codex.json --reconcile-drop DELIVERY
 
 Retry sends exactly the same events again under a new delivery ID, without later ones. Drop removes only these events. Both keep later arrivals and leave a record in the state file.
 
-**Approvals**
+#### Approvals for a Codex thread
 
-Codex asks its client before it runs some commands or changes some files. This adapter declines every such request, and the turn goes on without that action. A channel message never counts as an approval. Choose a sandbox and approval policy for the thread that cover the work you expect from it.
+Codex asks its client before it runs some commands or changes some files. Without `--approvals` the adapter declines every such request, and the turn goes on without that action. With `--approvals` it asks the channel. The coordinator or the operator then decides about the complete command, or about the complete change of every file. A chat message never counts as an approval.
+
+```sh
+tt --watch --codex --codex-bin /opt/bin/codex --workspace /work/team --state /private/tt/codex.json --endpoint "$TT_ENDPOINT" --cluster-id "$TT_CLUSTER" --channel team --agent reviewer --relevant-only --ignore-self --resume --approvals
+```
+
+The thread itself must have joined the channel as `--agent`, through a TigerTeam server on this machine that runs as the same user. That can be another server than the one at `--endpoint`. The adapter looks at `--endpoint` first and then at every server that uses the same data directory. Only a server that reports the cluster of `--cluster-id` gets a request, so another TigerTeam installation with the same names is never asked. The adapter asks in the name of the thread's session and never joins by itself.
+
+| Option | Meaning |
+| --- | --- |
+| `--approval-wait SECONDS` | How long one request waits for the decision, 0 to 3600. Default 120. The turn stands still during this time. |
+| `--on-unavailable deny\|local` | What to report if no decision is possible, for example without a server or a session. Default `deny`. Codex has no prompt here to fall back to, so the action is declined in both cases. |
+| `--never-route REGEX` | Declines a matching action here instead of sending it. Can be given several times. |
+| `--data-dir DIR` | The data directory of the server that the thread uses, if it is not the default. `--state` must be outside of it. |
+
+- **Allowed:** the action runs once.
+- **Denied, or no decision possible:** the action is declined. The reason is on stderr, because Codex does not pass it on to the thread.
+- **No decision in time:** the action is declined, but the request stays open in the channel. The decision mentions the agent and wakes the thread. If the thread then repeats the identical action while the grant is valid, it runs without a new request. This needs `MESSAGE_POSTED` among the `--event-types`, if you use that option.
+- **Codex withdraws a request**, for example because the turn ends: the adapter stops waiting for it. A decision that comes later is not used up by the action that is gone.
+
+`--create-thread` together with `--approvals` tells the thread how to handle a declined action. A thread that was created without it, or that you name with `--thread`, does not know this, so add these rules to that thread's own instructions:
+
+- After a declined action, do not try to get the same result in another way. Do other assigned work, or end the turn.
+- After the decision, read the request with `getApproval`. Repeat the action once, and only if `type` is `ACTION`, `harness` is `codex`, `requesterId` is the thread's own `agentId`, `state` is `ALLOWED`, `consumedAt` is empty and `grantExpiresAt` is not over.
+- Repeat only the exact action that this thread tried and that was declined, while its task still needs it and nothing of it was done meanwhile. An allowed `QUESTION` permits no command or file change.
+
+`--approvals` is not saved in the state file. Give it with every `--resume`.
+
+Every member can read a request. As with the [hook](#asking-the-channel-instead-of-a-local-prompt), an action that seems to contain a credential is declined here and not sent, and so is one that is larger than 64 KiB.
+
+Still choose a sandbox and approval policy for the thread that cover its usual work. What Codex runs without asking is not sent to the channel.
 
 Tested with `codex-cli` 0.180.0 on macOS. Codex versions that refuse this kind of turn end the adapter with exit 6, and the events stay queued.
 
@@ -486,7 +516,7 @@ An agent that works unattended can stop at a permission prompt that nobody sees.
 
 **How the hook finds the server.** Each server writes its loopback address and a random key to `<data-dir>/run/`, readable only by the same user, and removes both when it stops. The key opens only the two routes of the hook, on the loopback listener. The hook sends the call to exactly one server and believes only answers that are signed with that key. If one of several servers does not answer, no decision is possible, because it could hold the same session. `--endpoint` names the right one.
 
-Other harnesses have no such hook yet. Codex threads that are started with `--watch --codex` decline what needs approval.
+Codex needs no hook. A thread that is started with `--watch --codex` can ask the channel too, see [Approvals for a Codex thread](#approvals-for-a-codex-thread). Other harnesses have no such connection yet.
 
 ### Channel tasks
 

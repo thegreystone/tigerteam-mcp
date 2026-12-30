@@ -31,31 +31,26 @@ package se.hirt.mcp.tigerteam;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.PrintStream;
-import java.net.URI;
-import java.net.http.HttpClient;
-import java.net.http.HttpRequest;
-import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.DirectoryStream;
-import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
-import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
-import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Pattern;
 import java.util.regex.PatternSyntaxException;
 import java.util.stream.Stream;
 
+import se.hirt.mcp.tigerteam.HarnessApprovalClient.Answer;
 import tools.jackson.core.JacksonException;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.node.ObjectNode;
+
+import static se.hirt.mcp.tigerteam.HarnessApprovalClient.unavailable;
 
 /**
  * The command that a harness runs before a tool call. It asks the server that holds the session of
@@ -83,19 +78,6 @@ final class TigerTeamApprovalHook {
 	/** Seconds beyond the wait after which the hook answers in any case. */
 	static int grace = 25;
 
-	/** Common forms of credentials. A help against accidents, not a guarantee. */
-	static final List<Pattern> CREDENTIALS = List.of(Pattern.compile("-----BEGIN [A-Z ]*PRIVATE KEY"),
-			Pattern.compile("\\b(AKIA|ASIA)[0-9A-Z]{16}\\b"),
-			Pattern.compile("\\b(gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{20,})"),
-			Pattern.compile("\\bsk-[A-Za-z0-9_-]{20,}"), Pattern.compile("\\bxox[abeoprs]-[A-Za-z0-9-]{10,}"),
-			Pattern.compile("\\bAIza[0-9A-Za-z_-]{35}"),
-			Pattern.compile("\\beyJ[A-Za-z0-9_-]{8,}\\.eyJ[A-Za-z0-9_-]{8,}\\."),
-			Pattern.compile("(?i)\\bauthorization:\\s*(bearer|basic|token)\\s+[A-Za-z0-9._~+/=-]{8,}"),
-			Pattern.compile("://[^/\\s:@\"']+:[^/\\s@$\"'{<]{3,}@"),
-			// NAME=value as in a shell or an .env file, and options. A variable or command as value is fine.
-			Pattern.compile("\\b[A-Z0-9_]*(PASSWORD|PASSWD|SECRET|TOKEN|API_?KEY)=[\"']?[^\\s\"'$`(<{]{8,}"),
-			Pattern.compile("(?i)--(password|token|secret|api-?key)[= ][\"']?[^\\s\"'$`(<{-][^\\s\"'$`(<{]{7,}"),
-			Pattern.compile("(?i)reconnect_?token\\W{1,6}[0-9a-f]{32,}"));
 	/**
 	 * These change nothing, and agy asks its hooks before every call. The second line has names of
 	 * older versions. search_web is not here, because it sends its query to a service.
@@ -113,10 +95,6 @@ final class TigerTeamApprovalHook {
 			"readDocument", "releaseLock", "removeOfflineAgent", "renewLock", "reorderTasks", "reportTask",
 			"requestApproval", "resetAgentSession", "resolveApproval", "setCoordinator", "setDocumentPermissions",
 			"transferTask", "updateStatus", "updateTask", "waitForApproval", "waitForEvents", "writeDocument");
-
-	/** {@code NOT_APPLICABLE} leaves the call to the harness. */
-	record Answer(String result, String reason) {
-	}
 
 	private record Options(String harness, String channel, String agent, boolean team, int waitSeconds, boolean local,
 			List<Pattern> never, Path dataDir, String endpoint) {
@@ -155,12 +133,11 @@ final class TigerTeamApprovalHook {
 				throw new IllegalArgumentException("--wait needs 0 to " + HarnessApprovalBridge.MAX_WAIT_SECONDS);
 			if (endpoint.endsWith("/mcp"))
 				endpoint = endpoint.substring(0, endpoint.length() - 4);
-			if (!endpoint.isEmpty() && !loopback(endpoint))
+			if (!endpoint.isEmpty() && !HarnessApprovalClient.loopback(endpoint))
 				throw new IllegalArgumentException("--endpoint needs http://127.0.0.1:PORT");
-			String dir = opts.getOrDefault("--data-dir",
-					System.getProperty("tigerteam.data-dir", System.getenv("TIGERTEAM_DATA_DIR")));
 			return new Options(harness, channel, agent, mode.equals("team"), Integer.parseInt(wait),
-					!unavailable.equals("deny"), never, TigerTeamStore.resolveDataDirPath(dir), endpoint);
+					!unavailable.equals("deny"), never, HarnessApprovalClient.dataDir(opts.get("--data-dir")),
+					endpoint);
 		}
 
 		private static String one(Map<String, String> opts, String name, String fallback, String ... allowed) {
@@ -175,27 +152,14 @@ final class TigerTeamApprovalHook {
 	private record Call(String tool, JsonNode input, String cwd, String note) {
 	}
 
-	private record Server(String nodeId, String url, String key) {
-	}
-
-	private record Owner(Server server, String channel, String agent) {
-	}
-
-	private final HttpClient http = HttpClient.newBuilder().proxy(HttpClient.Builder.NO_PROXY)
-			.version(HttpClient.Version.HTTP_1_1).connectTimeout(Duration.ofSeconds(2))
-			.followRedirects(HttpClient.Redirect.NEVER).build();
 	private final Options opts;
+
+	private final HarnessApprovalClient client;
 
 	private TigerTeamApprovalHook(Options opts) {
 		this.opts = opts;
-	}
-
-	private static boolean loopback(String url) {
-		return url.matches("http://127\\.0\\.0\\.1:[0-9]{1,5}");
-	}
-
-	private static Answer unavailable(String reason) {
-		return new Answer("UNAVAILABLE", reason);
+		client = new HarnessApprovalClient(opts.dataDir(), opts.channel(), opts.agent(), opts.team(), opts.endpoint(),
+				"");
 	}
 
 	/** Always returns 0, after exactly one answer on {@code out}. */
@@ -304,12 +268,13 @@ final class TigerTeamApprovalHook {
 			return refused;
 		if (refused == null && agy && needsNoPermission(call))
 			return new Answer("NOT_APPLICABLE", "");
-		var owner = owner();
+		var owner = client.owner();
 		if (owner.answer() != null && owner.answer().result().equals("NOT_APPLICABLE"))
 			return owner.answer();
 		if (refused != null)
 			return refused;
-		return owner.answer() != null ? owner.answer() : decide(owner.owner(), call);
+		return owner.answer() != null ? owner.answer() : client.decide(owner.owner(), opts.harness(), call.tool(),
+				call.cwd(), call.input(), call.note(), opts.waitSeconds());
 	}
 
 	/** Calls that stay with the rules of agy itself. */
@@ -345,23 +310,12 @@ final class TigerTeamApprovalHook {
 				return new Answer("DENY", call.tool() + " needs an answer that a permission does not carry. Ask in the"
 						+ " channel instead");
 		}
-		if (matches(opts.never(), call, call.input()) || matches(CREDENTIALS, call, withoutReconnectToken(call)))
-			return new Answer("DENY",
-					"The call was refused here and not sent for approval, because it seems to"
-							+ " contain a credential or matches a --never-route pattern. Every member of the channel"
-							+ " could read it. Take the secret from a file or a variable");
+		if (HarnessApprovalClient.matches(opts.never(), call.tool(), call.cwd(), call.input()) || HarnessApprovalClient
+				.matches(HarnessApprovalClient.CREDENTIALS, call.tool(), call.cwd(), withoutReconnectToken(call)))
+			return HarnessApprovalClient.REFUSED;
 		if (payload.path("sensitive").asBoolean(false) || named.path("sensitive").asBoolean(false))
 			return new Answer("DENY", "The harness marks this call as sensitive, so it was not sent for approval");
 		return null;
-	}
-
-	private static boolean matches(List<Pattern> patterns, Call call, JsonNode input) {
-		List<String> texts = new ArrayList<>();
-		texts.add(call.tool());
-		texts.add(call.cwd());
-		texts.add(ApprovalAction.EXACT.writeValueAsString(input));
-		strings(input, texts);
-		return patterns.stream().anyMatch(pattern -> texts.stream().anyMatch(text -> pattern.matcher(text).find()));
 	}
 
 	/**
@@ -377,159 +331,5 @@ final class TigerTeamApprovalHook {
 				&& args.path("reconnectToken").asString("").matches("[0-9a-f]{32,128}"))
 			args.remove("reconnectToken");
 		return input;
-	}
-
-	private static void strings(JsonNode node, List<String> into) {
-		if (node.isString())
-			into.add(node.stringValue());
-		else
-			node.forEach(child -> strings(child, into));
-	}
-
-	/** The Hub takes a note of 1 KiB. */
-	private static String shortened(String note) {
-		String text = note.substring(0, Math.min(note.length(), 1000));
-		while (text.getBytes(StandardCharsets.UTF_8).length > 1000)
-			text = text.substring(0, text.length() - 1);
-		return text;
-	}
-
-	private Answer decide(Owner owner, Call call) {
-		ApprovalAction action;
-		try {
-			action = ApprovalAction.of(opts.harness(), call.tool(), call.cwd(),
-					ApprovalAction.EXACT.writeValueAsString(call.input()));
-		} catch (IllegalArgumentException e) {
-			return new Answer("DENY", e.getMessage());
-		}
-		ObjectNode body = ApprovalAction.EXACT.createObjectNode().put("channel", owner.channel())
-				.put("agentId", owner.agent()).put("harness", opts.harness()).put("tool", call.tool())
-				.put("cwd", call.cwd())
-				.put("input", ApprovalAction.EXACT.readTree(action.json()).get("input").toString())
-				.put("reason", shortened(call.note())).put("waitSeconds", opts.waitSeconds());
-		try {
-			JsonNode reply = post(owner.server(), HarnessApprovalBridge.DECIDE, body, opts.waitSeconds() + 15);
-			String result = reply.path("result").asString("");
-			if (Set.of("ALLOW", "DENY", "PENDING", "UNAVAILABLE").contains(result))
-				return new Answer(result, reply.path("reason").asString(""));
-			return unavailable("The server gave an unknown answer");
-		} catch (IOException e) {
-			return unavailable("The server gave no decision: " + e.getMessage());
-		} catch (InterruptedException e) {
-			Thread.currentThread().interrupt();
-			return unavailable("Interrupted");
-		}
-	}
-
-	// ── The server ─────────────────────────────────────────────────────────
-
-	/** Either the one session to act for, or the answer without one. */
-	private record Found(Owner owner, Answer answer) {
-	}
-
-	private Found owner() throws IOException {
-		List<String> errors = java.util.Collections.synchronizedList(new ArrayList<>());
-		List<CompletableFuture<List<Owner>>> queries = new ArrayList<>();
-		for (Server server : servers(errors))
-			queries.add(CompletableFuture.supplyAsync(() -> sessions(server, errors),
-					task -> Thread.ofVirtual().start(task)));
-		List<Owner> owners = queries.stream().flatMap(query -> query.join().stream()).toList();
-		String who = (opts.agent().isEmpty() ? "an agent" : opts.agent())
-				+ (opts.channel().isEmpty() ? "" : " in #" + opts.channel());
-		if (owners.size() > 1)
-			return new Found(null, unavailable("Several sessions of " + who + " are open. Name one with --channel and"
-					+ " --agent, and close the others"));
-		// A server that did not answer could hold another session of the same name.
-		if (!errors.isEmpty())
-			return new Found(null, unavailable(errors.getFirst()));
-		if (owners.size() == 1)
-			return new Found(owners.getFirst(), null);
-		if (!opts.team())
-			return new Found(null, new Answer("NOT_APPLICABLE", ""));
-		return new Found(null, unavailable("No TigerTeam server with " + opts.dataDir() + " holds a live session of "
-				+ who + ". Join the channel first"));
-	}
-
-	private List<Server> servers(List<String> errors) {
-		List<Server> servers = new ArrayList<>();
-		Path dir = opts.dataDir().resolve("run");
-		if (!Files.exists(dir))
-			return servers;
-		try {
-			CodexDeliveryState.privateDirectory(dir);
-		} catch (IOException | RuntimeException e) {
-			errors.add(dir + " is not usable. Other users must not be able to write to it");
-			return servers;
-		}
-		try (DirectoryStream<Path> files = Files.newDirectoryStream(dir, "*.json")) {
-			for (Path file : files) {
-				try {
-					JsonNode doc = ApprovalAction.EXACT.readTree(Files.readString(file));
-					String node = doc.path("nodeId").asString(""), url = doc.path("url").asString("");
-					boolean other = !opts.endpoint().isEmpty() && !opts.endpoint().equals(url);
-					if (other || !HarnessApprovalBridge.running(doc.path("pid").asLong(-1),
-							doc.path("startedAt").asLong(0)))
-						continue;
-					String name = file.getFileName().toString();
-					String key = Files.readString(file.resolveSibling(name.substring(0, name.length() - 5) + ".key"));
-					if (doc.path("v").asInt(0) != 1 || node.isBlank() || !loopback(url) || !key.matches("[0-9a-f]{64}"))
-						throw new IOException("unknown content");
-					servers.add(new Server(node, url, key));
-				} catch (IOException | RuntimeException e) {
-					// A server that stops meanwhile takes its files along.
-					if (Files.exists(file))
-						errors.add("Cannot read " + file + " or its key. Delete both if their server has ended");
-				}
-			}
-		} catch (IOException e) {
-			errors.add("Cannot read " + dir);
-		}
-		return servers;
-	}
-
-	private List<Owner> sessions(Server server, List<String> errors) {
-		List<Owner> owners = new ArrayList<>();
-		try {
-			JsonNode reply = post(server, HarnessApprovalBridge.SESSION,
-					ApprovalAction.EXACT.createObjectNode().put("channel", opts.channel()).put("agentId", opts.agent()),
-					4);
-			for (JsonNode session : reply.path("sessions"))
-				owners.add(new Owner(server, session.path("channel").asString(), session.path("agentId").asString()));
-		} catch (IOException | RuntimeException e) {
-			errors.add("The TigerTeam server at " + server.url() + " does not answer: " + e.getMessage() + ". If it has"
-					+ " ended, delete the files of " + server.nodeId() + " in " + opts.dataDir().resolve("run")
-					+ ", or name another one with --endpoint");
-		} catch (InterruptedException e) {
-			Thread.currentThread().interrupt();
-			errors.add("Interrupted");
-		}
-		return owners;
-	}
-
-	/** Returns only what the owner of the key answered to this very request. */
-	private JsonNode post(Server server, String path, ObjectNode content, int seconds)
-			throws IOException, InterruptedException {
-		byte[] body = content.toString().getBytes(StandardCharsets.UTF_8);
-		String ts = Long.toString(Instant.now().getEpochSecond()), nonce = TigerTeamTlsAndAuth.randomHex(16);
-		var reply = http.send(
-				HttpRequest.newBuilder(URI.create(server.url() + path)).timeout(Duration.ofSeconds(seconds))
-						.header("Content-Type", "application/json").header(TigerTeamTlsAndAuth.HEADER_AUTH_TS, ts)
-						.header(TigerTeamTlsAndAuth.HEADER_AUTH_NONCE, nonce)
-						.header(TigerTeamTlsAndAuth.HEADER_AUTH_SIG,
-								HarnessApprovalBridge.requestSignature(server.key(), server.nodeId(), path, ts, nonce,
-										body))
-						.POST(HttpRequest.BodyPublishers.ofByteArray(body)).build(),
-				HttpResponse.BodyHandlers.ofByteArray());
-		if (reply.statusCode() != 200)
-			throw new IOException("HTTP " + reply.statusCode());
-		if (!TigerTeamTlsAndAuth.constantTimeEquals(
-				HarnessApprovalBridge.responseSignature(server.key(), server.nodeId(), nonce, reply.body()),
-				reply.headers().firstValue(HarnessApprovalBridge.HEADER_RESPONSE_SIG).orElse(null)))
-			throw new IOException("the answer is not signed by it");
-		try {
-			return ApprovalAction.EXACT.readTree(reply.body());
-		} catch (JacksonException e) {
-			throw new IOException("the answer is not valid");
-		}
 	}
 }

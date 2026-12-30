@@ -66,6 +66,7 @@ class HarnessApprovalBridge {
 	static final String HEADER_RESPONSE_SIG = "X-TigerTeam-Response-Sig";
 	static final int MAX_WAIT_SECONDS = 3600;
 	private static final int MAX_BODY = 1024 * 1024;
+	private static final String OTHER_CLUSTER = "This server does not belong to the cluster of the watcher";
 	private static final Logger LOG = Logger.getLogger(HarnessApprovalBridge.class);
 
 	@Inject
@@ -209,8 +210,14 @@ class HarnessApprovalBridge {
 		Router router) {
 		router.post(SESSION).handler(BodyHandler.create(false).setBodyLimit(MAX_BODY)).handler(ctx -> {
 			JsonNode request = authorized(ctx);
-			if (request != null)
-				reply(ctx, sessions(text(request, "channel"), text(request, "agentId")));
+			if (request == null)
+				return;
+			var context = ctx.vertx().getOrCreateContext();
+			// The cluster can be busy with an election, and its ID comes from the database.
+			Thread.startVirtualThread(() -> {
+				ObjectNode answer = sessions(text(request, "channel"), text(request, "agentId"));
+				context.runOnContext(ignored -> reply(ctx, answer));
+			});
 		});
 		router.post(DECIDE).handler(BodyHandler.create(false).setBodyLimit(MAX_BODY)).handler(ctx -> {
 			JsonNode request = authorized(ctx);
@@ -305,7 +312,8 @@ class HarnessApprovalBridge {
 
 	/** The live sessions of this process. An empty name means any. */
 	private ObjectNode sessions(String channel, String agent) {
-		ObjectNode answer = ApprovalAction.EXACT.createObjectNode();
+		// Null as long as this server has not joined a cluster.
+		ObjectNode answer = ApprovalAction.EXACT.createObjectNode().put("clusterId", cluster.adoptedClusterId());
 		var list = answer.putArray("sessions");
 		for (var session : eventHub.activeLocalSessions())
 			if ((channel.isEmpty() || channel.equals(session.channel()))
@@ -320,12 +328,21 @@ class HarnessApprovalBridge {
 		try {
 			if (!eventHub.hasBoundSession(channel, agent))
 				return unavailable("This server has no live session of the agent");
-			return cluster.decideAction(channel, agent, text(request, "harness"), text(request, "tool"),
+			if (inOtherCluster(request))
+				return unavailable(OTHER_CLUSTER);
+			var decision = cluster.decideAction(channel, agent, text(request, "harness"), text(request, "tool"),
 					text(request, "cwd"), text(request, "input"), text(request, "reason"),
 					Math.clamp(request.path("waitSeconds").asInt(0), 0, MAX_WAIT_SECONDS));
+			// Clusters can merge during the wait.
+			return inOtherCluster(request) ? unavailable(OTHER_CLUSTER) : decision;
 		} catch (RuntimeException e) {
 			return unavailable("No decision is possible at the moment: " + e.getMessage());
 		}
+	}
+
+	/** Codex names the cluster that its watcher is bound to. The hook names none. */
+	private boolean inOtherCluster(JsonNode request) {
+		return request.has("clusterId") && !text(request, "clusterId").equals(cluster.adoptedClusterId());
 	}
 
 	private static ApprovalDecision unavailable(String reason) {

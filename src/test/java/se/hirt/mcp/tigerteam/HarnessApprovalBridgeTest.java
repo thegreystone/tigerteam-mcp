@@ -70,6 +70,8 @@ class HarnessApprovalBridgeTest {
 	TigerTeamEventHub eventHub;
 	@Inject
 	TigerTeamClusterService cluster;
+	@Inject
+	HarnessApprovalBridge bridge;
 	private final String ch = "approval-bridge-" + ++count;
 	private volatile McpConnection.Status session = McpConnection.Status.IN_OPERATION;
 	private Path base;
@@ -297,12 +299,13 @@ class HarnessApprovalBridgeTest {
 		String body = "{\"channel\":\"" + ch + "\",\"agentId\":\"worker\"}";
 		Response good = post(HarnessApprovalBridge.SESSION, body, key, nonce);
 		assertEquals(200, good.statusCode());
-		assertEquals("{\"sessions\":[{\"channel\":\"" + ch + "\",\"agentId\":\"worker\"}]}", good.asString());
+		assertEquals("{\"clusterId\":\"" + cluster.adoptedClusterId() + "\",\"sessions\":[{\"channel\":\"" + ch
+				+ "\",\"agentId\":\"worker\"}]}", good.asString());
 		assertEquals(HarnessApprovalBridge.responseSignature(key, cluster.nodeId(), nonce, good.asByteArray()),
 				good.header(HarnessApprovalBridge.HEADER_RESPONSE_SIG));
 		assertEquals(401, post(HarnessApprovalBridge.SESSION, body, key, nonce).statusCode(), "a repetition");
 		for (String other : List.of(body.replace("worker", "boss"), body.replace(ch, "another")))
-			assertEquals("{\"sessions\":[]}",
+			assertEquals("{\"clusterId\":\"" + cluster.adoptedClusterId() + "\",\"sessions\":[]}",
 					post(HarnessApprovalBridge.SESSION, other, key, TigerTeamTlsAndAuth.randomHex(16)).asString());
 		String decide = "{\"channel\":\"" + ch + "\",\"agentId\":\"worker\",\"harness\":\"claude-code\","
 				+ "\"tool\":\"Bash\",\"cwd\":\"/w\",\"input\":\"{}\",\"waitSeconds\":0}";
@@ -348,6 +351,82 @@ class HarnessApprovalBridgeTest {
 		var request = decide(requests().getFirst(), "ALLOW");
 		Thread.sleep(3000);
 		assertEquals("", store.approvals().get(ch, request.approvalId()).consumedAt());
+	}
+
+	@Test
+	void aServerOfAnotherClusterMakesNoRequest() throws Exception {
+		String own = cluster.adoptedClusterId();
+		assertFalse(own.isBlank());
+		var body = ApprovalAction.EXACT.createObjectNode().put("channel", ch).put("agentId", "worker")
+				.put("harness", "codex").put("tool", "commandExecution").put("cwd", "/w")
+				.put("input", "{\"command\":\"ls\"}").put("reason", "").put("waitSeconds", 0);
+		for (String wrong : List.of("other", "")) {
+			var answer = bridge.decide(body.deepCopy().put("clusterId", wrong));
+			assertEquals("UNAVAILABLE", answer.result());
+			assertTrue(answer.reason().contains("cluster"), answer.reason());
+		}
+		assertEquals(0, requests().size());
+		assertEquals("PENDING", bridge.decide(body.deepCopy().put("clusterId", own)).result());
+		assertEquals("PENDING", bridge.decide(body).result(), "the hook names no cluster");
+		assertEquals(1, requests().size());
+		String key = Files.readString(file(".key")), nonce = TigerTeamTlsAndAuth.randomHex(16);
+		String request = "{\"channel\":\"" + ch + "\",\"agentId\":\"worker\"}";
+		assertEquals(own,
+				ApprovalAction.EXACT.readTree(post(HarnessApprovalBridge.SESSION, request, key, nonce).asString())
+						.path("clusterId").asString());
+	}
+
+	@Test
+	void aMergeDuringTheWaitAllowsNothing() {
+		var merging = new HarnessApprovalBridge();
+		merging.eventHub = eventHub;
+		var id = new java.util.concurrent.atomic.AtomicReference<>("before");
+		merging.cluster = new TigerTeamClusterService() {
+			@Override
+			String adoptedClusterId() {
+				return id.get();
+			}
+
+			@Override
+			ApprovalDecision decideAction(
+				String channel, String agent, String harness, String tool, String cwd, String input, String reason,
+				int waitSeconds) {
+				id.set("after");
+				return new ApprovalDecision("ALLOW", "ap_1", "");
+			}
+		};
+		var request = ApprovalAction.EXACT.createObjectNode().put("channel", ch).put("agentId", "worker")
+				.put("tool", "commandExecution").put("clusterId", "before");
+		assertEquals("UNAVAILABLE", merging.decide(request).result());
+	}
+
+	@Test
+	void aRequestThatCodexWithdrawsUsesNoApproval() throws Exception {
+		var broker = new CodexApprovalBroker(
+				new CodexApprovalBroker.Settings(30, false, List.of(), store.dataDirPath()), cluster.adoptedClusterId(),
+				ch, "worker", "http://127.0.0.1:" + RestAssured.port + "/mcp", Path.of("/w"), System.err);
+		var asked = List.of("first", "second").stream()
+				.map(id -> new CodexApprovals.Request(id, "t", "u", id, new CodexApprovals.Command("ls", "/w"),
+						java.util.Set.of(CodexApprovals.Verdict.ALLOW_ONCE), Instant.now().plusSeconds(60)))
+				.toList();
+		var waiting = CompletableFuture.supplyAsync(
+				() -> broker.decide(asked.getFirst()).toCompletableFuture().join().verdict(),
+				task -> Thread.startVirtualThread(task));
+		await(() -> !requests().isEmpty());
+		assertEquals(
+				"{\"cwd\":\"/w\",\"harness\":\"codex\",\"input\":{\"command\":\"ls\"},\"tool\":\"commandExecution\"}",
+				requests().getFirst().action());
+		broker.retired("first");
+		assertEquals(CodexApprovals.Verdict.DENY, waiting.get(5, TimeUnit.SECONDS));
+		Thread.sleep(300);
+		var request = decide(requests().getFirst(), "ALLOW");
+		Thread.sleep(1000);
+		assertEquals("", store.approvals().get(ch, request.approvalId()).consumedAt());
+		// Codex asks again for the identical command, and that runs without another request.
+		assertEquals(CodexApprovals.Verdict.ALLOW_ONCE,
+				broker.decide(asked.getLast()).toCompletableFuture().join().verdict());
+		assertEquals(1, requests().size());
+		assertFalse(store.approvals().get(ch, request.approvalId()).consumedAt().isEmpty());
 	}
 
 	@Test

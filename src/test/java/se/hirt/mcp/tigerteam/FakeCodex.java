@@ -50,6 +50,7 @@ final class FakeCodex {
 	private static final ObjectMapper JSON = new ObjectMapper();
 	private static Path dir;
 	private static ObjectNode store;
+	private static BufferedReader in;
 
 	private FakeCodex() {
 	}
@@ -59,10 +60,8 @@ final class FakeCodex {
 		Path history = dir.resolve("history.json");
 		store = Files.exists(history) ? (ObjectNode) JSON.readTree(Files.readAllBytes(history))
 				: JSON.createObjectNode();
-		BufferedReader in = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8));
-		for (String line = in.readLine(); line != null; line = in.readLine()) {
-			Files.writeString(dir.resolve("log"), line + "\n", StandardOpenOption.CREATE, StandardOpenOption.APPEND);
-			JsonNode m = JSON.readTree(line);
+		in = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8));
+		for (JsonNode m = read(); m != null; m = read()) {
 			JsonNode params = m.path("params");
 			switch (m.path("method").asString("")) {
 			case "initialize" -> reply(m, JSON.createObjectNode().put("userAgent", "tigerteam-watch/0.0.1 (fake)"));
@@ -88,6 +87,14 @@ final class FakeCodex {
 			}
 			}
 		}
+	}
+
+	private static JsonNode read() throws IOException {
+		String line = in.readLine();
+		if (line == null)
+			return null;
+		Files.writeString(dir.resolve("log"), line + "\n", StandardOpenOption.CREATE, StandardOpenOption.APPEND);
+		return JSON.readTree(line);
 	}
 
 	private static String script() throws IOException {
@@ -191,6 +198,9 @@ final class FakeCodex {
 		ask.put("method",
 				kind.equals("command") ? "item/commandExecution/requestApproval" : "item/fileChange/requestApproval");
 		send(ask);
+		// The turn goes on only after the answer.
+		for (JsonNode m = read(); m != null && m.has("method"); m = read()) {
+		}
 	}
 
 	private static void save() throws IOException {

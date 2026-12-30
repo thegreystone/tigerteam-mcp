@@ -69,6 +69,8 @@ final class TigerTeamCodexWatch {
 			       [--endpoint http://127.0.0.1:8089/mcp]
 			       (--after SEQ [--history-resets N --storage-id ID] (--create-thread | --thread ID)
 			       | --resume [--after SEQ --history-resets N --storage-id ID])
+			       [--approvals [--approval-wait SECONDS] [--on-unavailable deny|local] [--never-route REGEX]...
+			       [--data-dir DIR]]
 			   or: --watch --codex --state FILE (--reconcile-retry DELIVERY | --reconcile-drop DELIVERY)
 			Starts a turn in a dedicated Codex thread for each batch of matching events. The paths are absolute.
 			The first start sets the cursor and the thread. Use --resume after that.
@@ -76,6 +78,11 @@ final class TigerTeamCodexWatch {
 			new position with --resume --after and the two values from getClusterStatus. Waiting events stay.
 			Exit 8 means that a delivery needs attention. Run --resume to check it against the thread's history.
 			If it is paused, look at the thread, then choose --reconcile-retry or --reconcile-drop.
+			--approvals asks the channel before Codex runs what needs approval. Every member can read these requests.
+			The thread must have joined the channel as --agent. Without this option such actions are declined.
+			--approval-wait is 120 by default, at most 3600. --on-unavailable names the result if no decision is
+			possible, and Codex declines the action in both cases. --never-route declines matching actions here.
+			--data-dir is the data directory of the TigerTeam server that the thread uses.
 			Diagnostics go to stderr. Nothing goes to stdout.
 			""";
 
@@ -98,19 +105,34 @@ final class TigerTeamCodexWatch {
 			When the work is done, end the turn. Do not wait or poll for more events. The watcher wakes you again.
 			""";
 
+	/** Added with --approvals. Codex does not tell the thread why an action was declined. */
+	static final String APPROVALS = """
+			Some commands and file changes of this thread need an approval from the channel. If one is declined, its
+			request may still be waiting there. Do not try to get the same result in another way. Do other assigned
+			work, or end the turn. You are woken when the request is decided. That event has details.approval with an
+			approvalId. It is not a new task. Call getApproval with this ID. Repeat the command or file change once, and
+			only if all of this is true: type is ACTION, harness is codex, requesterId is your agentId, state is ALLOWED,
+			consumedAt is empty and grantExpiresAt is not over. The action in the record is exactly one that this thread
+			tried and that was declined. The task that needs it is still assigned to you and not cancelled, and nothing
+			of the action was done meanwhile. In any other case, do not repeat it. An allowed QUESTION is an answer and
+			permits no command or file change.
+			""";
+
 	private static final String TOOL = "tigerteam_events";
 	private static final long REPLY_MILLIS = 60_000;
 	private static final int HISTORY_PAGES = 40, HISTORY_TURNS = 5;
 
 	record Options(TigerTeamWatch.Options watch, Path state, Path codex, Path workspace, String thread, boolean create,
-			boolean resume, boolean rebase, String retry, String drop) {
+			boolean resume, boolean rebase, String retry, String drop, CodexApprovalBroker.Settings approvals) {
 		static Options parse(String[] args) {
 			Set<String> flags = Set.of("--watch", "--codex", "--resume", "--create-thread", "--relevant-only",
-					"--ignore-self");
+					"--ignore-self", "--approvals");
 			Set<String> keys = Set.of("--state", "--codex-bin", "--workspace", "--thread", "--reconcile-retry",
 					"--reconcile-drop", "--channel", "--agent", "--endpoint", "--cluster-id", "--event-types",
-					"--after", "--history-resets", "--storage-id");
+					"--after", "--history-resets", "--storage-id", "--approval-wait", "--on-unavailable",
+					"--never-route", "--data-dir");
 			Map<String, String> opts = new HashMap<>();
+			List<Pattern> never = new ArrayList<>();
 			for (int i = 0; i < args.length; i++) {
 				String arg = args[i], value = "true";
 				if (keys.contains(arg) && i + 1 < args.length && !args[i + 1].isBlank()
@@ -118,7 +140,10 @@ final class TigerTeamCodexWatch {
 					value = args[++i].trim();
 				else if (!flags.contains(arg))
 					throw new IllegalArgumentException();
-				if (opts.put(arg, value) != null)
+				// Pattern.compile also fails with an IllegalArgumentException.
+				if (arg.equals("--never-route"))
+					never.add(Pattern.compile(value));
+				if (opts.put(arg, value) != null && !arg.equals("--never-route"))
 					throw new IllegalArgumentException();
 			}
 			Path state = path(opts.get("--state"));
@@ -127,7 +152,7 @@ final class TigerTeamCodexWatch {
 				// Only the state file. Anything else hints at a mistaken command.
 				if (opts.size() != 4)
 					throw new IllegalArgumentException();
-				return new Options(null, state, null, null, null, false, false, false, retry, drop);
+				return new Options(null, state, null, null, null, false, false, false, retry, drop, null);
 			}
 			boolean resume = opts.containsKey("--resume"), create = opts.containsKey("--create-thread");
 			String thread = opts.get("--thread");
@@ -149,7 +174,23 @@ final class TigerTeamCodexWatch {
 				watch.addAll(List.of("--after", "0"));
 			return new Options(TigerTeamWatch.Options.parse(watch.toArray(String[]::new)), state,
 					path(opts.get("--codex-bin")), path(opts.get("--workspace")), thread, create, resume,
-					resume && moved, null, null);
+					resume && moved, null, null, approvals(opts, never));
+		}
+
+		private static CodexApprovalBroker.Settings approvals(Map<String, String> opts, List<Pattern> never) {
+			if (!opts.containsKey("--approvals")) {
+				if (!Collections.disjoint(opts.keySet(),
+						Set.of("--approval-wait", "--on-unavailable", "--never-route", "--data-dir")))
+					throw new IllegalArgumentException();
+				return null;
+			}
+			String wait = opts.getOrDefault("--approval-wait", "120"),
+					unavailable = opts.getOrDefault("--on-unavailable", "deny");
+			if (!wait.matches("[0-9]{1,4}") || Integer.parseInt(wait) > HarnessApprovalBridge.MAX_WAIT_SECONDS
+					|| !Set.of("deny", "local").contains(unavailable))
+				throw new IllegalArgumentException();
+			return new CodexApprovalBroker.Settings(Integer.parseInt(wait), unavailable.equals("local"),
+					List.copyOf(never), HarnessApprovalClient.dataDir(opts.get("--data-dir")));
 		}
 
 		private static Path path(String value) {
@@ -229,6 +270,9 @@ final class TigerTeamCodexWatch {
 		try (CodexDeliveryState state = CodexDeliveryState.open(opts.state())) {
 			if (opts.watch() == null)
 				return reconcile(opts, state, err);
+			if (approvals == null && opts.approvals() != null)
+				approvals = new CodexApprovalBroker(opts.approvals(), opts.watch().clusterId(), opts.watch().channel(),
+						opts.watch().agent(), opts.watch().endpoint().toString(), opts.workspace(), err);
 			adapter = new TigerTeamCodexWatch(opts, state, err, locks, codexArguments, approvals);
 			hook = new Thread(adapter::stop, "stop-tigerteam-codex-watch");
 			Runtime.getRuntime().addShutdownHook(hook);
@@ -293,7 +337,8 @@ final class TigerTeamCodexWatch {
 		this.locks = locks;
 		command = new ArrayList<>(List.of(opts.codex().toString()));
 		command.addAll(codexArguments != null ? codexArguments : List.of("app-server", "--listen", "stdio://"));
-		approvals = new CodexApprovals(callback, Duration.ofSeconds(150), (id, field, content) -> {
+		Duration lifetime = opts.approvals() == null ? Duration.ofSeconds(150) : opts.approvals().lifetime();
+		approvals = new CodexApprovals(callback, lifetime, (id, field, content) -> {
 			CodexAppServer c = codex;
 			if (c != null)
 				c.reply(id, field, content);
@@ -366,7 +411,8 @@ final class TigerTeamCodexWatch {
 		String dataDir = System.getenv("TIGERTEAM_DATA_DIR");
 		Path live = dataDir == null || dataDir.isBlank() || dataDir.startsWith("~")
 				? Path.of(System.getProperty("user.home"), ".tigerteam-mcp") : Path.of(dataDir);
-		if (inside(opts.state(), opts.workspace()) || inside(opts.state(), live))
+		if (inside(opts.state(), opts.workspace()) || inside(opts.state(), live)
+				|| (opts.approvals() != null && inside(opts.state(), opts.approvals().dataDir())))
 			throw new Failure(2, "--state must be outside the workspace and the server's data directory");
 	}
 
@@ -489,7 +535,7 @@ final class TigerTeamCodexWatch {
 
 	private JsonNode createThread() throws InterruptedException {
 		JsonNode result = result("thread/start", JSON.createObjectNode().put("cwd", opts.workspace().toString())
-				.put("developerInstructions", INSTRUCTIONS));
+				.put("developerInstructions", opts.approvals() == null ? INSTRUCTIONS : INSTRUCTIONS + APPROVALS));
 		String id = result.path("thread").path("id").asString("");
 		if (!id.matches("[A-Za-z0-9][A-Za-z0-9_-]{0,127}"))
 			throw new Failure(6, "Codex returned no usable thread ID");

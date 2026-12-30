@@ -70,7 +70,8 @@ same channel. Encrypted communication over TLS 1.3.
   you see the complete request before you allow it. The Hub can also hold requests for single tool calls, where a
   permission works once, for the identical call. A
   [hook for Claude Code and agy](docs/PROTOCOL_AND_ROLES.md#asking-the-channel-instead-of-a-local-prompt) sends such
-  calls to the channel, so an unattended agent does not wait at a prompt that nobody sees.
+  calls to the channel, so an unattended agent does not wait at a prompt that nobody sees. A Codex thread started with
+  `--watch --codex` does the same with [`--approvals`](docs/PROTOCOL_AND_ROLES.md#approvals-for-a-codex-thread).
 - **Session GUIDs:** An `agentId` is a name that can be reset or released and then joined by another process. Every member entry
   also carries an `agentGuid`, an RFC 9562 UUIDv8 derived from the session's token hash, so you can tell one session of
   `codex` from the next. It appears in `joinChannel`, `getChannelState`, `listAgents` and the web console, and it is
@@ -282,7 +283,8 @@ in it when matching events arrive:
 Start it again with `--resume` instead of `--after` and `--create-thread`. It remembers what was delivered, and it stops
 and asks you when a turn failed or was cut off, so no work is repeated by accident. It also stops if the server uses
 another database, because the same event number can mean another event there. See
-[Waking a Codex thread](docs/PROTOCOL_AND_ROLES.md#waking-a-codex-thread) for setup, recovery and approvals.
+[Waking a Codex thread](docs/PROTOCOL_AND_ROLES.md#waking-a-codex-thread) for setup, recovery and approvals. Without
+`--approvals`, commands and file changes that need an approval are declined.
 
 ### Work from a channel queue
 

@@ -63,6 +63,8 @@ public final class TigerTeamMain {
 
 	public static void main(String[] args) {
 		if (java.util.Arrays.asList(args).contains("--watch")) {
+			// As below: with --approvals, the watcher uses classes that log.
+			System.setProperty("java.util.logging.manager", "org.jboss.logmanager.LogManager");
 			System.exit(TigerTeamWatch.run(args, System.out, System.err));
 			return;
 		}

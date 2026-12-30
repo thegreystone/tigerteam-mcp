@@ -901,8 +901,10 @@ class TigerTeamCodexWatchTest {
 	}
 
 	private List<String> decisions() {
-		return assertDoesNotThrow(() -> Files.readAllLines(fake.resolve("log")).stream().map(JSON::readTree)
-				.filter(m -> !m.has("method")).map(m -> m.path("result").path("decision").asString("")).toList());
+		return assertDoesNotThrow(() -> Files.exists(fake.resolve("log"))
+				? Files.readAllLines(fake.resolve("log")).stream().map(JSON::readTree).filter(m -> !m.has("method"))
+						.map(m -> m.path("result").path("decision").asString("")).toList()
+				: List.of());
 	}
 
 	@Test
@@ -937,6 +939,92 @@ class TigerTeamCodexWatchTest {
 		assertEquals(new CodexApprovals.FileChange(List.of(new CodexApprovals.Change("/w/a", "add", null, "hello\n"))),
 				asked.getFirst().action());
 		assertEquals(2, sent("turn/start").size());
+	}
+
+	@Test
+	void theChannelCanAllowACommandAndAFileChange() throws IOException {
+		Path data = temp.resolve("data");
+		try (var server = new FakeApprovalServer(data, "n1", "team", "codex")) {
+			script("command");
+			event(1, "boss");
+			var run = launch("--after", "0", "--create-thread", "--approvals", "--data-dir", data.toString(),
+					"--approval-wait", "600");
+			await(() -> !decisions().isEmpty() && settledThrough(1));
+			server.result = "PENDING";
+			script("file");
+			event(2, "boss");
+			await(() -> decisions().size() == 2 && settledThrough(2));
+			shutDown(run);
+			assertEquals(List.of("accept", "decline"), decisions());
+			assertEquals(2, server.asked.size());
+			JsonNode first = JSON.readTree(server.asked.getFirst());
+			assertEquals("{\"command\":\"echo hi\"}", first.path("input").asString());
+			assertEquals(600, first.path("waitSeconds").asInt());
+			assertEquals(TigerTeamCodexWatch.INSTRUCTIONS + TigerTeamCodexWatch.APPROVALS,
+					sent("thread/start").getFirst().path("params").path("developerInstructions").asString());
+		}
+	}
+
+	@Test
+	void anotherClusterCannotAllowACommand() throws IOException {
+		Path data = temp.resolve("data");
+		try (var other = new FakeApprovalServer(data, "n1", "team", "codex")) {
+			other.cluster = "other";
+			script("command");
+			event(1, "boss");
+			var run = launch("--after", "0", "--create-thread", "--approvals", "--data-dir", data.toString());
+			await(() -> !decisions().isEmpty() && settledThrough(1));
+			shutDown(run);
+			assertEquals(List.of("decline"), decisions());
+			assertEquals(List.of(), other.asked);
+		}
+	}
+
+	@Test
+	void theThreadRepeatsOnlyItsOwnAllowedAction() {
+		String text = TigerTeamCodexWatch.APPROVALS.replaceAll("\\s+", " ");
+		for (String rule : List.of("Do not try to get the same result in another way", "It is not a new task",
+				"once, and only if all of this is true", "type is ACTION", "harness is codex",
+				"requesterId is your agentId", "state is ALLOWED", "consumedAt is empty", "grantExpiresAt is not over",
+				"exactly one that this thread tried and that was declined", "still assigned to you and not cancelled",
+				"nothing of the action was done meanwhile", "In any other case, do not repeat it",
+				"An allowed QUESTION is an answer and permits no command or file change"))
+			assertTrue(text.contains(rule), rule);
+	}
+
+	@Test
+	void withoutTheSessionTheChannelIsNotAsked() throws IOException {
+		script("command");
+		event(1, "boss");
+		var run = launch("--after", "0", "--create-thread", "--approvals", "--data-dir",
+				temp.resolve("data").toString(), "--on-unavailable", "local");
+		await(() -> !decisions().isEmpty() && settledThrough(1));
+		shutDown(run);
+		assertEquals(List.of("decline"), decisions());
+		assertTrue(stderr.toString().contains("Join the channel first"), stderr::toString);
+	}
+
+	@Test
+	void approvalOptionsNeedTheirSwitchAndValidValues() {
+		for (List<String> wrong : List.of(List.of("--approval-wait", "5"), List.of("--never-route", "x"),
+				List.of("--data-dir", "/d"), List.of("--on-unavailable", "deny"),
+				List.of("--approvals", "--approval-wait", "3601"), List.of("--approvals", "--approval-wait", "x"),
+				List.of("--approvals", "--on-unavailable", "allow"), List.of("--approvals", "--never-route", "("),
+				List.of("--approvals", "--approvals"))) {
+			List<String> args = new ArrayList<>(List.of("--after", "0", "--create-thread"));
+			args.addAll(wrong);
+			assertEquals(2, finish(launch(args.toArray(String[]::new))), wrong::toString);
+		}
+		var parsed = TigerTeamCodexWatch.Options.parse(arguments("--resume", "--approvals", "--never-route", "a",
+				"--never-route", "b", "--data-dir", temp.toString())).approvals();
+		assertEquals(List.of("a", "b"), parsed.never().stream().map(Object::toString).toList());
+		assertEquals(120, parsed.waitSeconds());
+		assertFalse(parsed.local());
+		assertNull(TigerTeamCodexWatch.Options.parse(arguments("--resume")).approvals());
+		// The state must not be where the server keeps its data.
+		assertEquals(2,
+				finish(launch("--after", "0", "--create-thread", "--approvals", "--data-dir", temp.toString())));
+		assertTrue(stderr.toString().contains("data directory"), stderr::toString);
 	}
 
 	/**
