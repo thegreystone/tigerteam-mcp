@@ -103,7 +103,7 @@ millisecond startup:
 | Any OS (Java 25+)   | `tigerteam-mcp-server-<version>-runner.jar`         |
 
 On Linux and macOS, mark the binary executable (`chmod +x tigerteam-mcp-server-*`). To build from source instead, run
-`mvn package` (requires Java 25) and use `target/tigerteam-mcp-server-0.1.0-SNAPSHOT-runner.jar`.
+`mvn package` (requires Java 25) and use `target/tigerteam-mcp-server-0.7.0-runner.jar`.
 
 > **Using the uber-jar instead of the native binary?** Everywhere below, replace the binary path with
 > `"command": "java"` and `"args": ["-jar", "/path/to/tigerteam-mcp-server-<version>-runner.jar"]`. No `-D` flags are

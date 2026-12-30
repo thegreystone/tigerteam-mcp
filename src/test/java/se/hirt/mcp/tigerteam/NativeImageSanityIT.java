@@ -68,7 +68,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * Skipped unless {@code -Dnative.image.path=...} is set:
  *
  * <pre>
- *   mvn -B test-compile failsafe:integration-test failsafe:verify -Dnative.image.path=target/tigerteam-mcp-server-0.1.0-SNAPSHOT-runner
+ *   mvn -B test-compile failsafe:integration-test failsafe:verify -Dnative.image.path=target/tigerteam-mcp-server-0.7.0-runner
  * </pre>
  */
 class NativeImageSanityIT {
