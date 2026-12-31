@@ -5493,6 +5493,18 @@ public class TigerTeamStore implements AutoCloseable {
 		}
 	}
 
+	/**
+	 * A top-level message the operator wrote without naming anybody, such as a quick "Hi" from the
+	 * console. The coordinator answers for the channel, so it is woken. Messages the server writes
+	 * under the operator's name are housekeeping and wake nobody.
+	 */
+	static boolean isUnaddressedOperatorMessage(ChannelEvent ev) {
+		return ev.type() == EventType.MESSAGE_POSTED && TigerTeamModel.OPERATOR_ACTOR.equals(ev.actorId())
+				&& (ev.mentions() == null || ev.mentions().isEmpty()) && ev.threadSeq() <= 0L
+				&& !ClusterHistory.housekeeping(ev)
+				&& !(ev.details() != null && "TASK".equals(ev.details().get("kind")));
+	}
+
 	public static boolean matchesAgentAttention(ChannelEvent ev, String agentId, boolean isCoordinator) {
 		// Old work is no reason to wake somebody. The summary does that once.
 		if (CarriedItems.carried(ev))
@@ -5505,6 +5517,9 @@ public class TigerTeamStore implements AutoCloseable {
 		}
 		if (TigerTeamModel.PLAN_DOC.equals(ev.targetId())
 				&& (ev.type() == EventType.DOCUMENT_UPDATED || ev.type() == EventType.PERMISSIONS_UPDATED)) {
+			return true;
+		}
+		if (isCoordinator && isUnaddressedOperatorMessage(ev)) {
 			return true;
 		}
 		for (String m : ev.mentions()) {

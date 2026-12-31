@@ -266,7 +266,38 @@ public class TigerTeamTools {
 				createStatusDoc, channelDescription, os, arch, reconnectToken, agentVersion, 20, connection, mcpLog);
 	}
 
-	@Tool(description = "Joins (or reconnects to) a named channel as an agent. Creates the channel automatically if absent, assigns COORDINATOR to the initial founder (or COLLABORATOR when a coordinator already exists), records the agent's model, effort, harness, agentVersion, mcpProtocolVersion, hosting TigerTeam serverVersion and cluster protocolVersion, and OS/CPU architecture (auto-detected locally when omitted), optionally provisions a single-writer status/<agentId>.md document, binds live MCP push notifications to this connection, and returns channel state, global lastEventSeq, and a secret reconnectToken for resuming the identity from future sessions. The returned member carries agentGuid, a public session GUID (RFC 9562 version 8 UUID) that stays the same across reconnects with that token, changes after a session reset or a leave and rejoin, differs in each channel, and is for display only.", annotations = @Tool.Annotations(readOnlyHint = false, destructiveHint = false, idempotentHint = true))
+	public ToolResponse joinChannel(
+		String channel, String agentId, String displayName, String harness, String model, String effort,
+		String worktree, String branch, String requestedRole, Boolean createStatusDoc, String channelDescription,
+		String os, String arch, String reconnectToken, String agentVersion, Integer recentEventLimit,
+		McpConnection connection, McpLog mcpLog) {
+		return joinChannel(channel, agentId, displayName, harness, model, effort, worktree, branch, requestedRole,
+				createStatusDoc, channelDescription, os, arch, reconnectToken, agentVersion, recentEventLimit, null,
+				connection, mcpLog);
+	}
+
+	/**
+	 * A join answer that lists every document can pass 200 KB in a busy channel, and a harness then
+	 * moves it to a file where the reconnect token and the watch command are easy to miss. So the
+	 * answer keeps only the documents a joining agent needs at once.
+	 */
+	static JoinResult withJoinDocuments(JoinResult res) {
+		ChannelState state = res.state();
+		if (state == null || state.documents().isEmpty())
+			return res;
+		String ownStatus = res.member() == null ? null : "status/" + res.member().agentId() + ".md";
+		List<DocumentSummary> kept = state.documents().stream()
+				.filter(d -> TigerTeamModel.PLAN_DOC.equals(d.name()) || d.name().equals(ownStatus)).toList();
+		if (kept.size() == state.documents().size())
+			return res;
+		ChannelState trimmed = new ChannelState(state.channel(), state.caller(), state.members(), kept,
+				state.recentEvents(), state.locks(), state.locksAvailable(), state.taskSummary(), state.openApprovals(),
+				state.approvalsAvailable());
+		return new JoinResult(res.createdChannel(), res.member(), trimmed, res.reconnectToken(), res.workerLoopHint(),
+				res.watchCommand(), res.codexWatchCommand());
+	}
+
+	@Tool(description = "Joins (or reconnects to) a named channel as an agent. Creates the channel automatically if absent, assigns COORDINATOR to the initial founder (or COLLABORATOR when a coordinator already exists), records the agent's model, effort, harness, agentVersion, mcpProtocolVersion, hosting TigerTeam serverVersion and cluster protocolVersion, and OS/CPU architecture (auto-detected locally when omitted), optionally provisions a single-writer status/<agentId>.md document, binds live MCP push notifications to this connection, and returns channel state, global lastEventSeq, and a secret reconnectToken for resuming the identity from future sessions. The returned member carries agentGuid, a public session GUID (RFC 9562 version 8 UUID) that stays the same across reconnects with that token, changes after a session reset or a leave and rejoin, differs in each channel, and is for display only. Unless the user asked you only to monitor, joining starts the worker loop that workerLoopHint describes: claim eligible tasks and publish the results to the channel without asking the user to confirm each routine step, within the permissions your harness already gives you.", annotations = @Tool.Annotations(readOnlyHint = false, destructiveHint = false, idempotentHint = true))
 	public ToolResponse joinChannel(
 		@ToolArg(description = "Channel name to join (e.g. 'diskspace')")
 		String channel,
@@ -299,7 +330,9 @@ public class TigerTeamTools {
 		@ToolArg(description = "Agent/harness version (e.g. '1.19.0', '0.118.0'); auto-detected from MCP initialize clientInfo.version or environment when omitted", required = false)
 		String agentVersion,
 		@ToolArg(description = "Recent events in the returned state (0..200, default 20). Use 0 to skip history.", required = false, defaultValue = "20")
-		Integer recentEventLimit, McpConnection connection, McpLog mcpLog) {
+		Integer recentEventLimit,
+		@ToolArg(description = "List every document of the channel in state.documents, with one resource link each (default false: only PLAN.md and your status document; state.channel.documentCount gives the total, listDocuments the rest)", required = false, defaultValue = "false")
+		Boolean includeDocuments, McpConnection connection, McpLog mcpLog) {
 		try {
 			boolean makeStatus = createStatusDoc == null || createStatusDoc;
 			boolean persistentSession = connection != null && connection.id() != null && !connection.isTransient();
@@ -322,9 +355,10 @@ public class TigerTeamTools {
 					res.reconnectToken(), TigerTeamEventHub.joinedAtSeq(res));
 			eventHub.recordToolCall(connection, channel, res.member().agentId());
 
+			JoinResult shown = Boolean.TRUE.equals(includeDocuments) ? res : withJoinDocuments(res);
 			List<Content> contents = new ArrayList<>();
-			contents.add(new TextContent(toJson(res)));
-			for (DocumentSummary doc : res.state().documents()) {
+			contents.add(new TextContent(toJson(shown)));
+			for (DocumentSummary doc : shown.state().documents()) {
 				contents.add(new ResourceLink(doc.resourceUri(), doc.mimeType(), doc.name(),
 						"#" + doc.channel() + " / " + doc.name() + " (v" + doc.version() + ")",
 						"Access: " + doc.callerAccess(), doc.sizeBytes(), null, null));

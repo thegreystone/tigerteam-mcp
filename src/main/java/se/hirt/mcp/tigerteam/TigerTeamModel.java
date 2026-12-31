@@ -30,6 +30,7 @@ package se.hirt.mcp.tigerteam;
 
 import com.fasterxml.jackson.annotation.JsonIgnore;
 import com.fasterxml.jackson.annotation.JsonInclude;
+import com.fasterxml.jackson.annotation.JsonPropertyOrder;
 import io.quarkus.runtime.annotations.RegisterForReflection;
 
 import java.util.List;
@@ -905,6 +906,9 @@ public final class TigerTeamModel {
 	}
 
 	@RegisterForReflection
+	// The small, important fields first: a client that cuts a long answer short still sees them.
+	@JsonPropertyOrder({"createdChannel", "member", "reconnectToken", "watchCommand", "codexWatchCommand",
+			"workerLoopHint", "state"})
 	public record JoinResult(boolean createdChannel, ChannelMember member, ChannelState state, String reconnectToken,
 			String workerLoopHint, String watchCommand, String codexWatchCommand) {
 		public JoinResult {

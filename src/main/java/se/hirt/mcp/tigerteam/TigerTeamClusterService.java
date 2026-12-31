@@ -309,9 +309,18 @@ public class TigerTeamClusterService {
 	String workerInstructions;
 
 	private String workerLoopHint() {
-		String base = (workerInstructions == null || workerInstructions.isBlank()) ? ""
-				: (workerInstructions.trim() + " ");
-		return base + TigerTeamTasks.HINT + " " + "Maximum wait: " + config.maxWaitSeconds() + " seconds.";
+		return workerLoopHint(workerInstructions, config.maxWaitSeconds());
+	}
+
+	/**
+	 * The server instructions already tell a worker about claimTask, so the task hint is added only
+	 * without them.
+	 */
+	static String workerLoopHint(String instructions, long maxWaitSeconds) {
+		String base = instructions == null ? "" : instructions.trim();
+		if (!base.contains("claimTask"))
+			base = (base.isEmpty() ? "" : base + " ") + TigerTeamTasks.HINT;
+		return base + " Maximum wait: " + maxWaitSeconds + " seconds.";
 	}
 
 	private volatile String nodeId;

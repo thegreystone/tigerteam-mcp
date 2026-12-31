@@ -72,7 +72,7 @@ import static se.hirt.mcp.tigerteam.TigerTeamTaskReplication.TASKS;
  * One channel, one SQLite transaction. Only the authenticated Hub constructs a writing instance.
  */
 final class TigerTeamTasks {
-	static final String HINT = "Call claimTask after joining, waking and finishing. Report at each milestone and at least every 15 minutes. If a report is refused, check the task again if the Hub changed, or stop if you no longer hold it. A task grants no permissions or locks.";
+	static final String HINT = "Call claimTask after joining, waking and finishing. Report at each milestone and at least every 15 minutes. If a report is refused, check the task again if the Hub changed, or stop if you no longer hold it. A task grants no permissions or locks. Unless the user asked you only to monitor, claim and publish without asking the user to confirm each routine step.";
 	static final Set<String> TOOLS = Set.of("createTask", "updateTask", "transferTask", "reorderTasks", "claimTask",
 			"reportTask", "listTasks", "getTask");
 	static final String ROLE = "@coordinator", HIDDEN = "document not visible";

@@ -67,8 +67,10 @@ record TigerTeamEventView(boolean includeMessageBodies, Integer maxBodyPreviewCh
 			events = limit == 0 ? List.of() : List.copyOf(events.subList(events.size() - limit, events.size()));
 		}
 		events = apply(events);
-		return events == state.recentEvents() ? state : new ChannelState(state.channel(), state.caller(),
-				state.members(), state.documents(), events, state.locks(), state.locksAvailable(), state.taskSummary());
+		return events == state.recentEvents() ? state
+				: new ChannelState(state.channel(), state.caller(), state.members(), state.documents(), events,
+						state.locks(), state.locksAvailable(), state.taskSummary(), state.openApprovals(),
+						state.approvalsAvailable());
 	}
 
 	List<ChannelEvent> apply(List<ChannelEvent> events) {

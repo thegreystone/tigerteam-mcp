@@ -709,6 +709,8 @@ class TigerTeamMcpServerTest {
 		String ch = "listener-filter";
 		var owner = store.joinChannel(ch, "owner", null, null, null, null, null, false, null, "remote-owner", true)
 				.member();
+		// The owner founded the channel and coordinates it, so an unaddressed operator message would wake it.
+		store.joinChannel(ch, "bystander", null, null, null, null, null, false, null, "remote-bystander", true);
 		long after = store.latestEventSeq(ch);
 		McpConnection listener = activityConnection("unbound-listener");
 		var wait = tools.waitForEvents(ch, after, 10, 5, null, true, "owner", listener, null, null, null)
@@ -716,7 +718,7 @@ class TigerTeamMcpServerTest {
 		try {
 			assertFalse(activityMember(ch).waitingForEvents());
 			assertTrue(eventHub.activeLocalSessions().stream().noneMatch(a -> a.channel().equals(ch)));
-			store.postMessage(ch, "operator", null, null, "unrelated", List.of());
+			store.postMessage(ch, "bystander", null, null, "unrelated", List.of());
 			assertFalse(wait.isDone());
 			store.postMessage(ch, "operator", null, null, "request for @owner", List.of());
 			ToolResponse response = wait.get(5, TimeUnit.SECONDS);

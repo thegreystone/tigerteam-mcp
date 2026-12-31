@@ -559,6 +559,13 @@ final class TigerTeamWatch {
 				&& (type.equals("DOCUMENT_UPDATED") || type.equals("PERMISSIONS_UPDATED"))))
 			return true;
 		String role = agent.equals(coordinator) ? "coordinator" : "collaborators";
+		// As on a current server: the coordinator hears the operator's unaddressed top-level messages.
+		if (agent.equals(coordinator) && type.equals("MESSAGE_POSTED")
+				&& "operator".equals(event.path("actorId").asString("")) && event.path("mentions").isEmpty()
+				&& event.path("details").path("threadSeq").asLong(0) <= 0
+				&& !event.path("housekeeping").asBoolean(false) && !event.path("details").has("carriedOver")
+				&& !"TASK".equals(event.path("details").path("kind").asString("")))
+			return true;
 		for (JsonNode mention : event.path("mentions")) {
 			String m = mention.asString("");
 			if (m.equalsIgnoreCase(agent) || m.equalsIgnoreCase("all") || m.equalsIgnoreCase(role))
