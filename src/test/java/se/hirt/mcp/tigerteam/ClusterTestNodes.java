@@ -156,9 +156,10 @@ abstract class ClusterTestNodes {
 				}
 
 				@Override
-				public void recordNodeHeartbeat(
-					TigerTeamModel.NodeHeartbeatRequest req, long nowMs, long leaseDurationMs) {
-					super.recordNodeHeartbeat(req, nowMs, leaseDurationMs);
+				void recordNodeHeartbeat(
+					TigerTeamModel.NodeHeartbeatRequest req, long nowMs, long leaseDurationMs,
+					boolean keyRotationAllowed) {
+					super.recordNodeHeartbeat(req, nowMs, leaseDurationMs, keyRotationAllowed);
 					if (req.storageInstanceId() != null)
 						beats.put(req.storageInstanceId(), req);
 				}

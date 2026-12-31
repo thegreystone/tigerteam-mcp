@@ -307,7 +307,7 @@ class ReplicaSyncTest {
 	void upgradePreReplicationSchemaTwo(
 		@TempDir
 		Path dir) throws Exception {
-		// Reproduce the v2 layout at 7f502a9, before these five columns and nine triggers.
+		// Reproduce the v2 layout at 7f502a9, before these five columns and nine triggers. TT-12b adds two voter triggers.
 		String storageId;
 		try (var store = open(dir); var db = store.openConnection(); var st = db.createStatement()) {
 			storageId = store.storageInstanceId();
@@ -321,7 +321,7 @@ class ReplicaSyncTest {
 				while (rows.next())
 					triggers.add(rows.getString(1));
 			}
-			assertEquals(30, triggers.size());
+			assertEquals(32, triggers.size());
 			for (var trigger : triggers)
 				st.execute("DROP TRIGGER " + trigger);
 			for (var column : List.of("state_version", "replica_tasks_state", "replica_tasks_epoch",
@@ -337,7 +337,7 @@ class ReplicaSyncTest {
 			try (var rows = st
 					.executeQuery("SELECT count(*) FROM sqlite_master WHERE type='trigger' AND name GLOB 'stale_*'")) {
 				assertTrue(rows.next());
-				assertEquals(30, rows.getInt(1));
+				assertEquals(32, rows.getInt(1));
 			}
 			db.setAutoCommit(false);
 			// A fully migrated sibling must start while another connection holds the writer.

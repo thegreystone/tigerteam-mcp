@@ -419,7 +419,19 @@ public final class TigerTeamModel {
 			String arch, List<ChannelAgentRef> activeAgents, List<ChannelAgentRef> disconnectedAgents,
 			String storageInstanceId, String clusterUrl, String serverVersion, int protocolVersion, String clusterId,
 			TaskStamp taskState, @JsonInclude(JsonInclude.Include.NON_NULL) Integer reconcile,
-			@JsonInclude(JsonInclude.Include.NON_NULL) Long stateVersion) {
+			@JsonInclude(JsonInclude.Include.NON_NULL) Long stateVersion,
+			@JsonInclude(JsonInclude.Include.NON_NULL) String machinePublicKey,
+			@JsonInclude(JsonInclude.Include.NON_NULL) List<String> operatorAddresses) {
+		/** Without the machine key, as before 0.8.0. */
+		public NodeHeartbeatRequest(String nodeId, ClusterMode mode, long epoch, String baseUrl, String os, String arch,
+				List<ChannelAgentRef> activeAgents, List<ChannelAgentRef> disconnectedAgents, String storageInstanceId,
+				String clusterUrl, String serverVersion, int protocolVersion, String clusterId, TaskStamp taskState,
+				Integer reconcile, Long stateVersion) {
+			this(nodeId, mode, epoch, baseUrl, os, arch, activeAgents, disconnectedAgents, storageInstanceId,
+					clusterUrl, serverVersion, protocolVersion, clusterId, taskState, reconcile, stateVersion, null,
+					null);
+		}
+
 		public NodeHeartbeatRequest(String nodeId, ClusterMode mode, long epoch, String baseUrl, String os, String arch,
 				List<ChannelAgentRef> activeAgents, List<ChannelAgentRef> disconnectedAgents, String storageInstanceId,
 				String clusterUrl, String serverVersion, int protocolVersion, String clusterId, TaskStamp taskState,
@@ -451,6 +463,7 @@ public final class TigerTeamModel {
 
 		public NodeHeartbeatRequest {
 			clusterId = clusterId == null ? "" : clusterId.trim();
+			operatorAddresses = operatorAddresses == null ? null : List.copyOf(operatorAddresses);
 			serverVersion = serverVersion != null ? serverVersion : "";
 			protocolVersion = normalizeProtocolVersion(protocolVersion);
 		}
@@ -478,12 +491,29 @@ public final class TigerTeamModel {
 	 *            pending. Null for a voter.
 	 * @param lastContactMs
 	 *            when a Hub last heard from this store, to the hour. Null if no Hub kept the time.
+	 * @param machinePublicKey
+	 *            {@code base64url} SPKI of the store's machine key, see {@link MachineIdentityKey}.
+	 *            Null or empty while unknown.
+	 * @param operatorAddresses
+	 *            {@code host:port} where phones can reach this machine's operator routes, best
+	 *            first. Null or empty while unknown.
 	 */
 	@RegisterForReflection
 	public record ClusterVoter(String storageInstanceId, String nodeId, String clusterUrl, String updatedAt,
 			@JsonInclude(JsonInclude.Include.NON_NULL) Integer reconcile,
 			@JsonInclude(JsonInclude.Include.NON_NULL) String change,
-			@JsonInclude(JsonInclude.Include.NON_NULL) Long lastContactMs) {
+			@JsonInclude(JsonInclude.Include.NON_NULL) Long lastContactMs,
+			@JsonInclude(JsonInclude.Include.NON_NULL) String machinePublicKey,
+			@JsonInclude(JsonInclude.Include.NON_NULL) List<String> operatorAddresses) {
+		public ClusterVoter {
+			operatorAddresses = operatorAddresses == null ? null : List.copyOf(operatorAddresses);
+		}
+
+		public ClusterVoter(String storageInstanceId, String nodeId, String clusterUrl, String updatedAt,
+				Integer reconcile, String change, Long lastContactMs) {
+			this(storageInstanceId, nodeId, clusterUrl, updatedAt, reconcile, change, lastContactMs, null, null);
+		}
+
 		public ClusterVoter(String storageInstanceId, String nodeId, String clusterUrl, String updatedAt,
 				Integer reconcile) {
 			this(storageInstanceId, nodeId, clusterUrl, updatedAt, reconcile, null, null);
@@ -1170,7 +1200,13 @@ public final class TigerTeamModel {
 	@RegisterForReflection
 	public record VoterInfo(String storageInstanceId, String nodeId, String clusterUrl, boolean online,
 			@JsonInclude(JsonInclude.Include.NON_NULL) String lastContactAt,
-			@JsonInclude(JsonInclude.Include.NON_NULL) String change, boolean hub, boolean older) {
+			@JsonInclude(JsonInclude.Include.NON_NULL) String change, boolean hub, boolean older,
+			@JsonInclude(JsonInclude.Include.NON_EMPTY) String machineKeySha256,
+			@JsonInclude(JsonInclude.Include.NON_EMPTY) List<String> operatorAddresses) {
+		public VoterInfo(String storageInstanceId, String nodeId, String clusterUrl, boolean online,
+				String lastContactAt, String change, boolean hub, boolean older) {
+			this(storageInstanceId, nodeId, clusterUrl, online, lastContactAt, change, hub, older, null, null);
+		}
 	}
 
 	@RegisterForReflection

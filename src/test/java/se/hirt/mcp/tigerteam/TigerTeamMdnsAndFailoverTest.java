@@ -75,6 +75,7 @@ import java.net.Inet4Address;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
+import java.net.URI;
 import java.net.http.HttpResponse;
 import java.nio.channels.FileChannel;
 import java.nio.channels.FileLock;
@@ -104,6 +105,7 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assumptions.assumeFalse;
 
 @QuarkusTest
 class TigerTeamMdnsAndFailoverTest {
@@ -241,6 +243,9 @@ class TigerTeamMdnsAndFailoverTest {
 	void unsetPortFallsBackAndTakesOverBeforeVotingWhileExplicitBusyPortFails() throws Exception {
 		Path root = voterTestRoot();
 		int port = TigerTeamClusterService.DEFAULT_LAN_PORT;
+		// The test needs the real default port. A TigerTeam server running on this machine holds it.
+		assumeFalse(TigerTeamClusterService.answersOnLoopback(port),
+				"another process already listens on 127.0.0.1:" + port);
 		try (ServerSocket busy = new ServerSocket()) {
 			busy.bind(new InetSocketAddress("127.0.0.1", port));
 			assertThrows(IllegalStateException.class,
@@ -473,6 +478,296 @@ class TigerTeamMdnsAndFailoverTest {
 			assertTrue(spoke.nodeCluster.activeHubUrl().startsWith("http://127.0.0.1:"));
 			assertTrue(spoke.nodeCluster.localLanTlsUrl().startsWith("https://192.0.2.45:"));
 			assertEquals(spoke.nodeCluster.localLanTlsUrl(), spoke.nodeCluster.advertisedClusterUrl());
+		}
+	}
+
+	@Test
+	void helloProvesTheMachineKeyOverTheTlsCertificateAndVotersCarryTheKey() throws Exception {
+		Path root = voterTestRoot();
+		try (var hub = startLanNode(root.resolve("hub"), null, Optional.of(0));
+				var spoke = startLanNode(root.resolve("spoke"), hub.baseUrl, Optional.of(0))) {
+			MachineIdentityKey key = hub.nodeCluster.machineKey();
+			String clusterId = hub.nodeStore.clusterId();
+			var client = java.net.http.HttpClient.newBuilder()
+					.sslContext(TigerTeamTlsAndAuth.createClusterClientSslContext())
+					.connectTimeout(Duration.ofSeconds(3)).build();
+			String tls = hub.nodeCluster.localLanTlsUrl(), nonce = "abcdefghijklmnop-0123";
+
+			// 1. Over TLS the proof covers the certificate this client sees.
+			var reply = client.send(java.net.http.HttpRequest
+					.newBuilder(URI.create(tls + "/api/operator/hello?nonce=" + nonce)).build(),
+					HttpResponse.BodyHandlers.ofString());
+			assertEquals(200, reply.statusCode(), reply.body());
+			var json = mapper.readTree(reply.body());
+			String seen = TigerTeamTlsAndAuth
+					.sha256Hex(reply.sslSession().orElseThrow().getPeerCertificates()[0].getEncoded());
+			assertEquals(seen, json.get("certSha256").asString());
+			assertEquals(clusterId, json.get("clusterId").asString());
+			assertEquals(key.sha256Hex(), json.get("machineKeySha256").asString());
+			assertEquals(key.publicKeyBase64Url(), json.get("machinePublicKey").asString());
+			assertTrue(json.get("tls").asBoolean());
+			assertFalse(json.get("operatorEnrolled").asBoolean());
+			assertTrue(MachineIdentityKey.verifyHello(
+					MachineIdentityKey.publicKeyFromBase64Url(json.get("machinePublicKey").asString()), clusterId,
+					nonce, seen, json.get("machineProof").asString()));
+
+			// 2. The nonce may come as a header, but the two must agree and be well formed.
+			var header = client.send(
+					java.net.http.HttpRequest.newBuilder(URI.create(tls + "/api/operator/hello"))
+							.header(TigerTeamTlsAndAuth.HEADER_HELLO_NONCE, nonce).build(),
+					HttpResponse.BodyHandlers.ofString());
+			assertEquals(200, header.statusCode());
+			for (var bad : List.of(
+					java.net.http.HttpRequest.newBuilder(URI.create(tls + "/api/operator/hello?nonce=" + nonce))
+							.header(TigerTeamTlsAndAuth.HEADER_HELLO_NONCE, nonce + "x").build(),
+					java.net.http.HttpRequest.newBuilder(URI.create(tls + "/api/operator/hello?nonce=short")).build(),
+					java.net.http.HttpRequest.newBuilder(URI.create(tls + "/api/operator/hello")).build()))
+				assertEquals(400, client.send(bad, HttpResponse.BodyHandlers.ofString()).statusCode());
+
+			// 3. The cluster hello adds the same proof, and keeps what 0.7.0 reads.
+			var cluster = client.send(
+					java.net.http.HttpRequest.newBuilder(URI.create(tls + "/api/cluster/hello"))
+							.header(TigerTeamTlsAndAuth.HEADER_HELLO_NONCE, nonce).build(),
+					HttpResponse.BodyHandlers.ofString());
+			var cj = mapper.readTree(cluster.body());
+			assertTrue(cj.get("ok").asBoolean());
+			assertTrue(cluster.headers().firstValue(TigerTeamTlsAndAuth.HEADER_SERVER_PROOF).isPresent());
+			assertTrue(MachineIdentityKey.verifyHello(key.publicKey(), clusterId, nonce, seen,
+					cj.get("machineProof").asString()));
+
+			// 4. On loopback there is no certificate to prove, only the key.
+			var plain = client.send(java.net.http.HttpRequest
+					.newBuilder(URI.create(hub.baseUrl + "/api/operator/hello?nonce=" + nonce)).build(),
+					HttpResponse.BodyHandlers.ofString());
+			var pj = mapper.readTree(plain.body());
+			assertEquals(200, plain.statusCode(), plain.body());
+			assertFalse(pj.get("tls").asBoolean());
+			assertFalse(pj.has("machineProof"));
+			assertFalse(pj.has("certSha256"));
+			assertEquals(key.publicKeyBase64Url(), pj.get("machinePublicKey").asString());
+
+			// 5. The Hub notes its own key on its voter row, and a Spoke gets it with the voters.
+			hub.nodeCluster.sendOrRecordHeartbeat();
+			assertEquals(key.publicKeyBase64Url(), hub.nodeStore.machinePublicKey(hub.nodeStore.storageInstanceId()));
+			spoke.nodeCluster.sendOrRecordHeartbeat();
+			spoke.nodeCluster.syncSnapshotFromActiveHub();
+			assertEquals(key.publicKeyBase64Url(), spoke.nodeStore.machinePublicKey(hub.nodeStore.storageInstanceId()));
+			assertTrue(spoke.nodeStore.listClusterVoters().stream()
+					.anyMatch(v -> v.storageInstanceId().equals(hub.nodeStore.storageInstanceId())
+							&& key.publicKeyBase64Url().equals(v.machinePublicKey())));
+		}
+	}
+
+	@Test
+	void thePhoneListenerWithoutATokenNeverCarriesClusterTraffic() throws Exception {
+		Path root = voterTestRoot();
+		int port;
+		try (var probe = new ServerSocket(0, 1, NetworkAddressFilter.anchor())) {
+			port = probe.getLocalPort();
+		}
+		operatorTlsForTest = "on";
+		try {
+			var client = java.net.http.HttpClient.newBuilder()
+					.sslContext(TigerTeamTlsAndAuth.createClusterClientSslContext())
+					.connectTimeout(Duration.ofSeconds(3)).build();
+			String tls = "https://127.0.0.1:" + port, nonce = "abcdefghijklmnop-0123";
+			var first = startNode(root.resolve("one"), null, null, true, 0, 0, false, Optional.of(port), null);
+			// Without a token, two processes on one machine share a data directory.
+			try (var second = startNode(root.resolve("one"), null, null, true, 0, 0, false, Optional.of(port), null)) {
+				// 1. The cluster keeps using loopback, and the TLS port answers only the phone route.
+				assertEquals(first.baseUrl, first.nodeCluster.advertisedClusterUrl());
+				assertEquals(second.baseUrl, second.nodeCluster.advertisedClusterUrl());
+				var hello = client.send(java.net.http.HttpRequest
+						.newBuilder(URI.create(tls + "/api/operator/hello?nonce=" + nonce)).build(),
+						HttpResponse.BodyHandlers.ofString());
+				assertEquals(200, hello.statusCode(), hello.body());
+				assertEquals(first.nodeCluster.nodeId(), mapper.readTree(hello.body()).get("nodeId").asString());
+				assertEquals(404,
+						client.send(
+								java.net.http.HttpRequest.newBuilder(URI.create(tls + "/api/cluster/hello"))
+										.header(TigerTeamTlsAndAuth.HEADER_HELLO_NONCE, nonce).build(),
+								HttpResponse.BodyHandlers.ofString()).statusCode());
+
+				// 2. The second process waits for the port, and takes it when the first one stops.
+				first.close();
+				String owner = "";
+				long end = System.nanoTime() + TimeUnit.SECONDS.toNanos(20);
+				while (System.nanoTime() < end) {
+					try {
+						var r = client.send(
+								java.net.http.HttpRequest
+										.newBuilder(URI.create(tls + "/api/operator/hello?nonce=" + nonce)).build(),
+								HttpResponse.BodyHandlers.ofString());
+						if (r.statusCode() == 200) {
+							owner = mapper.readTree(r.body()).get("nodeId").asString();
+							if (owner.equals(second.nodeCluster.nodeId()))
+								break;
+						}
+					} catch (java.io.IOException notYet) {
+						// The port is free and nobody listens yet.
+					}
+					Thread.sleep(250);
+				}
+				assertEquals(second.nodeCluster.nodeId(), owner);
+				assertEquals(second.baseUrl, second.nodeCluster.advertisedClusterUrl());
+			} finally {
+				first.close();
+			}
+		} finally {
+			operatorTlsForTest = "auto";
+		}
+	}
+
+	@Test
+	void anAddressThatCannotBeBoundCostsNoOtherAndANameIsBoundWhereItPoints() throws Exception {
+		Path root = voterTestRoot();
+		// 192.0.2.1 is documentation space, never an address of this machine.
+		lanBindForTest = "::1,192.0.2.1";
+		try (var node = startNode(root.resolve("bind"), null, "local-voter-test", true, 0, 0, true, Optional.of(0),
+				"localhost")) {
+			String bound = node.nodeCluster.lanListenerDescription();
+			assertTrue(bound.startsWith("127.0.0.1"), bound);
+			assertFalse(bound.contains("192.0.2.1"), bound);
+			boolean ipv6 = NetworkAddressFilter.localAddresses().stream()
+					.anyMatch(a -> a.equals(NetworkAddressFilter.parseLiteral("::1")));
+			if (ipv6)
+				assertTrue(bound.contains("0:0:0:0:0:0:0:1"), bound);
+			var client = java.net.http.HttpClient.newBuilder()
+					.sslContext(TigerTeamTlsAndAuth.createClusterClientSslContext())
+					.connectTimeout(Duration.ofSeconds(3)).build();
+			int port = Integer.parseInt(node.nodeCluster.localLanTlsUrl().replaceAll(".*:", ""));
+			var hello = client.send(java.net.http.HttpRequest
+					.newBuilder(URI.create("https://127.0.0.1:" + port + "/api/operator/hello?nonce=abcdefghijklmnop"))
+					.build(), HttpResponse.BodyHandlers.ofString());
+			assertEquals(200, hello.statusCode(), hello.body());
+
+			// A configured name is bound where it points on this machine, and nowhere else.
+			var loopback = List.of(NetworkAddressFilter.anchor());
+			assertEquals("127.0.0.1", node.nodeCluster.advertisedAddress(loopback));
+			assertEquals("",
+					node.nodeCluster.advertisedAddress(List.of(NetworkAddressFilter.parseLiteral("10.9.9.9"))));
+		} finally {
+			lanBindForTest = null;
+		}
+	}
+
+	@Test
+	void anAdvertisedHostNameDecidesBindWarningAndSourcesTogether() throws Exception {
+		Path root = voterTestRoot();
+		try (var node = startNode(root.resolve("named"), null, "local-voter-test", true, 0, 0, true, Optional.of(0),
+				"review.invalid")) {
+			var cluster = node.nodeCluster;
+			InetAddress privateIp = NetworkAddressFilter.parseLiteral("192.168.77.5"),
+					publicIp = NetworkAddressFilter.parseLiteral("192.0.2.44"),
+					elsewhere = NetworkAddressFilter.parseLiteral("198.51.100.9");
+			var answer = new java.util.concurrent.atomic.AtomicReference<List<InetAddress>>(List.of(privateIp));
+			cluster.resolveHostsWith(host -> "review.invalid".equals(host) ? answer.get() : List.of());
+			List<InetAddress> local = List.of(NetworkAddressFilter.anchor(), privateIp, publicIp);
+
+			// 1. A private local address: bound, named, no warning.
+			assertEquals("192.168.77.5", cluster.refreshAdvertisedAddress(local));
+			assertEquals("", cluster.publicAdvertiseWarning());
+			assertTrue(cluster.namedOperatorSourcesForTest().contains(privateIp));
+
+			// 2. The name moves to a public local address: it is warned about once and named, the old one is gone.
+			answer.set(List.of(publicIp));
+			cluster.resolveHostsWith(host -> "review.invalid".equals(host) ? answer.get() : List.of());
+			assertEquals("192.0.2.44", cluster.refreshAdvertisedAddress(local));
+			assertEquals("192.0.2.44", cluster.publicAdvertiseWarning());
+			assertEquals(List.of(publicIp), cluster.namedOperatorSourcesForTest());
+			assertTrue(NetworkAddressFilter.plan("", "192.0.2.44", local).secondaries().contains(publicIp));
+
+			// 3. The name resolves elsewhere: nothing of it stays, and an address of another machine is never named.
+			answer.set(List.of(elsewhere));
+			cluster.resolveHostsWith(host -> "review.invalid".equals(host) ? answer.get() : List.of());
+			assertEquals("", cluster.refreshAdvertisedAddress(local));
+			assertEquals("", cluster.publicAdvertiseWarning());
+			assertEquals(List.of(), cluster.namedOperatorSourcesForTest());
+		}
+	}
+
+	@Test
+	void anUnbracketedIPv6AdvertiseHostGivesAValidClusterUrl() throws Exception {
+		Path root = voterTestRoot();
+		try (var node = startNode(root.resolve("v6"), null, "local-voter-test", true, 0, 0, true, Optional.of(0),
+				"::1")) {
+			String url = node.nodeCluster.localLanTlsUrl();
+			assertTrue(url.startsWith("https://[0:0:0:0:0:0:0:1]:"), url);
+			assertTrue(URI.create(url + "/api/cluster/hello").getPort() > 0, url);
+		}
+	}
+
+	@Test
+	void onlyTheProcessWithThePhonePortReportsItsAddresses() throws Exception {
+		Path root = voterTestRoot();
+		try (var hub = startLanNode(root.resolve("hub"), null, Optional.of(0))) {
+			var store = hub.nodeStore;
+			String key = MachineIdentityKey.generate().publicKeyBase64Url();
+			java.util.function.BiFunction<String[], List<String>, TigerTeamModel.NodeHeartbeatRequest> beat = (
+				who, addresses) -> new TigerTeamModel.NodeHeartbeatRequest(who[1], ClusterMode.SPOKE, 1L,
+						"https://127.0.0.1:1", "", "", List.of(), List.of(), who[0], "https://127.0.0.1:1", "0.8.0", 2,
+						"", null, ClusterMerge.SUPPORT, null, key, addresses);
+			java.util.function.Function<String, List<String>> stored = storage -> store.listClusterVoters().stream()
+					.filter(v -> v.storageInstanceId().equals(storage)).findFirst().orElseThrow().operatorAddresses();
+			List<String> phone = List.of("192.168.1.9:18089"), other = List.of("192.168.1.9:18090");
+			long now = System.currentTimeMillis(), lease = 30_000;
+			for (boolean ownerFirst : List.of(true, false)) {
+				String storage = ownerFirst ? "store-a" : "store-b";
+				String[] owner = {storage, storage + "-owner"}, sibling = {storage, storage + "-fallback"};
+				store.upsertClusterVoter(storage, owner[1], "https://127.0.0.1:1");
+				// Both orders: the sibling on a fallback port reports an empty list, and never erases the owner's.
+				if (ownerFirst) {
+					store.recordNodeHeartbeat(beat.apply(owner, phone), now, lease, true);
+					store.recordNodeHeartbeat(beat.apply(sibling, List.of()), now, lease, true);
+				} else {
+					store.recordNodeHeartbeat(beat.apply(sibling, List.of()), now, lease, true);
+					store.recordNodeHeartbeat(beat.apply(owner, phone), now, lease, true);
+					store.recordNodeHeartbeat(beat.apply(sibling, List.of()), now + 1_000, lease, true);
+				}
+				assertEquals(phone, stored.apply(storage), storage);
+				store.recordNodeHeartbeat(beat.apply(sibling, other), now + 2_000, lease, true);
+				assertEquals(phone, stored.apply(storage), "the owner keeps the addresses while its lease runs");
+				// The owner stops: after its lease the sibling's empty list counts, and it can take over.
+				store.recordNodeHeartbeat(beat.apply(sibling, List.of()), now + lease + 1_000, lease, true);
+				assertEquals(List.of(), stored.apply(storage), "a lost owner's addresses expire");
+				store.recordNodeHeartbeat(beat.apply(sibling, other), now + lease + 2_000, lease, true);
+				assertEquals(other, stored.apply(storage), "another process takes the port over");
+			}
+		}
+	}
+
+	@Test
+	void aKnownMachineKeyChangesOnlyOverTheClusterTlsListener() throws Exception {
+		Path root = voterTestRoot();
+		try (var hub = startLanNode(root.resolve("hub"), null, Optional.of(0))) {
+			var store = hub.nodeStore;
+			store.upsertClusterVoter("other", "away", "https://127.0.0.1:1");
+			String a = MachineIdentityKey.generate().publicKeyBase64Url(),
+					b = MachineIdentityKey.generate().publicKeyBase64Url();
+			java.util.function.BiFunction<String, List<String>, TigerTeamModel.NodeHeartbeatRequest> beat = (
+				key, addresses) -> new TigerTeamModel.NodeHeartbeatRequest("away", ClusterMode.SPOKE, 1L,
+						"https://127.0.0.1:1", "", "", List.of(), List.of(), "other", "https://127.0.0.1:1", "0.8.0", 2,
+						"", null, ClusterMerge.SUPPORT, null, key, addresses);
+			long now = System.currentTimeMillis();
+			store.recordNodeHeartbeat(beat.apply(a, List.of("192.168.1.9:18089")), now, 30_000, false);
+			assertEquals(a, store.machinePublicKey("other"), "the first key is taken from any authenticated peer");
+			store.recordNodeHeartbeat(beat.apply(b, List.of("192.168.1.9:18089", "100.100.1.9:18089")), now, 30_000,
+					false);
+			assertEquals(a, store.machinePublicKey("other"), "a loopback peer cannot replace it");
+			assertEquals(List.of("192.168.1.9:18089", "100.100.1.9:18089"), store.listClusterVoters().stream()
+					.filter(v -> v.storageInstanceId().equals("other")).findFirst().orElseThrow().operatorAddresses());
+			store.recordNodeHeartbeat(beat.apply(b, null), now, 30_000, true);
+			assertEquals(b, store.machinePublicKey("other"));
+			// A heartbeat from before 0.8.0 changes neither.
+			store.recordNodeHeartbeat(
+					new TigerTeamModel.NodeHeartbeatRequest("away", ClusterMode.SPOKE, 1L, "https://127.0.0.1:1", "",
+							"", List.of(), List.of(), "other", "https://127.0.0.1:1", "0.7.0", 2, "", null, 4),
+					now, 30_000, true);
+			assertEquals(b, store.machinePublicKey("other"));
+			var info = store.voterList(now).stream().filter(v -> v.storageInstanceId().equals("other")).findFirst()
+					.orElseThrow();
+			assertEquals(TigerTeamTlsAndAuth.sha256Hex(java.util.Base64.getUrlDecoder().decode(b)),
+					info.machineKeySha256());
 		}
 	}
 
@@ -1167,13 +1462,17 @@ class TigerTeamMdnsAndFailoverTest {
 		assertFalse(TigerTeamMdnsService.isEligibleInterface(true, false, false, true, false));
 		assertFalse(TigerTeamMdnsService.isEligibleInterface(false, true, true, true, true));
 
-		// 2. Public WAN and CGNAT IPv4 addresses are never eligible for LAN mDNS or preferred LAN URL
+		// 2. Public WAN IPv4 addresses are never eligible for LAN mDNS or preferred LAN URL. Tailscale 100.64/10 is.
 		assertEquals(-1, TigerTeamMdnsService.classifyLanOrLoopbackIpv4((Inet4Address) InetAddress.getByName("8.8.8.8"),
 				false, false));
 		assertEquals(-1, TigerTeamMdnsService
 				.classifyLanOrLoopbackIpv4((Inet4Address) InetAddress.getByName("203.0.113.42"), false, false));
-		assertEquals(-1, TigerTeamMdnsService
+		assertEquals(3, TigerTeamMdnsService
 				.classifyLanOrLoopbackIpv4((Inet4Address) InetAddress.getByName("100.64.0.5"), false, true));
+		assertEquals(3, TigerTeamMdnsService
+				.classifyLanOrLoopbackIpv4((Inet4Address) InetAddress.getByName("100.127.255.1"), false, false));
+		assertEquals(-1, TigerTeamMdnsService
+				.classifyLanOrLoopbackIpv4((Inet4Address) InetAddress.getByName("100.128.0.1"), false, false));
 
 		// 3. RFC 1918 site-local ranks ahead of 169.254/16 link-local, and real NICs rank ahead of virtual NICs
 		assertEquals(1, TigerTeamMdnsService
@@ -1184,11 +1483,11 @@ class TigerTeamMdnsAndFailoverTest {
 				.classifyLanOrLoopbackIpv4((Inet4Address) InetAddress.getByName("172.20.4.5"), false, false));
 		assertEquals(2, TigerTeamMdnsService
 				.classifyLanOrLoopbackIpv4((Inet4Address) InetAddress.getByName("169.254.10.20"), false, false));
-		assertEquals(3, TigerTeamMdnsService
-				.classifyLanOrLoopbackIpv4((Inet4Address) InetAddress.getByName("172.17.0.1"), false, true));
 		assertEquals(4, TigerTeamMdnsService
-				.classifyLanOrLoopbackIpv4((Inet4Address) InetAddress.getByName("169.254.10.20"), false, true));
+				.classifyLanOrLoopbackIpv4((Inet4Address) InetAddress.getByName("172.17.0.1"), false, true));
 		assertEquals(5, TigerTeamMdnsService
+				.classifyLanOrLoopbackIpv4((Inet4Address) InetAddress.getByName("169.254.10.20"), false, true));
+		assertEquals(TigerTeamMdnsService.LOOPBACK_PRIORITY, TigerTeamMdnsService
 				.classifyLanOrLoopbackIpv4((Inet4Address) InetAddress.getByName("127.0.0.1"), true, false));
 		// Loopback interface and 127/8 address must agree; mismatches (VIP on lo or 127/8 alias on physical NIC) are rejected
 		assertEquals(-1, TigerTeamMdnsService
@@ -1216,12 +1515,12 @@ class TigerTeamMdnsAndFailoverTest {
 				List.of(InetAddress.getByName("203.0.113.42"), InetAddress.getByName("127.0.0.1")), true, false);
 		assertNotNull(loopA);
 		assertEquals("127.0.0.1", loopA.ipv4().getHostAddress());
-		assertEquals(5, loopA.priority());
+		assertEquals(TigerTeamMdnsService.LOOPBACK_PRIORITY, loopA.priority());
 		var loopB = TigerTeamMdnsService.selectBestIpv4ForInterface(
 				List.of(InetAddress.getByName("127.0.0.1"), InetAddress.getByName("203.0.113.42")), true, false);
 		assertNotNull(loopB);
 		assertEquals("127.0.0.1", loopB.ipv4().getHostAddress());
-		assertEquals(5, loopB.priority());
+		assertEquals(TigerTeamMdnsService.LOOPBACK_PRIORITY, loopB.priority());
 
 		// 5. Unified virtual/bridge/container/VPN NIC detection across Windows, Linux, and macOS
 		for (String virt : List.of("docker0", "br-8a3f1c", "veth42ab", "virbr0", "podman0", "cni0", "flannel.1",
@@ -3157,6 +3456,11 @@ class TigerTeamMdnsAndFailoverTest {
 				false, Optional.of(0), null);
 	}
 
+	/** TIGERTEAM_OPERATOR_TLS of the nodes a test starts. */
+	private static volatile String operatorTlsForTest = "auto";
+	/** TIGERTEAM_LAN_BIND of the nodes a test starts. */
+	private static volatile String lanBindForTest;
+
 	private TestClusterNode startLanNode(Path dir, String hub, Optional<Integer> port) throws Exception {
 		return startNode(dir, hub, "local-voter-test", true, 0, 0, true, port, "127.0.0.1");
 	}
@@ -3275,6 +3579,16 @@ class TigerTeamMdnsAndFailoverTest {
 			@Override
 			public Optional<String> lanAdvertiseHost() {
 				return Optional.ofNullable(advertisedHost);
+			}
+
+			@Override
+			public Optional<String> lanBind() {
+				return Optional.ofNullable(lanBindForTest);
+			}
+
+			@Override
+			public String operatorTls() {
+				return operatorTlsForTest;
 			}
 
 			@Override

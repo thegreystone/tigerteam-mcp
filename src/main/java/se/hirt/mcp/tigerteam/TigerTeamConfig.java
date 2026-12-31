@@ -103,6 +103,21 @@ public interface TigerTeamConfig {
 	 */
 	Optional<String> lanAdvertiseHost();
 
+	/**
+	 * Addresses for the TLS listener, as IP literals separated by commas, or {@code 0.0.0.0},
+	 * {@code ::} or {@code *} for every address. Unset binds loopback, RFC 1918, Tailscale
+	 * {@code 100.64.0.0/10} and IPv6 unique local addresses, never a public one.
+	 */
+	Optional<String> lanBind();
+
+	/**
+	 * The TLS listener for phones when {@code TIGERTEAM_AUTH_TOKEN} is unset: {@code auto} starts
+	 * it once an operator has enrolled (TT-12c), {@code on} always, {@code off} never. It serves
+	 * only {@code /api/operator/*}. With a token, the cluster listener serves these routes anyway.
+	 */
+	@WithDefault("auto")
+	String operatorTls();
+
 	/** Enable automatic Hub election, Spoke replication, and automatic failover. */
 	@WithDefault("true")
 	boolean clusterEnabled();

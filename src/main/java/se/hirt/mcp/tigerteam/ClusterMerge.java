@@ -72,9 +72,12 @@ final class ClusterMerge {
 	 * What a store supports. 1: these rounds. 2: it also understands a pending change of the voters
 	 * and reports the version of the rows it holds, see {@link ClusterVoters}. 3: as Hub, it also
 	 * takes over the messages and documents of a history that gave way, see {@link CarryOver}. 4:
-	 * and its tasks, see {@link CarriedTasks}. Any value is enough for a round.
+	 * and its tasks, see {@link CarriedTasks}. 5: it reports its machine key and operator addresses
+	 * in heartbeats, see {@link MachineIdentityKey}. Any value is enough for a round.
 	 */
-	static final int SUPPORT = CarryOver.CARRIES_TASKS;
+	static final int SUPPORT = ClusterMerge.OPERATOR_KEYS;
+	/** See {@link #SUPPORT}. */
+	static final int OPERATOR_KEYS = 5;
 	static final String PATH = "/api/cluster/reconcile";
 	static final String EXCHANGE = "EXCHANGE", PREPARE = "PREPARE", YIELD = "YIELD", GRANT = "GRANT", HINT = "HINT";
 	/**

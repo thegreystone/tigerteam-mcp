@@ -179,8 +179,18 @@ final class ClusterVoters {
 			return new VoterInfo(v.storageInstanceId(), v.nodeId(), v.clusterUrl(),
 					live.contains(v.storageInstanceId()),
 					v.lastContactMs() == null ? null : Instant.ofEpochMilli(v.lastContactMs()).toString(), v.change(),
-					own, !own && !confirms(v));
+					own, !own && !confirms(v), machineKeySha256(v.machinePublicKey()), v.operatorAddresses());
 		}).toList();
+	}
+
+	private static String machineKeySha256(String machinePublicKey) {
+		if (machinePublicKey == null || machinePublicKey.isEmpty())
+			return null;
+		try {
+			return TigerTeamTlsAndAuth.sha256Hex(java.util.Base64.getUrlDecoder().decode(machinePublicKey));
+		} catch (IllegalArgumentException damaged) {
+			return null;
+		}
 	}
 
 	static boolean confirms(ClusterVoter v) {

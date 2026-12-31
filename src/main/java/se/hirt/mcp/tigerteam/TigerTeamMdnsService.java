@@ -955,18 +955,29 @@ public final class TigerTeamMdnsService implements AutoCloseable {
 				|| n.startsWith("utun") || n.startsWith("bridge") || n.startsWith("vmenet");
 	}
 
+	/** The rank of loopback, after every LAN address. */
+	static final int LOOPBACK_PRIORITY = 6;
+
+	/**
+	 * Lower is better: RFC 1918 on a real interface, then link-local on one, then Tailscale
+	 * ({@code 100.64.0.0/10}, on any interface), then RFC 1918 and link-local on virtual interfaces
+	 * such as Hyper-V, WSL or Docker, then loopback.
+	 */
 	static int classifyLanOrLoopbackIpv4(Inet4Address ipv4, boolean isLoopbackInterface, boolean looksVirtual) {
 		if (ipv4 == null || ipv4.isAnyLocalAddress() || ipv4.isMulticastAddress()) {
 			return -1;
 		}
 		if (isLoopbackInterface || ipv4.isLoopbackAddress()) {
-			return (isLoopbackInterface && ipv4.isLoopbackAddress()) ? 5 : -1;
+			return (isLoopbackInterface && ipv4.isLoopbackAddress()) ? LOOPBACK_PRIORITY : -1;
 		}
 		if (ipv4.isSiteLocalAddress()) {
-			return looksVirtual ? 3 : 1;
+			return looksVirtual ? 4 : 1;
+		}
+		if (NetworkAddressFilter.classify(ipv4) == NetworkAddressFilter.Kind.TAILSCALE) {
+			return 3;
 		}
 		if (ipv4.isLinkLocalAddress()) {
-			return looksVirtual ? 4 : 2;
+			return looksVirtual ? 5 : 2;
 		}
 		// Exclude public WAN and non-LAN addresses from mDNS and LAN URL advertisement.
 		return -1;
@@ -1028,7 +1039,7 @@ public final class TigerTeamMdnsService implements AutoCloseable {
 					boolean looksVirtual = isVirtualInterfaceName(nif.getName(), nif.getDisplayName());
 					ClassifiedIpv4 cand = selectBestIpv4ForInterface(Collections.list(nif.getInetAddresses()), false,
 							looksVirtual);
-					if (cand == null || cand.priority() >= 5)
+					if (cand == null || cand.priority() >= LOOPBACK_PRIORITY)
 						continue;
 					var name = nicName(nif, cand.priority());
 					if (best == null || NIC_ORDER.compare(name, bestName) < 0) {
@@ -1067,8 +1078,8 @@ public final class TigerTeamMdnsService implements AutoCloseable {
 				if (chosen == null) {
 					continue;
 				}
-				if (chosen.priority() == 5) {
-					loopback.add(new NicAddress(nif, chosen.ipv4(), 5));
+				if (chosen.priority() == LOOPBACK_PRIORITY) {
+					loopback.add(new NicAddress(nif, chosen.ipv4(), LOOPBACK_PRIORITY));
 				} else if (isEligibleInterface(nif.isUp(), nif.supportsMulticast(), isLoop, includeLoopback,
 						loopbackOnly)) {
 					lanCandidates.add(new NicAddress(nif, chosen.ipv4(), chosen.priority()));

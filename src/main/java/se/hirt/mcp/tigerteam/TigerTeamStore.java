@@ -1957,8 +1957,38 @@ public class TigerTeamStore implements AutoCloseable {
 		}
 	}
 
-	private static void installVoter(Connection conn, ClusterVoter v, String updatedAt) throws SQLException {
+	/** What a voter row knows about its machine, kept across a copy from a Hub before 0.8.0. */
+	record VoterIdentity(String machinePublicKey, List<String> operatorAddresses) {
+	}
+
+	/** The machine fields of every voter row, read before an import deletes the rows. */
+	static Map<String, VoterIdentity> readVoterIdentities(Connection conn) throws SQLException {
+		Map<String, VoterIdentity> out = new HashMap<>();
+		try (PreparedStatement ps = conn.prepareStatement(
+				"SELECT storage_instance_id, machine_public_key, operator_addresses FROM cluster_voters");
+				ResultSet rs = ps.executeQuery()) {
+			while (rs.next()) {
+				String key = rs.getString(2) == null ? "" : rs.getString(2);
+				List<String> addresses = OperatorAddresses.parse(rs.getString(3));
+				if (!key.isEmpty() || !addresses.isEmpty())
+					out.put(rs.getString(1), new VoterIdentity(key, addresses));
+			}
+		}
+		return out;
+	}
+
+	private static void installVoter(Connection conn, ClusterVoter v, String updatedAt, VoterIdentity kept)
+			throws SQLException {
 		upsertClusterVoterInTx(conn, v.storageInstanceId(), v.nodeId(), v.clusterUrl(), updatedAt, v.reconcile());
+		// A Hub before 0.8.0 sends neither field. What this replica knew stays until a Hub that knows the fields sends
+		// others. An empty address list from such a Hub is a real value, an empty key is not: only removing the voter
+		// forgets a key, and the row was just deleted, so the key must come from what the replica knew.
+		String key = v.machinePublicKey() != null && !v.machinePublicKey().isBlank() ? v.machinePublicKey()
+				: kept == null ? v.machinePublicKey() : kept.machinePublicKey();
+		List<String> addresses = v.operatorAddresses() != null ? v.operatorAddresses()
+				: kept == null ? null : kept.operatorAddresses();
+		if (key != null || addresses != null)
+			writeVoterIdentity(conn, v.storageInstanceId(), key, addresses, true);
 		if (v.change() == null && v.lastContactMs() == null)
 			return;
 		try (PreparedStatement ps = conn.prepareStatement(
@@ -2107,6 +2137,102 @@ public class TigerTeamStore implements AutoCloseable {
 		}
 	}
 
+	/**
+	 * Notes a store's machine key and operator addresses on its voter row, if it has one. A known
+	 * key is replaced only when {@code mayRotate}: a sibling on this machine must not be able to
+	 * swap the key that phones trust for another machine.
+	 *
+	 * @return whether the row changed
+	 */
+	private static boolean writeVoterIdentity(
+		Connection conn, String storage, String machinePublicKey, List<String> addresses, boolean mayRotate)
+			throws SQLException {
+		String known;
+		try (PreparedStatement ps = conn
+				.prepareStatement("SELECT machine_public_key FROM cluster_voters WHERE storage_instance_id=?")) {
+			ps.setString(1, storage);
+			try (ResultSet rs = ps.executeQuery()) {
+				if (!rs.next())
+					return false;
+				known = rs.getString(1) == null ? "" : rs.getString(1);
+			}
+		}
+		// An empty key means the sender does not know it. Only removing the voter forgets a key.
+		String key = machinePublicKey == null || machinePublicKey.isBlank() ? known : machinePublicKey.trim();
+		if (!known.isEmpty() && !key.equals(known)) {
+			if (!mayRotate) {
+				LOG.warnf("Ignoring a new machine key for %s that did not come over the cluster's TLS listener",
+						storage);
+				key = known;
+			} else {
+				LOG.warnf("The machine key of %s changed. Phones that pinned the old key must pair again.", storage);
+			}
+		}
+		String text = addresses == null ? null : OperatorAddresses.format(addresses);
+		try (PreparedStatement ps = conn.prepareStatement("""
+				UPDATE cluster_voters SET machine_public_key=?, operator_addresses=COALESCE(?, operator_addresses)
+				WHERE storage_instance_id=?
+				  AND (machine_public_key<>? OR operator_addresses<>COALESCE(?, operator_addresses))
+				""")) {
+			ps.setString(1, key);
+			ps.setString(2, text);
+			ps.setString(3, storage);
+			ps.setString(4, key);
+			ps.setString(5, text);
+			return ps.executeUpdate() > 0;
+		}
+	}
+
+	/** The process of a store whose operator addresses the Hub takes, until its lease ends. */
+	private record EndpointOwner(String node, long expiresMs) {
+	}
+
+	/** Kept by the Hub only, under the writer lock. */
+	private final Map<String, EndpointOwner> operatorEndpointOwners = new HashMap<>();
+
+	/**
+	 * Whether a process may report the operator addresses of its store. Several processes can share
+	 * a store, and only one of them holds the phone port: the others report an empty list, which
+	 * must not erase the addresses of the one that has them. A process that reports addresses owns
+	 * them until its lease ends; then another process may report, also an empty list. A Hub that
+	 * starts knows no owner, so an empty list waits one lease for the owner to report again.
+	 */
+	private boolean mayReportOperatorAddresses(
+		String storage, String node, List<String> addresses, long nowMs, long leaseEndMs) {
+		EndpointOwner owner = operatorEndpointOwners.get(storage);
+		boolean live = owner != null && owner.expiresMs() > nowMs;
+		if (!addresses.isEmpty()) {
+			if (live && !owner.node().isEmpty() && !owner.node().equals(node))
+				return false;
+			operatorEndpointOwners.put(storage, new EndpointOwner(node, leaseEndMs));
+			return true;
+		}
+		if (owner == null) {
+			// "" owns nothing: it only holds back empty lists for one lease.
+			operatorEndpointOwners.put(storage, new EndpointOwner("", leaseEndMs));
+			return false;
+		}
+		if (live && !owner.node().equals(node))
+			return false;
+		// The owner gave the port up, or its lease ended: the list is empty now, until someone has the port.
+		operatorEndpointOwners.put(storage, new EndpointOwner("", nowMs));
+		return true;
+	}
+
+	/** The machine key the cluster knows for a store, or an empty string. */
+	String machinePublicKey(String storage) {
+		try (Connection conn = openConnection();
+				PreparedStatement ps = conn.prepareStatement(
+						"SELECT machine_public_key FROM cluster_voters WHERE storage_instance_id=?")) {
+			ps.setString(1, storage);
+			try (ResultSet rs = ps.executeQuery()) {
+				return rs.next() && rs.getString(1) != null ? rs.getString(1) : "";
+			}
+		} catch (SQLException e) {
+			throw new IllegalStateException("Cannot read the machine key of " + storage, e);
+		}
+	}
+
 	public List<ClusterVoter> listClusterVoters() {
 		try (Connection conn = openConnection()) {
 			return readVoters(conn);
@@ -2117,11 +2243,14 @@ public class TigerTeamStore implements AutoCloseable {
 
 	static List<ClusterVoter> readVoters(Connection conn) throws SQLException {
 		List<ClusterVoter> out = new ArrayList<>();
-		try (PreparedStatement ps = conn.prepareStatement("""
-				SELECT storage_instance_id, node_id, cluster_url, updated_at, reconcile, pending_change, last_contact_ms
-				FROM cluster_voters
-				ORDER BY storage_instance_id ASC
-				"""); ResultSet rs = ps.executeQuery()) {
+		try (PreparedStatement ps = conn.prepareStatement(
+				"""
+						SELECT storage_instance_id, node_id, cluster_url, updated_at, reconcile, pending_change, last_contact_ms,
+						       machine_public_key, operator_addresses
+						FROM cluster_voters
+						ORDER BY storage_instance_id ASC
+						""");
+				ResultSet rs = ps.executeQuery()) {
 			while (rs.next()) {
 				int reconcile = rs.getInt(5);
 				// Ask before the next column is read. An older version has no value here.
@@ -2129,7 +2258,8 @@ public class TigerTeamStore implements AutoCloseable {
 				long contact = rs.getLong(7);
 				boolean unknown = rs.wasNull();
 				out.add(new ClusterVoter(rs.getString(1), rs.getString(2), rs.getString(3), rs.getString(4),
-						older ? null : reconcile, rs.getString(6), unknown ? null : contact));
+						older ? null : reconcile, rs.getString(6), unknown ? null : contact,
+						rs.getString(8) == null ? "" : rs.getString(8), OperatorAddresses.parse(rs.getString(9))));
 			}
 			return out;
 		}
@@ -2430,7 +2560,9 @@ public class TigerTeamStore implements AutoCloseable {
 			Map.entry("processed_requests", EVERY_CHANGE), Map.entry(ReservedMembers.TABLE, EVERY_CHANGE),
 			Map.entry(ClusterHistory.TABLE, EVERY_CHANGE),
 			Map.entry("cluster_meta", List.of("UPDATE OF task_digest", "UPDATE OF quiet_progress")),
-			Map.entry("cluster_voters", List.of("UPDATE OF pending_change", "UPDATE OF last_contact_ms")),
+			Map.entry("cluster_voters",
+					List.of("UPDATE OF pending_change", "UPDATE OF last_contact_ms", "UPDATE OF machine_public_key",
+							"UPDATE OF operator_addresses")),
 			Map.entry(ApprovalStore.REQUESTS, EVERY_CHANGE), Map.entry(ApprovalStore.POLICY, EVERY_CHANGE),
 			Map.entry(ApprovalStore.EXACT, EVERY_CHANGE), Map.entry(CarriedItems.TABLE, EVERY_CHANGE));
 
@@ -2466,7 +2598,9 @@ public class TigerTeamStore implements AutoCloseable {
 				|| !hasColumn(st.getConnection(), "channel_events", "housekeeping")
 				|| !hasColumn(st.getConnection(), "cluster_voters", "reconcile")
 				|| !hasColumn(st.getConnection(), "cluster_voters", "pending_change")
-				|| !hasColumn(st.getConnection(), "cluster_voters", "last_contact_ms"))
+				|| !hasColumn(st.getConnection(), "cluster_voters", "last_contact_ms")
+				|| !hasColumn(st.getConnection(), "cluster_voters", "machine_public_key")
+				|| !hasColumn(st.getConnection(), "cluster_voters", "operator_addresses"))
 			return false;
 		for (var entry : STALE_OPERATIONS.entrySet())
 			for (String op : entry.getValue())
@@ -2655,6 +2789,8 @@ public class TigerTeamStore implements AutoCloseable {
 				ensureColumn(conn, "cluster_voters", "reconcile", "INTEGER");
 				ensureColumn(conn, "cluster_voters", "pending_change", "TEXT");
 				ensureColumn(conn, "cluster_voters", "last_contact_ms", "INTEGER");
+				ensureColumn(conn, "cluster_voters", "machine_public_key", "TEXT NOT NULL DEFAULT ''");
+				ensureColumn(conn, "cluster_voters", "operator_addresses", "TEXT NOT NULL DEFAULT ''");
 				st.execute(
 						"CREATE TRIGGER IF NOT EXISTS voter_generation_CHANGE AFTER UPDATE OF pending_change ON cluster_voters"
 								+ " WHEN OLD.pending_change IS NOT NEW.pending_change"
@@ -7561,6 +7697,16 @@ public class TigerTeamStore implements AutoCloseable {
 	}
 
 	public void recordNodeHeartbeat(NodeHeartbeatRequest req, long nowMs, long leaseDurationMs) {
+		recordNodeHeartbeat(req, nowMs, leaseDurationMs, false);
+	}
+
+	/**
+	 * @param keyRotationAllowed
+	 *            whether the heartbeat came over the cluster's own TLS listener, which needs
+	 *            {@code TIGERTEAM_AUTH_TOKEN}. Only then may it replace a machine key that is known
+	 *            already.
+	 */
+	void recordNodeHeartbeat(NodeHeartbeatRequest req, long nowMs, long leaseDurationMs, boolean keyRotationAllowed) {
 		if (req == null || req.nodeId() == null || req.nodeId().isBlank()) {
 			return;
 		}
@@ -7607,6 +7753,16 @@ public class TigerTeamStore implements AutoCloseable {
 										req.reconcile());
 							}
 						}
+						// Only this process speaks for the key of its own store. The phone port can be held by any process
+						// of a store, so its addresses come from whichever process holds it.
+						boolean local = own && mode == ClusterMode.HUB && nodeId.equals(localActivityNode);
+						String key = !own || local ? req.machinePublicKey() : null;
+						List<String> addresses = req.operatorAddresses() != null && mayReportOperatorAddresses(
+								voterStorageId, nodeId, req.operatorAddresses(), nowMs, expiresAt)
+										? req.operatorAddresses() : null;
+						if (key != null || addresses != null)
+							changed |= writeVoterIdentity(conn, voterStorageId, key, addresses,
+									keyRotationAllowed || local);
 					}
 
 					try (PreparedStatement ps = conn.prepareStatement(
@@ -8638,6 +8794,7 @@ public class TigerTeamStore implements AutoCloseable {
 					if (!adoptingExistingClusterIntoEmptyStore)
 						recordReset(conn, local, snapshot, ordered, backup.isolatedRows);
 					var previousMirrors = mirrorHashes(conn);
+					Map<String, VoterIdentity> keptIdentities = Map.of();
 					try (Statement st = conn.createStatement()) {
 						st.execute("DELETE FROM channel_locks");
 						st.execute("DELETE FROM channel_events");
@@ -8649,6 +8806,9 @@ public class TigerTeamStore implements AutoCloseable {
 						st.execute("DELETE FROM processed_requests");
 						if (adoptingExistingClusterIntoEmptyStore
 								|| (snapshot.voters() != null && !snapshot.voters().isEmpty())) {
+							// Only a copy of the same cluster may keep them: an adopted cluster brings its own.
+							if (!adoptingExistingClusterIntoEmptyStore)
+								keptIdentities = readVoterIdentities(conn);
 							st.execute("DELETE FROM cluster_voters");
 						}
 						if (adoptingExistingClusterIntoEmptyStore) {
@@ -8660,7 +8820,7 @@ public class TigerTeamStore implements AutoCloseable {
 					installMembers(conn, snapshot, false);
 					installDocuments(conn, snapshot);
 					installEvents(conn, ordered, false);
-					installSmallTables(conn, snapshot);
+					installSmallTables(conn, snapshot, keptIdentities);
 					ApprovalStore.install(conn, snapshot.approvalRows());
 					CarriedItems.install(conn, snapshot.carriedItems());
 
@@ -8803,11 +8963,13 @@ public class TigerTeamStore implements AutoCloseable {
 				}
 				ReplicaDelta.clearDocuments(conn, changes);
 				installDocuments(conn, rows);
+				// The delta comes from the same cluster, checked above.
+				var keptIdentities = readVoterIdentities(conn);
 				try (var st = conn.createStatement()) {
 					st.executeUpdate("DELETE FROM processed_requests");
 					st.executeUpdate("DELETE FROM cluster_voters");
 				}
-				installSmallTables(conn, rows);
+				installSmallTables(conn, rows, keptIdentities);
 				if (!ApprovalStore.install(conn, delta.approvalRows()))
 					return Outcome.FULL;
 				CarriedItems.install(conn, delta.carriedItems());
@@ -9097,7 +9259,8 @@ public class TigerTeamStore implements AutoCloseable {
 		}
 	}
 
-	private void installSmallTables(Connection conn, ClusterSnapshot snapshot) throws SQLException {
+	private void installSmallTables(Connection conn, ClusterSnapshot snapshot, Map<String, VoterIdentity> kept)
+			throws SQLException {
 		String importNowIso = Instant.now().toString();
 		importLocksInTx(conn, snapshot);
 		ReservedMembers.replace(conn, snapshot.reservedMembers());
@@ -9105,7 +9268,8 @@ public class TigerTeamStore implements AutoCloseable {
 		if (snapshot.voters() != null) {
 			for (ClusterVoter v : snapshot.voters()) {
 				if (v != null && v.storageInstanceId() != null && !v.storageInstanceId().isBlank()) {
-					installVoter(conn, v, v.updatedAt() != null ? v.updatedAt() : importNowIso);
+					installVoter(conn, v, v.updatedAt() != null ? v.updatedAt() : importNowIso,
+							kept.get(v.storageInstanceId()));
 				}
 			}
 		}

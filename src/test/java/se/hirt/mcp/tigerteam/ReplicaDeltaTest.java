@@ -324,6 +324,74 @@ class ReplicaDeltaTest {
 		}
 	}
 
+	/** What a Hub before 0.8.0 sends: voters without the two machine fields. */
+	private static void stripMachineFields(ObjectNode wire) {
+		for (var voter : wire.withArray("voters"))
+			((ObjectNode) voter).remove(List.of("machinePublicKey", "operatorAddresses"));
+	}
+
+	private static void noteIdentity(TigerTeamStore store, String storage, String key, String addresses)
+			throws Exception {
+		try (var db = store.openConnection();
+				var ps = db.prepareStatement(
+						"UPDATE cluster_voters SET machine_public_key=?, operator_addresses=? WHERE storage_instance_id=?")) {
+			ps.setString(1, key);
+			ps.setString(2, addresses);
+			ps.setString(3, storage);
+			assertEquals(1, ps.executeUpdate());
+		}
+	}
+
+	@Test
+	void machineFieldsSurviveCopiesFromAnOlderHub(
+		@TempDir
+		Path dir) throws Exception {
+		try (var hub = open(dir.resolve("hub")); var spoke = open(dir.resolve("spoke"))) {
+			hub.upsertClusterVoter("phone-mac", "mac", "https://192.168.1.7:18089");
+			seed(hub, spoke);
+			String id = hub.storageInstanceId(), key = MachineIdentityKey.generate().publicKeyBase64Url();
+			// The replica learns the fields from a Hub that knows them.
+			noteIdentity(hub, id, key, "192.168.1.1:18089");
+			noteIdentity(hub, "phone-mac", "", "192.168.1.7:18089,100.100.1.7:18089");
+			write(hub, "doc.md", "known");
+			assertTrue(spoke.importClusterSnapshot(hub.exportClusterSnapshot("hub", 5)));
+			assertEquals(key, spoke.machinePublicKey(id));
+
+			// A delta from an older Hub deletes and reinstalls the voters, and must keep what it does not send.
+			var request = ReplicaDelta.Request.from(spoke.replicaHead(), true);
+			write(hub, "doc.md", "delta");
+			ObjectNode wire = hub.mapper.valueToTree(delta(hub, request));
+			stripMachineFields(wire);
+			assertEquals(Outcome.APPLIED, spoke.importDelta(hub.mapper.treeToValue(wire, ClusterDelta.class), request));
+			assertEquals(key, spoke.machinePublicKey(id));
+			assertEquals(List.of("192.168.1.7:18089", "100.100.1.7:18089"), addresses(spoke, "phone-mac"));
+
+			// So must a full copy.
+			write(hub, "doc.md", "full");
+			ObjectNode full = hub.mapper.valueToTree(hub.exportClusterSnapshot("hub", 5));
+			stripMachineFields(full);
+			assertTrue(spoke.importClusterSnapshot(hub.mapper.treeToValue(full, TigerTeamModel.ClusterSnapshot.class)));
+			assertEquals(key, spoke.machinePublicKey(id));
+			assertEquals(List.of("192.168.1.1:18089"), addresses(spoke, id));
+
+			// A Hub that knows the fields sends them, also when they are empty, and a removed voter stays removed.
+			try (var db = hub.openConnection(); var st = db.createStatement()) {
+				assertTrue(st.executeUpdate("DELETE FROM cluster_voters WHERE storage_instance_id='phone-mac'") > 0);
+			}
+			noteIdentity(hub, id, "", "");
+			write(hub, "doc.md", "current");
+			assertTrue(spoke.importClusterSnapshot(hub.exportClusterSnapshot("hub", 5)));
+			assertEquals(key, spoke.machinePublicKey(id), "a key the Hub does not know is not taken away");
+			assertEquals(List.of(), addresses(spoke, id), "an empty list from a current Hub is a real value");
+			assertTrue(spoke.listClusterVoters().stream().noneMatch(v -> v.storageInstanceId().equals("phone-mac")));
+		}
+	}
+
+	private static List<String> addresses(TigerTeamStore store, String storage) {
+		return store.listClusterVoters().stream().filter(v -> v.storageInstanceId().equals(storage)).findFirst()
+				.orElseThrow().operatorAddresses();
+	}
+
 	@Test
 	void transportFallbackCountsOnlyConsecutiveFailuresInOneTerm() {
 		var circuit = new ReplicaDelta.Fallback();

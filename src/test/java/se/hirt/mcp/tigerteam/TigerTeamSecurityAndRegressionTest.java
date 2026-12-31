@@ -1679,6 +1679,16 @@ class TigerTeamSecurityAndRegressionTest {
 			}
 
 			@Override
+			public Optional<String> lanBind() {
+				return Optional.empty();
+			}
+
+			@Override
+			public String operatorTls() {
+				return "auto";
+			}
+
+			@Override
 			public int aloneWaitSeconds() {
 				return 0;
 			}

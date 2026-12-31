@@ -53,6 +53,10 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.AclEntry;
+import java.nio.file.attribute.AclEntryPermission;
+import java.nio.file.attribute.AclEntryType;
+import java.nio.file.attribute.AclFileAttributeView;
 import java.nio.file.attribute.PosixFilePermission;
 import java.security.GeneralSecurityException;
 import java.security.KeyPair;
@@ -75,6 +79,8 @@ import java.util.HexFormat;
 import java.util.Iterator;
 import java.util.Locale;
 import java.util.Map;
+import java.util.EnumSet;
+import java.util.List;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -424,7 +430,7 @@ public final class TigerTeamTlsAndAuth {
 		}
 	}
 
-	private static FileLock acquireCrossProcessLockWithRetry(FileChannel channel) throws IOException {
+	static FileLock acquireCrossProcessLockWithRetry(FileChannel channel) throws IOException {
 		for (int i = 0; i < 60; i++) {
 			try {
 				FileLock lock = channel.tryLock();
@@ -443,12 +449,33 @@ public final class TigerTeamTlsAndAuth {
 		throw new IOException("Timed out acquiring local-cluster.key lock");
 	}
 
-	private static void restrictToOwnerOnly(Path file) {
+	/**
+	 * Lets only the file's owner read and write it: mode 0600 on POSIX, one ACL entry for the owner
+	 * on Windows (NTFS). Best effort, as some file systems support neither.
+	 *
+	 * @return whether the file is owner-only now
+	 */
+	static boolean restrictToOwnerOnly(Path file) {
 		try {
-			Files.setPosixFilePermissions(file,
-					Set.of(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE));
-		} catch (UnsupportedOperationException | IOException ignored) {
+			Set<String> views = file.getFileSystem().supportedFileAttributeViews();
+			if (views.contains("posix")) {
+				Files.setPosixFilePermissions(file,
+						Set.of(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE));
+				return true;
+			}
+			if (views.contains("acl")) {
+				AclFileAttributeView acl = Files.getFileAttributeView(file, AclFileAttributeView.class);
+				if (acl == null)
+					return false;
+				// Replacing the list also drops the entries the file inherited from its folder.
+				acl.setAcl(List.of(AclEntry.newBuilder().setType(AclEntryType.ALLOW).setPrincipal(acl.getOwner())
+						.setPermissions(EnumSet.allOf(AclEntryPermission.class)).build()));
+				return true;
+			}
+		} catch (UnsupportedOperationException | IOException | SecurityException e) {
+			// Reported by the caller, which knows what the file holds.
 		}
+		return false;
 	}
 
 	public static SSLContext createServerSslContext(SelfSignedTlsIdentity identity) {

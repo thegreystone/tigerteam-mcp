@@ -123,6 +123,7 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -473,11 +474,14 @@ public class TigerTeamClusterService {
 	private ScheduledExecutorService clusterScheduler;
 	private volatile TigerTeamMdnsService mdnsService;
 	private volatile SelfSignedTlsIdentity tlsIdentity;
-	private volatile io.vertx.core.http.HttpServer lanTlsServer;
+	private volatile LanListener lanTlsServer;
 	static final int DEFAULT_LAN_PORT = 18089;
-	// Vert.x can share a bound port between servers in one JVM. Each cluster identity must own its listener.
+	// Vert.x can share a bound port between servers in one JVM. Each cluster identity must own its listener,
+	// so the port is reserved once, for the anchor socket, and its other sockets do not reserve it again.
 	private static final Set<Integer> BOUND_LAN_PORTS = ConcurrentHashMap.newKeySet();
-	private volatile io.vertx.core.http.HttpServer retiringLanServer;
+	private volatile LanListener retiringLanServer;
+	private volatile MachineIdentityKey machineKey;
+	private final OperatorRateLimit operatorHelloLimit = new OperatorRateLimit(60, 20);
 
 	private record LanEndpoint(int port, String url) {
 	}
@@ -550,6 +554,164 @@ public class TigerTeamClusterService {
 				&& java.util.Arrays.stream(encoding.split(",")).anyMatch(x -> x.trim().equalsIgnoreCase("gzip"));
 	}
 
+	/**
+	 * Loads this machine's identity key. A missing file is created only while the cluster does not
+	 * know a key for this data directory yet: otherwise a copy of the database could be given a new
+	 * identity without anyone noticing.
+	 */
+	private MachineIdentityKey loadMachineKey() {
+		String known;
+		try {
+			known = store.machinePublicKey(store.storageInstanceId());
+		} catch (IllegalStateException unreadable) {
+			// Without the voters it is unknown whether the cluster knows a key, so an existing file is used and
+			// none is created. The node then has no key until the next heartbeat can read the voters.
+			if (!Files.exists(store.dataDirPath().resolve(MachineIdentityKey.FILE_NAME))) {
+				LOG.warnf("Cannot read the voters, so this node has no machine key yet: %s", unreadable.getMessage());
+				return null;
+			}
+			known = "";
+		}
+		MachineIdentityKey key = MachineIdentityKey.loadOrCreate(store.dataDirPath(), known.isEmpty());
+		if (!known.isEmpty() && !known.equals(key.publicKeyBase64Url()))
+			LOG.warnf(
+					"%s holds a different key than the cluster knows for this machine (%s...). Peers that pinned "
+							+ "the old key will not trust this machine until it is paired again.",
+					MachineIdentityKey.FILE_NAME, known.substring(0, Math.min(12, known.length())));
+		return key;
+	}
+
+	MachineIdentityKey machineKey() {
+		return machineKey;
+	}
+
+	private String machineKeyForHeartbeat() {
+		MachineIdentityKey key = machineKey;
+		if (key == null) {
+			try {
+				key = machineKey = loadMachineKey();
+			} catch (IllegalStateException damaged) {
+				// Startup already reported the problem. The heartbeat goes out without a key.
+				return null;
+			}
+		}
+		return key == null ? null : key.publicKeyBase64Url();
+	}
+
+	/**
+	 * Where a phone can reach the operator routes of this machine: only addresses the listener
+	 * really has, on the port the user expects, and never one behind a virtual adapter that the
+	 * phone cannot reach. Empty while the listener runs on a fallback port.
+	 */
+	List<String> operatorAddresses() {
+		LanListener listener = lanTlsServer;
+		if (listener == null || listener.wildcard)
+			return List.of();
+		int port = listener.actualPort();
+		if (port != config.lanPort().filter(p -> p > 0).orElse(DEFAULT_LAN_PORT))
+			return List.of();
+		return OperatorAddresses.select(listener.secondaries.keySet(), port, OperatorAddresses::virtualInterface);
+	}
+
+	/** The fields that prove this machine's key holds the TLS certificate the client sees. */
+	private Map<String, Object> machineHello(String clusterId, String nonce, boolean tlsServer) {
+		Map<String, Object> out = new LinkedHashMap<>();
+		MachineIdentityKey key = machineKey;
+		out.put("clusterId", clusterId);
+		if (key == null)
+			return out;
+		SelfSignedTlsIdentity tls = tlsServer ? tlsIdentity : null;
+		if (tls != null)
+			out.put("certSha256", tls.certSha256Hex());
+		out.put("machinePublicKey", key.publicKeyBase64Url());
+		out.put("machineKeySha256", key.sha256Hex());
+		if (tls != null)
+			out.put("machineProof", key.helloProof(clusterId, nonce, tls.certSha256Hex()));
+		return out;
+	}
+
+	/** Addresses the user named, which may call the operator routes even when they are public. */
+	private List<InetAddress> namedOperatorSources() {
+		List<InetAddress> named = new ArrayList<>();
+		// What the advertise host resolved to on this machine at the last bind: no DNS on the request path.
+		InetAddress advertised = NetworkAddressFilter.parseLiteral(advertisedLocal);
+		if (advertised != null)
+			named.add(advertised);
+		for (String part : config.lanBind().orElse("").split(",")) {
+			InetAddress a = NetworkAddressFilter.parseLiteral(part);
+			if (a != null && !a.isAnyLocalAddress())
+				named.add(a);
+		}
+		return named;
+	}
+
+	/**
+	 * {@code GET /api/operator/hello}: unauthenticated, so a phone or browser can check which
+	 * machine it reached before it trusts the certificate.
+	 */
+	private void operatorHello(RoutingContext ctx, boolean tlsServer) {
+		SocketAddress remote = ctx.request().remoteAddress();
+		String peer = remote == null ? null : remote.hostAddress();
+		if (tlsServer ? !NetworkAddressFilter.isAllowedOperatorSource(peer, namedOperatorSources())
+				: !isDirectLoopbackRequest(ctx)) {
+			writeJson(ctx, 403, Map.of("ok", false, "error", "Operator routes are not served to this address"));
+			return;
+		}
+		if (!tlsServer) {
+			// A web page on another site must not reach this through a DNS name that points to 127.0.0.1.
+			// The authority is the Host header in HTTP/1.1 and :authority in HTTP/2.
+			var authority = ctx.request().authority();
+			if (authority == null || !TigerTeamTlsAndAuth.isLoopbackHost(authority.host())) {
+				writeJson(ctx, 403, Map.of("ok", false, "error", "Non-loopback Host header rejected"));
+				return;
+			}
+		}
+		if (!operatorHelloLimit.tryAcquire(peer, System.nanoTime())) {
+			ctx.response().putHeader("Retry-After", "1");
+			writeJson(ctx, 429, Map.of("ok", false, "error", "Too many requests"));
+			return;
+		}
+		String query = ctx.request().getParam("nonce");
+		String header = ctx.request().getHeader(TigerTeamTlsAndAuth.HEADER_HELLO_NONCE);
+		if (query != null && header != null && !query.equals(header)) {
+			writeJson(ctx, 400, Map.of("ok", false, "error", "nonce and X-TigerTeam-Nonce differ"));
+			return;
+		}
+		String nonce = query != null ? query : header;
+		if (nonce == null || !MachineIdentityKey.NONCE.matcher(nonce).matches()) {
+			writeJson(ctx, 400,
+					Map.of("ok", false, "error", "nonce must be 16 to 128 characters of A-Z a-z 0-9 . _ -"));
+			return;
+		}
+		ctx.vertx().executeBlocking(() -> {
+			String clusterId = adoptedClusterId();
+			// A blank ID is a failed read. Over TLS the reply is only worth something with its proof.
+			if (clusterId == null || clusterId.isBlank() || (tlsServer && (machineKey == null || tlsIdentity == null)))
+				return null;
+			Map<String, Object> out = new LinkedHashMap<>();
+			out.put("ok", true);
+			out.put("protocolVersion", localProtocolVersion);
+			out.put("serverVersion", localServerVersion());
+			out.put("storageInstanceId", store.storageInstanceId());
+			out.put("nodeId", nodeId);
+			out.put("mode", mode.name());
+			out.put("tls", tlsServer);
+			out.putAll(machineHello(clusterId, nonce, tlsServer));
+			// TT-12c fills these in when an operator enrolls.
+			out.put("operatorEnrolled", false);
+			out.put("rootKeySha256", "");
+			return out;
+		}, false).onSuccess(out -> {
+			if (out == null) {
+				ctx.response().putHeader("Retry-After", "5");
+				writeJson(ctx, 503,
+						Map.of("ok", false, "error", "This node is not ready: no cluster or no machine key yet"));
+			} else {
+				writeJson(ctx, 200, out);
+			}
+		}).onFailure(err -> writeError(ctx, err));
+	}
+
 	private void mountClusterRoutes(Router router, boolean tlsServer) {
 		BodyHandler bodyHandler = BodyHandler.create().setBodyLimit(16L * 1024L * 1024L);
 
@@ -565,10 +727,23 @@ public class TigerTeamClusterService {
 				String proof = TigerTeamTlsAndAuth.computeHelloServerProof(secretOpt.get(), binding, clientNonce);
 				ctx.response().putHeader(TigerTeamTlsAndAuth.HEADER_SERVER_PROOF, proof);
 			}
-			writeJson(ctx, 200, Map.of("ok", true, "protocol", "tigerteam-" + localProtocolVersion, "protocolVersion",
-					localProtocolVersion, "minProtocolVersion", localMinProtocolVersion, "tls", tlsServer));
+			Map<String, Object> reply = new LinkedHashMap<>(
+					Map.of("ok", true, "protocol", "tigerteam-" + localProtocolVersion, "protocolVersion",
+							localProtocolVersion, "minProtocolVersion", localMinProtocolVersion, "tls", tlsServer));
+			if (!tlsServer || clientNonce == null || !MachineIdentityKey.NONCE.matcher(clientNonce).matches()) {
+				writeJson(ctx, 200, reply);
+				return;
+			}
+			ctx.vertx().executeBlocking(() -> {
+				String clusterId = adoptedClusterId();
+				// Without an ID or a key, an older peer still gets the fields it reads.
+				if (clusterId != null && !clusterId.isBlank() && machineKey != null)
+					reply.putAll(machineHello(clusterId, clientNonce, true));
+				return reply;
+			}, false).onSuccess(r -> writeJson(ctx, 200, r)).onFailure(err -> writeError(ctx, err));
 		};
 		router.get("/api/cluster/hello").handler(hello);
+		router.get("/api/operator/hello").handler(ctx -> operatorHello(ctx, tlsServer));
 		router.get("/probe/:id/api/cluster/hello").handler(hello);
 		router.get("/probe/:id/api/cluster/health").handler(ctx -> {
 			// The legacy client signs the API path relative to the supplied base.
@@ -729,7 +904,7 @@ public class TigerTeamClusterService {
 					throw new IllegalStateException(
 							"Heartbeat epoch " + hb.epoch() + " exceeds Hub epoch " + this.epoch);
 				}
-				store.recordNodeHeartbeat(hb, System.currentTimeMillis(), store.defaultLeaseDurationMs());
+				store.recordNodeHeartbeat(hb, System.currentTimeMillis(), store.defaultLeaseDurationMs(), tlsServer);
 				return Map.of("ok", true, "hubNodeId", nodeId, "epoch", epoch);
 			}, false).onSuccess(res -> writeJson(ctx, 200, res)).onFailure(err -> writeError(ctx, err));
 		});
@@ -815,6 +990,7 @@ public class TigerTeamClusterService {
 		probes();
 		heartbeats();
 		this.localClusterKey = TigerTeamTlsAndAuth.loadOrCreateLocalClusterKey(store.dataDirPath());
+		this.machineKey = loadMachineKey();
 		this.epoch = Math.max(1L, store.currentPersistedEpoch());
 		this.helloHttpClient = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1)
 				.sslContext(TigerTeamTlsAndAuth.createClusterClientSslContext()).connectTimeout(Duration.ofSeconds(3))
@@ -868,6 +1044,9 @@ public class TigerTeamClusterService {
 
 		if (isLanModeEnabled()) {
 			startLanTlsServer();
+		} else if (operatorTlsMode() == OperatorTls.ON) {
+			operatorOnly = true;
+			startOperatorTlsServer();
 		}
 
 		ensureBootstrappedIfPortReady();
@@ -982,6 +1161,9 @@ public class TigerTeamClusterService {
 				bootstrapped.set(true);
 				sendOrRecordHeartbeat();
 				scheduleSafeFixedDelay("heartbeat", this::sendOrRecordHeartbeat, hbSec, hbSec);
+				// The phone listener still waits for a busy port and follows interfaces that come and go.
+				if (operatorOnly)
+					scheduleSafeFixedDelay("network", () -> background(this::followNetworkChange), 5, 5);
 				return;
 			}
 
@@ -1049,6 +1231,95 @@ public class TigerTeamClusterService {
 		}, initialDelaySec, delaySec, TimeUnit.SECONDS);
 	}
 
+	enum OperatorTls {
+		AUTO, ON, OFF
+	}
+
+	OperatorTls operatorTlsMode() {
+		String value = config.operatorTls() == null ? "" : config.operatorTls().trim();
+		if (value.isEmpty())
+			return OperatorTls.AUTO;
+		for (OperatorTls m : OperatorTls.values()) {
+			if (m.name().equalsIgnoreCase(value))
+				return m;
+		}
+		throw new IllegalArgumentException("TIGERTEAM_OPERATOR_TLS must be auto, on or off, not " + value);
+	}
+
+	/**
+	 * True when the TLS listener serves only the operator routes, because there is no cluster
+	 * token.
+	 */
+	private volatile boolean operatorOnly;
+
+	/**
+	 * The listener for phones without a cluster. It never moves to another port: a phone finds the
+	 * machine at the port it knows, so while another process holds it this one waits.
+	 */
+	private void startOperatorTlsServer() {
+		synchronized (electionLock) {
+			if (shuttingDown.get() || lanTlsServer != null)
+				return;
+			try {
+				if (tlsIdentity == null)
+					tlsIdentity = TigerTeamTlsAndAuth.generateSelfSignedIdentity(nodeId);
+				int port = config.lanPort().orElse(DEFAULT_LAN_PORT);
+				if (port < 0 || port > 65535)
+					throw new IllegalArgumentException("Invalid LAN port " + port);
+				lanTlsServer = bindLan(port);
+				LOG.infof("Operator TLS listener active on %s, port %d", lanTlsServer.describe(),
+						lanTlsServer.actualPort());
+			} catch (Exception e) {
+				if (!isBindConflict(e))
+					throw new IllegalStateException("Failed to start the operator TLS listener", e);
+				if (!operatorPortBusyLogged) {
+					operatorPortBusyLogged = true;
+					LOG.infof("Port %d is busy. The operator TLS listener starts when it is free.",
+							config.lanPort().orElse(DEFAULT_LAN_PORT));
+				}
+			}
+		}
+	}
+
+	private volatile boolean operatorPortBusyLogged;
+
+	/**
+	 * The address {@code TIGERTEAM_LAN_ADVERTISE_HOST} gave at the last bind or refresh: the
+	 * literal itself, the address a host name resolved to on this machine, or an empty string. The
+	 * bind plan, the public warning and the named operator sources all use this one value.
+	 */
+	private volatile String advertisedLocal = "";
+	/** The public address last warned about, so a refresh warns only when it changes. */
+	private volatile String publicAdvertiseWarned = "";
+
+	/**
+	 * Resolves {@code TIGERTEAM_LAN_ADVERTISE_HOST} again, and warns when it now selects a public
+	 * address.
+	 */
+	String refreshAdvertisedAddress(List<InetAddress> local) {
+		String address = advertisedAddress(local);
+		advertisedLocal = address;
+		InetAddress a = NetworkAddressFilter.parseLiteral(address);
+		if (a == null || NetworkAddressFilter.classify(a) != NetworkAddressFilter.Kind.PUBLIC) {
+			publicAdvertiseWarned = "";
+		} else if (!address.equals(publicAdvertiseWarned)) {
+			publicAdvertiseWarned = address;
+			LOG.warnf("TIGERTEAM_LAN_ADVERTISE_HOST %s gives the public address %s. The TLS listener is bound there "
+					+ "and answers anyone who can reach it.", config.lanAdvertiseHost().orElse(""), address);
+		}
+		return address;
+	}
+
+	/** For tests: the public address that was warned about, or an empty string. */
+	String publicAdvertiseWarning() {
+		return publicAdvertiseWarned;
+	}
+
+	/** For tests: the named sources the operator routes accept. */
+	List<InetAddress> namedOperatorSourcesForTest() {
+		return namedOperatorSources();
+	}
+
 	private void startLanTlsServer() {
 		try {
 			tlsIdentity = TigerTeamTlsAndAuth.generateSelfSignedIdentity(nodeId);
@@ -1065,8 +1336,8 @@ public class TigerTeamClusterService {
 				lanTlsServer = bindLan(0);
 			}
 			detectLocalAddresses();
-			LOG.infof("Encrypted TLS 1.3 LAN cluster listener active on 0.0.0.0:%d (cert SHA-256=%s...)", lan.port(),
-					tlsIdentity.certSha256Hex().substring(0, 16));
+			LOG.infof("Encrypted TLS 1.3 LAN cluster listener active on %s, port %d (cert SHA-256=%s...)",
+					lanTlsServer.describe(), lan.port(), tlsIdentity.certSha256Hex().substring(0, 16));
 		} catch (Exception e) {
 			throw new IllegalStateException("Failed to start TLS 1.3 LAN cluster listener", e);
 		}
@@ -1081,41 +1352,233 @@ public class TigerTeamClusterService {
 		return false;
 	}
 
-	private io.vertx.core.http.HttpServer bindLan(int port) throws Exception {
+	/**
+	 * The TLS listener of this process. It never listens on a public address unless the user asks
+	 * for that: {@code 127.0.0.1} is bound first and decides whether this process owns the port,
+	 * the allowed local addresses follow on the same port, each on its own socket.
+	 */
+	final class LanListener {
+		final io.vertx.core.http.HttpServer anchor;
+		final boolean wildcard;
+		final Map<InetAddress, io.vertx.core.http.HttpServer> secondaries = new ConcurrentHashMap<>();
+		private final Set<InetAddress> failed = ConcurrentHashMap.newKeySet();
+
+		LanListener(io.vertx.core.http.HttpServer anchor, boolean wildcard) {
+			this.anchor = anchor;
+			this.wildcard = wildcard;
+		}
+
+		int actualPort() {
+			return anchor.actualPort();
+		}
+
+		/** Binds what the plan names and is not bound yet, and closes what it no longer names. */
+		synchronized void follow(NetworkAddressFilter.BindPlan plan) {
+			if (wildcard)
+				return;
+			for (var it = secondaries.entrySet().iterator(); it.hasNext();) {
+				var e = it.next();
+				if (!plan.secondaries().contains(e.getKey())) {
+					it.remove();
+					closeQuietly(e.getValue());
+					LOG.infof("LAN listener on %s closed: the address is gone", e.getKey().getHostAddress());
+				}
+			}
+			failed.retainAll(plan.secondaries());
+			for (InetAddress a : plan.secondaries()) {
+				if (secondaries.containsKey(a))
+					continue;
+				try {
+					secondaries.put(a, listenLan(a.getHostAddress(), actualPort()));
+					if (failed.remove(a))
+						LOG.infof("LAN listener now also on %s", a.getHostAddress());
+				} catch (Exception e) {
+					// One address that cannot be bound, such as a tentative IPv6 address, never costs the others.
+					if (failed.add(a))
+						LOG.infof("LAN listener not on %s: %s", a.getHostAddress(), e.getMessage());
+				}
+			}
+		}
+
+		boolean serves(String host) {
+			if (wildcard)
+				return true;
+			InetAddress a = NetworkAddressFilter.parseLiteral(host);
+			if (a == null)
+				return false;
+			InetAddress u = NetworkAddressFilter.unwrap(a);
+			return u.equals(NetworkAddressFilter.anchor()) || secondaries.containsKey(u);
+		}
+
+		/** The bound address to advertise when the preferred one is not bound. */
+		Optional<String> bestAdvertisable() {
+			for (var kind : List.of(NetworkAddressFilter.Kind.PRIVATE, NetworkAddressFilter.Kind.TAILSCALE,
+					NetworkAddressFilter.Kind.UNIQUE_LOCAL)) {
+				for (InetAddress a : secondaries.keySet()) {
+					if (NetworkAddressFilter.classify(a) == kind)
+						return Optional.of(NetworkAddressFilter.urlHost(a.getHostAddress()));
+				}
+			}
+			return Optional.empty();
+		}
+
+		String describe() {
+			if (wildcard)
+				return "all addresses";
+			List<String> names = new ArrayList<>();
+			names.add(NetworkAddressFilter.anchor().getHostAddress());
+			secondaries.keySet().forEach(a -> names.add(a.getHostAddress()));
+			return String.join(", ", names);
+		}
+
+		void close() {
+			secondaries.values().forEach(LanListener::closeQuietly);
+			secondaries.clear();
+			closeQuietly(anchor);
+		}
+
+		private static void closeQuietly(io.vertx.core.http.HttpServer server) {
+			try {
+				server.close().toCompletionStage().toCompletableFuture().get(2, TimeUnit.SECONDS);
+			} catch (Exception e) {
+				LOG.debug("Closing LAN listener", e);
+			}
+		}
+	}
+
+	private NetworkAddressFilter.BindPlan lanBindPlan() {
+		// Tests bind loopback only, unless they name the addresses.
+		if (testBoundHttpPortOverride > 0 && config.lanBind().map(String::isBlank).orElse(true))
+			return NetworkAddressFilter.BindPlan.ANCHOR_ONLY;
+		List<InetAddress> local = NetworkAddressFilter.localAddresses();
+		return NetworkAddressFilter.plan(config.lanBind().orElse(""), refreshAdvertisedAddress(local), local);
+	}
+
+	private volatile String advertiseName = "";
+	private volatile List<InetAddress> advertiseNameAddresses = List.of();
+	private volatile long advertiseNameResolvedAt;
+	private volatile java.util.function.Function<String, List<InetAddress>> hostResolver = host -> {
+		try {
+			return List.of(InetAddress.getAllByName(host));
+		} catch (java.net.UnknownHostException | SecurityException e) {
+			// Advertised as it is, with the warning from detectLocalAddresses.
+			return List.of();
+		}
+	};
+
+	/** For tests: answers host names without DNS, and forgets what was looked up before. */
+	void resolveHostsWith(java.util.function.Function<String, List<InetAddress>> resolver) {
+		hostResolver = resolver;
+		advertiseName = "";
+	}
+
+	/**
+	 * {@code TIGERTEAM_LAN_ADVERTISE_HOST} as an address of this machine, so the listener binds it.
+	 * A host name is looked up at most once a minute; one that names no address of this machine
+	 * gives an empty string.
+	 */
+	String advertisedAddress(List<InetAddress> local) {
+		String host = config.lanAdvertiseHost().map(String::trim).orElse("");
+		if (host.isEmpty() || NetworkAddressFilter.parseLiteral(host) != null)
+			return host;
+		long now = System.nanoTime();
+		if (!host.equals(advertiseName) || now - advertiseNameResolvedAt >= TimeUnit.MINUTES.toNanos(1)) {
+			advertiseNameAddresses = hostResolver.apply(host);
+			advertiseName = host;
+			advertiseNameResolvedAt = now;
+		}
+		Set<InetAddress> mine = new HashSet<>();
+		local.forEach(a -> mine.add(NetworkAddressFilter.unwrap(a)));
+		for (InetAddress a : advertiseNameAddresses) {
+			if (mine.contains(NetworkAddressFilter.unwrap(a)))
+				return NetworkAddressFilter.unwrap(a).getHostAddress();
+		}
+		return "";
+	}
+
+	private volatile boolean advertiseNotBoundWarned;
+
+	/** The addresses the TLS listener binds now, for tests and logs. */
+	String lanListenerDescription() {
+		LanListener listener = lanTlsServer;
+		return listener == null ? "" : listener.describe();
+	}
+
+	private LanListener bindLan(int port) throws Exception {
+		var plan = lanBindPlan();
 		if (port != 0 && !BOUND_LAN_PORTS.add(port))
 			throw new java.net.BindException("LAN port busy " + port);
-		io.vertx.core.http.HttpServer server = null;
+		io.vertx.core.http.HttpServer anchor = null;
 		try {
-			Router lanRouter = Router.router(vertx);
-			mountClusterRoutes(lanRouter, true);
-
-			HttpServerOptions opts = new HttpServerOptions()
-					.setHost(testBoundHttpPortOverride > 0 ? "127.0.0.1" : "0.0.0.0").setPort(port).setSsl(true)
-					.setKeyCertOptions(new PfxOptions().setValue(Buffer.buffer(tlsIdentity.pkcs12Bytes()))
-							.setPassword(tlsIdentity.pkcs12Password()))
-					.setEnabledSecureTransportProtocols(Set.of("TLSv1.3"));
-
-			server = vertx.createHttpServer(opts).requestHandler(lanRouter);
-			server.listen().toCompletionStage().toCompletableFuture().get(5, TimeUnit.SECONDS);
+			// On macOS a listener can share the port with another process on 0.0.0.0 or 127.0.0.1 without an error,
+			// also when this one binds 0.0.0.0 itself.
+			if (port != 0 && answersOnLoopback(port))
+				throw new java.net.BindException("LAN port busy " + port + ": a process answers on 127.0.0.1");
+			if (!plan.wildcard()) {
+				anchor = listenLan(NetworkAddressFilter.anchor().getHostAddress(), port);
+			} else {
+				try {
+					anchor = listenLan(plan.wildcardHost(), port);
+				} catch (Exception e) {
+					// Without IPv6 :: cannot be bound. 0.0.0.0 still serves every IPv4 address.
+					if (!"::".equals(plan.wildcardHost()) || isBindConflict(e))
+						throw e;
+					LOG.infof("Cannot bind :: (%s), so the TLS listener binds 0.0.0.0", e.getMessage());
+					anchor = listenLan("0.0.0.0", port);
+				}
+			}
 			if (port == 0)
-				BOUND_LAN_PORTS.add(server.actualPort());
-			return server;
+				BOUND_LAN_PORTS.add(anchor.actualPort());
+			LanListener listener = new LanListener(anchor, plan.wildcard());
+			listener.follow(plan);
+			return listener;
 		} catch (Exception e) {
-			if (server != null)
-				server.close();
+			if (anchor != null)
+				anchor.close();
 			BOUND_LAN_PORTS.remove(port);
 			throw e;
 		}
 	}
 
-	private static void closeLan(io.vertx.core.http.HttpServer server) {
-		if (server == null)
-			return;
-		int port = server.actualPort();
+	private io.vertx.core.http.HttpServer listenLan(String host, int port) throws Exception {
+		Router lanRouter = Router.router(vertx);
+		if (operatorOnly)
+			// Without a cluster token there is nothing else to serve, and the cluster routes must stay on loopback.
+			lanRouter.get("/api/operator/hello").handler(ctx -> operatorHello(ctx, true));
+		else
+			mountClusterRoutes(lanRouter, true);
+		HttpServerOptions opts = new HttpServerOptions().setHost(host).setPort(port).setSsl(true)
+				// Two processes must never share the port without noticing each other.
+				.setReusePort(false)
+				.setKeyCertOptions(new PfxOptions().setValue(Buffer.buffer(tlsIdentity.pkcs12Bytes()))
+						.setPassword(tlsIdentity.pkcs12Password()))
+				.setEnabledSecureTransportProtocols(Set.of("TLSv1.3"));
+		io.vertx.core.http.HttpServer server = vertx.createHttpServer(opts).requestHandler(lanRouter);
 		try {
-			server.close().toCompletionStage().toCompletableFuture().get(2, TimeUnit.SECONDS);
+			server.listen().toCompletionStage().toCompletableFuture().get(5, TimeUnit.SECONDS);
+			return server;
 		} catch (Exception e) {
-			LOG.debug("Closing LAN listener", e);
+			server.close();
+			throw e;
+		}
+	}
+
+	/** Whether another process already serves this port on loopback. */
+	static boolean answersOnLoopback(int port) {
+		try (var socket = new java.net.Socket()) {
+			socket.connect(new java.net.InetSocketAddress(NetworkAddressFilter.anchor(), port), 200);
+			return true;
+		} catch (IOException refusedOrSilent) {
+			return false;
+		}
+	}
+
+	private static void closeLan(LanListener listener) {
+		if (listener == null)
+			return;
+		int port = listener.actualPort();
+		try {
+			listener.close();
 		} finally {
 			BOUND_LAN_PORTS.remove(port);
 		}
@@ -1124,7 +1587,7 @@ public class TigerTeamClusterService {
 	private void tryDefaultPort() {
 		if (lanTlsServer == null || lan.port() == DEFAULT_LAN_PORT || config.lanPort().isPresent())
 			return;
-		io.vertx.core.http.HttpServer next;
+		LanListener next;
 		try {
 			next = bindLan(DEFAULT_LAN_PORT);
 		} catch (Exception e) {
@@ -1151,7 +1614,7 @@ public class TigerTeamClusterService {
 	}
 
 	private void closeRetiringLan() {
-		io.vertx.core.http.HttpServer old;
+		LanListener old;
 		synchronized (electionLock) {
 			old = retiringLanServer;
 			retiringLanServer = null;
@@ -2622,18 +3085,37 @@ public class TigerTeamClusterService {
 			this.localHttpPort = boundHttp;
 			this.localBaseUrl = "http://127.0.0.1:" + boundHttp;
 		}
-		int localLanTlsPort = lanTlsServer == null ? 0 : lanTlsServer.actualPort();
+		// A listener for phones only cannot serve the cluster routes, so peers keep using loopback then.
+		int localLanTlsPort = lanTlsServer == null || operatorOnly ? 0 : lanTlsServer.actualPort();
 		if (localLanTlsPort > 0) {
 			String configuredHost = config.lanAdvertiseHost().map(String::trim).filter(s -> !s.isEmpty()).orElse(null);
 			TigerTeamMdnsService mdns = this.mdnsService;
 			String lanHost = configuredHost != null ? configuredHost : testBoundHttpPortOverride > 0 ? "127.0.0.1"
 					: mdns != null ? mdns.preferredLanHostAddress() : detectPreferredLanIpv4();
+			LanListener listener = lanTlsServer;
+			if (configuredHost == null && listener != null && !listener.serves(lanHost)) {
+				// mDNS may prefer an address the listener does not bind, such as a link-local one.
+				lanHost = listener.bestAdvertisable().orElse("127.0.0.1");
+			}
+			if (configuredHost != null && listener != null && !advertiseNotBoundWarned) {
+				String address = advertisedLocal;
+				if (address.isEmpty() || !listener.serves(address)) {
+					// It may still be right, such as a name for a port forwarded to this machine, so it is kept.
+					advertiseNotBoundWarned = true;
+					LOG.warnf(
+							"TIGERTEAM_LAN_ADVERTISE_HOST %s is not an address the TLS listener binds (%s). Peers "
+									+ "reach this machine there only if something forwards it.",
+							configuredHost, listener.describe());
+				}
+			}
 			if (configuredHost == null && TigerTeamTlsAndAuth.isLoopbackHost(lanHost)) {
 				LOG.warn(
 						"LAN TLS cluster listener is active, but no RFC 1918 site-local or link-local IPv4 interface was found; "
 								+ "advertising 127.0.0.1 (set TIGERTEAM_LAN_ADVERTISE_HOST=<ip-or-host> for Tailscale or overlay networks)");
 			}
-			lan = new LanEndpoint(localLanTlsPort, "https://" + lanHost + ":" + localLanTlsPort);
+			// An IPv6 literal, configured or found, goes into the URL in brackets and without its scope.
+			lan = new LanEndpoint(localLanTlsPort,
+					"https://" + NetworkAddressFilter.urlHost(lanHost) + ":" + localLanTlsPort);
 		} else {
 			lan = new LanEndpoint(0, "");
 		}
@@ -2646,8 +3128,19 @@ public class TigerTeamClusterService {
 
 	/** Adverts and the Hub address must not keep naming an interface that is gone. */
 	private void followNetworkChange() {
-		if (shuttingDown.get() || !isLanModeEnabled() || lanTlsServer == null)
+		if (shuttingDown.get())
 			return;
+		if (operatorOnly && lanTlsServer == null)
+			startOperatorTlsServer();
+		LanListener listener = lanTlsServer;
+		if (listener == null || !(operatorOnly || isLanModeEnabled()))
+			return;
+		String boundBefore = listener.describe();
+		listener.follow(lanBindPlan());
+		if (operatorOnly)
+			return;
+		if (!boundBefore.equals(listener.describe()))
+			networkChanged();
 		var mdns = mdnsService;
 		if (mdns != null) {
 			if (mdns.refreshInterfaces())
@@ -3935,7 +4428,7 @@ public class TigerTeamClusterService {
 			NodeHeartbeatRequest hb = new NodeHeartbeatRequest(nodeId, ClusterMode.HUB, epoch, localBaseUrl,
 					PlatformInfo.localOs(), PlatformInfo.localArch(), active, disconnected, store.storageInstanceId(),
 					advertisedClusterUrl(), localServerVersion(), localProtocolVersion, head.clusterId(),
-					head.taskStamp(), reconcileSupport);
+					head.taskStamp(), reconcileSupport, null, machineKeyForHeartbeat(), operatorAddresses());
 			store.recordNodeHeartbeat(hb, nowMs, leaseMs);
 			long started = System.nanoTime();
 			if (skipAfterStall(lastSweepNanos, started, config.heartbeatIntervalSeconds())) {
@@ -3965,7 +4458,8 @@ public class TigerTeamClusterService {
 				PlatformInfo.localOs(), PlatformInfo.localArch(), active, disconnected, store.storageInstanceId(),
 				advertisedClusterUrl(), localServerVersion(), localProtocolVersion,
 				verifiedReplicaReady && proof != null ? proof.clusterId() : null,
-				proof == null ? null : proof.taskStamp(), reconcileSupport, complete ? proof.version() : null);
+				proof == null ? null : proof.taskStamp(), reconcileSupport, complete ? proof.version() : null,
+				machineKeyForHeartbeat(), operatorAddresses());
 		try {
 			byte[] payload = mapper.writeValueAsBytes(hb);
 			long heartbeatStart = System.nanoTime();
