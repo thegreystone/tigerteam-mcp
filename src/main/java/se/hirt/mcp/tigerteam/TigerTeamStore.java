@@ -524,6 +524,7 @@ public class TigerTeamStore implements AutoCloseable {
 			Path dbPath = dataDirPath.resolve("tigerteam.db");
 			jdbcUrl = "jdbc:sqlite:" + dbPath;
 			initSchemaWithRetry();
+			reconcileOperatorTrustAtStart();
 			taskHub.adopt(replicaHead());
 			carried.forgetEarlierParts();
 			restrictSqliteFilesToOwnerOnly(dbPath);
@@ -656,6 +657,117 @@ public class TigerTeamStore implements AutoCloseable {
 			return rs.next() ? rs.getString(1) : "";
 		} catch (SQLException e) {
 			return "";
+		}
+	}
+
+	/** All operator key rows, active and revoked (TT-12c §2.1.1). */
+	List<OperatorKeys.PairedOperatorKey> operatorKeys() {
+		try (Connection conn = openConnection()) {
+			return OperatorKeys.all(conn);
+		} catch (SQLException e) {
+			throw new IllegalStateException("Cannot read the operator keys", e);
+		}
+	}
+
+	/**
+	 * Stores key rows as they arrived and brings the trust file in line (S-1: the database commits
+	 * first). Rows that exist already are kept: a row never changes after insert, except that a
+	 * revocation is added once.
+	 */
+	OperatorTrustAnchor.Outcome storeOperatorKeys(List<OperatorKeys.PairedOperatorKey> rows) {
+		synchronized (writeLock) {
+			try (var tx = beginWrite()) {
+				var conn = tx.connection;
+				boolean changed = false;
+				for (var k : rows) {
+					changed |= OperatorKeys.insert(conn, k);
+					if (k.revokedMs() != null)
+						changed |= OperatorKeys.revoke(conn, k.keyId(), k.revokedMs(), k.revokedByKeyId(),
+								k.revocationClaims(), k.revocationProof());
+				}
+				if (changed)
+					bumpState(conn);
+				tx.finish();
+			} catch (SQLException e) {
+				throw new IllegalStateException("Cannot store the operator keys", e);
+			}
+		}
+		return reconcileOperatorTrust();
+	}
+
+	/** §2.1.2: runs after every change of the key rows and at every start. */
+	OperatorTrustAnchor.Outcome reconcileOperatorTrust() {
+		return OperatorTrustAnchor.reconcileFile(dataDirPath, new OperatorTrustAnchor.Store() {
+			@Override
+			public List<OperatorKeys.PairedOperatorKey> operatorKeys() {
+				return TigerTeamStore.this.operatorKeys();
+			}
+
+			@Override
+			public void requireReaderSchema3() {
+				TigerTeamStore.this.requireReaderSchema(OPERATOR_READER_SCHEMA_VERSION);
+			}
+		}, clusterId(), System.currentTimeMillis());
+	}
+
+	private void reconcileOperatorTrustAtStart() {
+		try {
+			var out = reconcileOperatorTrust();
+			if (out.keyConflict())
+				LOG.warn("More than one operator root is active in this cluster. This machine trusts none of them, "
+						+ "and operator writes stay locked until one root is chosen.");
+		} catch (RuntimeException e) {
+			// Never fatal: an unreadable anchor counts as locked (see operatorLocked).
+			LOG.error("Cannot reconcile the trusted operator root: " + e.getMessage());
+		}
+	}
+
+	/**
+	 * Locked (§2.1.1): the trust file names a root or a signed reset, or an active key row exists.
+	 * A trust file that cannot be read counts as locked.
+	 */
+	boolean operatorLocked() {
+		try {
+			if (OperatorTrustAnchor.read(dataDirPath).locksWrites())
+				return true;
+		} catch (RuntimeException e) {
+			return true;
+		}
+		try (Connection conn = openConnection()) {
+			return OperatorKeys.anyActive(conn);
+		} catch (SQLException e) {
+			return true;
+		}
+	}
+
+	/**
+	 * The schema that a data directory with a trusted operator root needs from its readers (R-5).
+	 */
+	static final int OPERATOR_READER_SCHEMA_VERSION = 3;
+
+	/** Raises the version that a binary needs to open this database. It never goes down. */
+	void requireReaderSchema(int version) {
+		synchronized (writeLock) {
+			try (var tx = beginWrite()) {
+				var conn = tx.connection;
+				try (PreparedStatement ps = conn.prepareStatement(
+						"""
+								UPDATE cluster_meta
+								SET schema_version = MAX(schema_version, ?), min_reader_schema_version = MAX(min_reader_schema_version, ?)
+								WHERE id = 1 AND (schema_version < ? OR min_reader_schema_version < ?)
+								""")) {
+					for (int i = 1; i <= 4; i++)
+						ps.setInt(i, version);
+					ps.executeUpdate();
+				}
+				try (Statement st = conn.createStatement(); ResultSet rs = st.executeQuery("PRAGMA user_version")) {
+					if (rs.next() && rs.getInt(1) < version)
+						st.execute("PRAGMA user_version = " + version);
+				}
+				tx.finish();
+			} catch (SQLException e) {
+				throw new IllegalStateException("Cannot raise the schema version", e);
+			}
 		}
 	}
 
@@ -2564,7 +2676,8 @@ public class TigerTeamStore implements AutoCloseable {
 					List.of("UPDATE OF pending_change", "UPDATE OF last_contact_ms", "UPDATE OF machine_public_key",
 							"UPDATE OF operator_addresses")),
 			Map.entry(ApprovalStore.REQUESTS, EVERY_CHANGE), Map.entry(ApprovalStore.POLICY, EVERY_CHANGE),
-			Map.entry(ApprovalStore.EXACT, EVERY_CHANGE), Map.entry(CarriedItems.TABLE, EVERY_CHANGE));
+			Map.entry(ApprovalStore.EXACT, EVERY_CHANGE), Map.entry(CarriedItems.TABLE, EVERY_CHANGE),
+			Map.entry(OperatorKeys.TABLE, EVERY_CHANGE));
 
 	private static String staleTrigger(String table, String operation) {
 		return "stale_" + table + "_" + operation.replace(' ', '_');
@@ -2590,7 +2703,8 @@ public class TigerTeamStore implements AutoCloseable {
 				"voter_generation_INSERT", "voter_generation_DELETE", "voter_generation_CHANGE", ReservedMembers.TABLE,
 				ClusterHistory.TABLE, ClusterHistory.COPIES, ClusterHistory.SOURCE_TRIGGER, HistoryResets.TABLE,
 				SavedHistories.TABLE, ApprovalStore.REQUESTS, ApprovalStore.POLICY, ApprovalStore.EXACT,
-				CarriedItems.TABLE, CarryOver.TABLE, CarriedTasks.STAGING)))
+				CarriedItems.TABLE, CarryOver.TABLE, CarriedTasks.STAGING, OperatorKeys.TABLE,
+				"idx_paired_operator_keys_device", "idx_paired_operator_keys_gen")))
 			return false;
 		if (!hasColumn(st.getConnection(), "channel_members", "last_tool_call_at")
 				|| !hasColumn(st.getConnection(), "channel_members", "waiting_until_ms")
@@ -2916,6 +3030,7 @@ public class TigerTeamStore implements AutoCloseable {
 				CarriedItems.init(conn);
 				CarryOver.init(conn);
 				CarriedTasks.init(conn);
+				OperatorKeys.init(conn);
 				// Persistent guards also run for older binaries sharing this file.
 				for (var entry : STALE_OPERATIONS.entrySet()) {
 					String table = entry.getKey();

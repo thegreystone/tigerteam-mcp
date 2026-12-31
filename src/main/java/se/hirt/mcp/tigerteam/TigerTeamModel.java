@@ -59,7 +59,7 @@ public final class TigerTeamModel {
 	 * Current SQLite schema format version recorded in {@code PRAGMA user_version} and
 	 * {@code cluster_meta}.
 	 */
-	public static final int SQLITE_SCHEMA_VERSION = 2;
+	public static final int SQLITE_SCHEMA_VERSION = 3;
 	/**
 	 * Minimum SQLite schema version this binary can open/migrate (raise when retiring legacy DB
 	 * schemas).
