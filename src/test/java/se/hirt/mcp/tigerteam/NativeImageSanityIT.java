@@ -490,6 +490,13 @@ class NativeImageSanityIT {
 			assertTrue(mapper.readTree(docRevsResp.body()).path("revisions").size() >= 2,
 					"Expected >=2 PLAN.md revisions in native mode: " + docRevsResp.body());
 
+			HttpResponse<byte[]> iconResp = http
+					.send(HttpRequest.newBuilder(URI.create(loopbackBaseUrl + "/icon-64.png"))
+							.timeout(Duration.ofSeconds(5)).GET().build(), HttpResponse.BodyHandlers.ofByteArray());
+			assertEquals(200, iconResp.statusCode(), "GET /icon-64.png must return 200 in native mode");
+			assertTrue(iconResp.body().length > 64 && (iconResp.body()[0] & 0xFF) == 0x89 && iconResp.body()[1] == 'P',
+					"Expected bundled PNG bytes from /icon-64.png in native mode");
+
 			// 10. The approval hook as a process of its own, with the call of a harness on stdin
 			Process hook = new ProcessBuilder(binary.toAbsolutePath().toString(), "--approval-hook", "agy", "--channel",
 					"native-smoke", "--agent", "gemini", "--data-dir", tempDataDir.toString(), "--wait", "0").start();

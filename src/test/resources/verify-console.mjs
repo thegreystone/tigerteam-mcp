@@ -52,6 +52,12 @@ const html = fs.readFileSync(htmlPath, 'utf8');
 
 // ── 1. Static HTML / CSP / XSS / Anchor Contract (§2.2, §2.3, §6 Case 1 & 6) ──
 assert.ok(html.includes('<title>TigerTeam MCP — Live Operator Console</title>'), 'Preserved page title');
+assert.ok(html.includes('<img class="brand-mark" src="/icon-64.png"'), 'Topbar renders /icon-64.png brand mark');
+for (const iconHref of ['/favicon.ico', '/icon-16.png', '/icon-32.png', '/apple-touch-icon.png']) {
+  assert.ok(html.includes(`href="${iconHref}"`), `Head links ${iconHref}`);
+}
+const markupWithoutScript = html.replace(/<script>[\s\S]*?<\/script>/gi, '');
+assert.equal((markupWithoutScript.match(/<img\b/gi) || []).length, 1, 'Only the static topbar brand-mark <img> exists in console HTML markup');
 for (const forbidden of ['.innerHTML', 'outerHTML', 'insertAdjacentHTML', 'document.write', 'eval(', 'new Function(', '<form']) {
   assert.equal(html.includes(forbidden), false, `Forbidden token must not appear in console HTML: ${forbidden}`);
 }
@@ -3178,4 +3184,48 @@ console.log('[PASS] TT-8d: saved copies, their state and another try');
   assert.equal(el('approvalDialog').open, false, 'another channel closes the dialog');
 }
 console.log('[PASS] TT-7a approvals: full record before a decision, exact fingerprint, hidden characters, policy, read-only nodes');
+
+// Brushed-gold icon CSP contract (§4.7): Markdown & raw HTML in messages, threads & docs never create <img> elements, even for same-origin /icon-64.png.
+{
+  const root1 = msgEv(1, 1, 'a', 'claude', 'CHAT', 'Same-origin ![icon](/icon-64.png) and remote ![ext](https://evil.example/x.png) and ![d](data:image/png;base64,AAAA) plus raw <img src="/icon-64.png" onerror="alert(1)">');
+  const reply2 = msgEv(2, 2, 'a', 'codex', 'COMMENT', 'Thread reply ![reply](/favicon.ico) <img src="/icon-32.png">', { threadSeq: 1 });
+  const h = createHarness(async (url) => {
+    if (url.includes('/threads/1')) {
+      return jsonResp(200, {
+        channel: 'a', threadSeq: 1, threadChannelSeq: 1, root: root1, replyCount: 1,
+        participants: ['claude', 'codex'], notifyOnOperatorReply: ['claude', 'codex'],
+        hasOperatorAdvice: false, lastReplySeq: 2, lastReplyAt: '', hasMoreReplies: false, replies: [reply2]
+      });
+    }
+    if (url.endsWith('/threads')) return jsonResp(200, { threads: [{ rootSeq: 1, replyCount: 1 }] });
+    if (url.includes('/api/channels/a?')) {
+      return jsonResp(200, {
+        channel: { name: 'a', coordinatorId: 'gemini', lastEventSeq: 2, lastChannelSeq: 2 },
+        members: [{ agentId: 'gemini', role: 'COORDINATOR' }, { agentId: 'claude', role: 'COLLABORATOR' }, { agentId: 'codex', role: 'COLLABORATOR' }],
+        documents: [{ name: 'PLAN.md', version: 1, updatedBy: 'gemini' }],
+        recentEvents: [root1, reply2]
+      });
+    }
+    if (url.includes('/docs?name=PLAN.md')) {
+      return jsonResp(200, {
+        summary: { name: 'PLAN.md', version: 1, updatedBy: 'gemini', acl: {} },
+        content: '# Plan\n![badge](/icon-64.png)\n<img src="/apple-touch-icon.png">'
+      });
+    }
+    if (url.includes('/docs/revisions')) return jsonResp(200, { revisions: [] });
+    return jsonResp(200, { agents: [], channels: [] });
+  });
+  h.api.bindUiEvents();
+  await h.api.selectChannel('a', true);
+  await flushMicrotasks(12);
+  await h.api.openThreadDrawer(1);
+  await flushMicrotasks(8);
+  assert.equal(h.elementsById.get('timelineItems').querySelectorAll('img').length, 0, 'Timeline never creates <img> for agent messages');
+  assert.equal(h.elementsById.get('threadRootContainer').querySelectorAll('img').length, 0, 'Thread root never creates <img> for agent messages');
+  assert.equal(h.elementsById.get('threadRepliesContainer').querySelectorAll('img').length, 0, 'Thread replies never creates <img> for agent messages');
+  assert.equal(h.elementsById.get('docPreviewBox').querySelectorAll('img').length, 0, 'Doc preview never creates <img> for document Markdown');
+  assert.ok(h.elementsById.get('timelineItems').textContent.includes('[Image: icon]'), 'Markdown image syntax renders safe text placeholder');
+  assert.ok(h.elementsById.get('timelineItems').textContent.includes('<img src="/icon-64.png"'), 'Raw HTML <img> is escaped as literal text');
+}
+console.log('[PASS] TT-12 §4.7 icon contract: message, thread & doc Markdown never creates <img> elements');
 console.log('ALL CONSOLE VERIFICATION SUITES PASSED!');

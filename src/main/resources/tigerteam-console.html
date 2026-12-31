@@ -4,6 +4,10 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>TigerTeam MCP — Live Operator Console</title>
+<link rel="icon" href="/favicon.ico" sizes="32x32">
+<link rel="icon" type="image/png" sizes="32x32" href="/icon-32.png">
+<link rel="icon" type="image/png" sizes="16x16" href="/icon-16.png">
+<link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png">
 <style>
   :root {
     --bg: #0b0f14;
@@ -58,7 +62,7 @@
   .topbar-center { flex: 1; min-width: 0; justify-content: center; overflow-x: auto; }
   .topbar-right { flex-shrink: 0; }
   .brand { font-weight: 700; font-size: 14px; letter-spacing: 0.2px; display: flex; align-items: center; gap: 6px; white-space: nowrap; }
-  .brand-mark { display: inline-flex; width: 22px; height: 22px; border-radius: 5px; background: linear-gradient(135deg, #1f6feb, #39c5cf); align-items: center; justify-content: center; font-weight: 800; font-size: 11px; color: #fff; }
+  .brand-mark { display: block; width: 22px; height: 22px; border-radius: 5px; flex-shrink: 0; }
   .ch-header-name { font-weight: 700; font-size: 14px; color: var(--fg); white-space: nowrap; }
   .pill { display: inline-flex; align-items: center; gap: 5px; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 600; border: 1px solid var(--border); background: var(--panel); white-space: nowrap; }
   .pill.coord { background: var(--coord-bg); border-color: rgba(210, 153, 34, 0.5); color: #e3b341; }
@@ -317,7 +321,7 @@
   <header class="topbar">
     <div class="topbar-left">
       <button id="toggleSidebarBtn" class="ghost" type="button" title="Toggle channels sidebar">&#9776;</button>
-      <div class="brand"><span class="brand-mark">TT</span><span>TigerTeam</span></div>
+      <div class="brand"><img class="brand-mark" src="/icon-64.png" width="22" height="22" alt=""><span>TigerTeam</span></div>
       <span id="chTitle" class="ch-header-name">Select a channel</span>
       <span id="coordHeaderPill" class="pill coord">Coordinator: vacant</span>
       <span id="connStatusPill" class="pill"><span id="connDot" class="conn-dot"></span><span id="connLabel">Connecting&#8230;</span></span>
@@ -1246,7 +1250,7 @@
         continue;
       }
 
-      // 2. Markdown image ![alt](url) -> NEVER create <img> (CSP img-src 'none')
+      // 2. Markdown image ![alt](url) -> NEVER create <img> (messages never render images)
       if (ch === '!' && i + 1 < len && text[i + 1] === '[') {
         const parsed = parseBracketLink(text, i + 1);
         if (parsed) {

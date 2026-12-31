@@ -28,6 +28,7 @@
  */
 package se.hirt.mcp.tigerteam;
 
+import io.vertx.core.buffer.Buffer;
 import io.vertx.core.http.HttpServerResponse;
 import io.vertx.ext.web.Router;
 import io.vertx.ext.web.RoutingContext;
@@ -89,19 +90,39 @@ public class OperatorWebConsole {
 	static final String WORKSPACE_ROOT_HTML_MARKER = "id=\"paneThread\"";
 
 	private static final String CONSOLE_CSP = "default-src 'self'; style-src 'unsafe-inline'; "
-			+ "script-src 'unsafe-inline'; img-src 'none'; connect-src 'self'; "
+			+ "script-src 'unsafe-inline'; img-src 'self'; connect-src 'self'; "
 			+ "frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
+
+	private record ConsoleIconAsset(String contentType, byte[] bytes) {
+	}
 
 	private static final String INDEX_HTML = loadConsoleIndexHtml();
 
+	private static final Map<String, ConsoleIconAsset> CONSOLE_ICONS = loadConsoleIcons();
+
 	private static String loadConsoleIndexHtml() {
-		try (InputStream in = OperatorWebConsole.class.getResourceAsStream("/tigerteam-console.html")) {
+		return new String(loadClasspathBytes("/tigerteam-console.html"), StandardCharsets.UTF_8);
+	}
+
+	private static Map<String, ConsoleIconAsset> loadConsoleIcons() {
+		Map<String, ConsoleIconAsset> out = new LinkedHashMap<>();
+		out.put("/favicon.ico", new ConsoleIconAsset("image/x-icon", loadClasspathBytes("/icons/favicon.ico")));
+		out.put("/icon-16.png", new ConsoleIconAsset("image/png", loadClasspathBytes("/icons/icon-16.png")));
+		out.put("/icon-32.png", new ConsoleIconAsset("image/png", loadClasspathBytes("/icons/icon-32.png")));
+		out.put("/icon-64.png", new ConsoleIconAsset("image/png", loadClasspathBytes("/icons/icon-64.png")));
+		out.put("/apple-touch-icon.png",
+				new ConsoleIconAsset("image/png", loadClasspathBytes("/icons/apple-touch-icon.png")));
+		return Map.copyOf(out);
+	}
+
+	private static byte[] loadClasspathBytes(String resourcePath) {
+		try (InputStream in = OperatorWebConsole.class.getResourceAsStream(resourcePath)) {
 			if (in == null) {
-				throw new IllegalStateException("Missing classpath resource /tigerteam-console.html");
+				throw new IllegalStateException("Missing classpath resource " + resourcePath);
 			}
-			return new String(in.readAllBytes(), StandardCharsets.UTF_8);
+			return in.readAllBytes();
 		} catch (IOException e) {
-			throw new IllegalStateException("Failed to load /tigerteam-console.html", e);
+			throw new IllegalStateException("Failed to load " + resourcePath, e);
 		}
 	}
 
@@ -139,6 +160,16 @@ public class OperatorWebConsole {
 					.putHeader("X-Content-Type-Options", "nosniff").putHeader("Referrer-Policy", "no-referrer")
 					.putHeader("Content-Security-Policy", CONSOLE_CSP).end(INDEX_HTML);
 		});
+
+		CONSOLE_ICONS.forEach((routePath, asset) -> router.get(routePath).handler(ctx -> {
+			if (!authorizeOperator(ctx, false)) {
+				return;
+			}
+			ctx.response().putHeader("Content-Type", asset.contentType())
+					.putHeader("Cache-Control", "private, max-age=3600").putHeader("X-Frame-Options", "DENY")
+					.putHeader("X-Content-Type-Options", "nosniff").putHeader("Referrer-Policy", "no-referrer")
+					.putHeader("Content-Security-Policy", CONSOLE_CSP).end(Buffer.buffer(asset.bytes()));
+		}));
 
 		router.get("/api/channels").handler(ctx -> {
 			if (!authorizeOperator(ctx, false)) {

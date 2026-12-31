@@ -114,13 +114,20 @@ class TigerTeamWebWorkspaceTest {
 		assertEquals("no-referrer", htmlResp.getHeader("Referrer-Policy"));
 		String csp = htmlResp.getHeader("Content-Security-Policy");
 		assertNotNull(csp);
-		for (String directive : List.of("img-src 'none'", "base-uri 'none'", "form-action 'none'",
+		for (String directive : List.of("img-src 'self'", "base-uri 'none'", "form-action 'none'",
 				"frame-ancestors 'none'")) {
 			assertTrue(csp.contains(directive), "Missing CSP directive " + directive + " in: " + csp);
 		}
+		assertFalse(csp.contains("img-src *") || csp.contains("data:"),
+				"CSP must keep external and data: images blocked: " + csp);
 
 		String html = htmlResp.asString();
 		assertTrue(html.contains("<title>TigerTeam MCP — Live Operator Console</title>"));
+		assertTrue(html.contains("<img class=\"brand-mark\" src=\"/icon-64.png\""),
+				"Console topbar must render brushed-gold /icon-64.png brand mark");
+		for (String iconHref : List.of("/favicon.ico", "/icon-16.png", "/icon-32.png", "/apple-touch-icon.png")) {
+			assertTrue(html.contains("href=\"" + iconHref + "\""), "Console head must link " + iconHref);
+		}
 		assertTrue(html.contains(OperatorWebConsole.WORKSPACE_ROOT_HTML_MARKER),
 				"Console HTML must contain shared workspace marker: " + OperatorWebConsole.WORKSPACE_ROOT_HTML_MARKER);
 		for (String forbidden : List.of(".innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval(",
@@ -135,12 +142,32 @@ class TigerTeamWebWorkspaceTest {
 		// Verify Maven resource filtering did not alter any JS/CSS expressions and resource matches consoleIndexHtml()
 		assertEquals(OperatorWebConsole.consoleIndexHtml(), html);
 
-		// Loopback/proxy & DNS-rebinding guards apply to all new GET routes
+		// Loopback/proxy & DNS-rebinding guards apply to all new GET routes and static console icons
 		for (String route : List.of("/api/channels/" + ch + "/events?afterSeq=0",
-				"/api/channels/" + ch + "/docs/revisions?name=PLAN.md", "/api/channels/" + ch + "/locks")) {
+				"/api/channels/" + ch + "/docs/revisions?name=PLAN.md", "/api/channels/" + ch + "/locks",
+				"/favicon.ico", "/icon-16.png", "/icon-32.png", "/icon-64.png", "/apple-touch-icon.png")) {
 			RestAssured.given().header("X-Forwarded-For", "203.0.113.42").get(route).then().statusCode(403);
 			RestAssured.given().header("Host", "evil.example:8089").get(route).then().statusCode(403);
 		}
+
+		for (String pngRoute : List.of("/icon-16.png", "/icon-32.png", "/icon-64.png", "/apple-touch-icon.png")) {
+			Response iconResp = RestAssured.get(pngRoute);
+			assertEquals(200, iconResp.statusCode(), pngRoute);
+			assertEquals("image/png", iconResp.getHeader("Content-Type"), pngRoute);
+			assertEquals("nosniff", iconResp.getHeader("X-Content-Type-Options"), pngRoute);
+			assertTrue(iconResp.getHeader("Content-Security-Policy").contains("img-src 'self'"), pngRoute);
+			byte[] body = iconResp.asByteArray();
+			assertTrue(
+					body.length > 64 && (body[0] & 0xFF) == 0x89 && body[1] == 'P' && body[2] == 'N' && body[3] == 'G',
+					"Expected valid PNG magic bytes from " + pngRoute);
+		}
+		Response icoResp = RestAssured.get("/favicon.ico");
+		assertEquals(200, icoResp.statusCode());
+		assertEquals("image/x-icon", icoResp.getHeader("Content-Type"));
+		assertEquals("nosniff", icoResp.getHeader("X-Content-Type-Options"));
+		byte[] ico = icoResp.asByteArray();
+		assertTrue(ico.length > 32 && ico[0] == 0 && ico[1] == 0 && ico[2] == 1 && ico[3] == 0,
+				"Expected valid ICO header from /favicon.ico");
 	}
 
 	@Test
