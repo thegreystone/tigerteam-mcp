@@ -1,0 +1,2301 @@
+{
+  "description": "Test cases for the notification filter in JavaScript and Swift (TT-12d, 2.7). 'rule' is the number of the rule in the design that decides. 'position' is the last seq handled in the channel. 'senders' has the actorId of the first message of the thread and of the message that was answered. Lengths count Unicode code points.",
+  "vectors": [
+    {
+      "name": "off: a message to the operator",
+      "settings": {
+        "messages": "off",
+        "approvals": true,
+        "repliesToMe": false,
+        "enabledAt": "2026-12-31T12:00:00Z"
+      },
+      "position": 41,
+      "senders": null,
+      "event": {
+        "seq": 42,
+        "channel": "team",
+        "type": "MESSAGE_POSTED",
+        "actorId": "codex-win",
+        "createdAt": "2026-12-31T12:00:05.156517Z",
+        "mentions": [
+          "operator"
+        ],
+        "details": {
+          "kind": "COMMENT",
+          "body": "Hello"
+        }
+      },
+      "expect": {
+        "rule": 1,
+        "notify": false
+      }
+    },
+    {
+      "name": "off: an approval request",
+      "settings": {
+        "messages": "off",
+        "approvals": true,
+        "repliesToMe": false,
+        "enabledAt": "2026-12-31T12:00:00Z"
+      },
+      "position": 41,
+      "senders": null,
+      "event": {
+        "seq": 42,
+        "channel": "team",
+        "type": "MESSAGE_POSTED",
+        "actorId": "codex-win",
+        "createdAt": "2026-12-31T12:00:05.156517Z",
+        "mentions": [],
+        "details": {
+          "kind": "PERMISSION_REQUEST",
+          "body": "rm -rf build"
+        }
+      },
+      "expect": {
+        "rule": 1,
+        "notify": false
+      }
+    },
+    {
+      "name": "off: an approval request that names the operator",
+      "settings": {
+        "messages": "off",
+        "approvals": true,
+        "repliesToMe": false,
+        "enabledAt": "2026-12-31T12:00:00Z"
+      },
+      "position": 41,
+      "senders": null,
+      "event": {
+        "seq": 42,
+        "channel": "team",
+        "type": "MESSAGE_POSTED",
+        "actorId": "codex-win",
+        "createdAt": "2026-12-31T12:00:05.156517Z",
+        "mentions": [
+          "operator"
+        ],
+        "details": {
+          "kind": "PERMISSION_REQUEST",
+          "body": "@operator rm -rf build"
+        }
+      },
+      "expect": {
+        "rule": 1,
+        "notify": false
+      }
+    },
+    {
+      "name": "off: a reply to the operator",
+      "settings": {
+        "messages": "off",
+        "approvals": true,
+        "repliesToMe": true,
+        "enabledAt": "2026-12-31T12:00:00Z"
+      },
+      "position": 41,
+      "senders": {
+        "root": "operator",
+        "parent": "operator"
+      },
+      "event": {
+        "seq": 42,
+        "channel": "team",
+        "type": "MESSAGE_POSTED",
+        "actorId": "codex-win",
+        "createdAt": "2026-12-31T12:00:05.156517Z",
+        "mentions": [],
+        "details": {
+          "kind": "COMMENT",
+          "body": "Hello",
+          "threadSeq": 30
+        }
+      },
+      "expect": {
+        "rule": 1,
+        "notify": false
+      }
+    },
+    {
+      "name": "an unknown mode counts as off",
+      "settings": {
+        "messages": "everything",
+        "approvals": true,
+        "repliesToMe": false,
+        "enabledAt": "2026-12-31T12:00:00Z"
+      },
+      "position": 41,
+      "senders": null,
+      "event": {
+        "seq": 42,
+        "channel": "team",
+        "type": "MESSAGE_POSTED",
+        "actorId": "codex-win",
+        "createdAt": "2026-12-31T12:00:05.156517Z",
+        "mentions": [
+          "operator"
+        ],
+        "details": {
+          "kind": "COMMENT",
+          "body": "Hello"
+        }
+      },
+      "expect": {
+        "rule": 1,
+        "notify": false
+      }
+    },
+    {
+      "name": "addressed: an event that is not a message",
+      "settings": {
+        "messages": "addressed",
+        "approvals": true,
+        "repliesToMe": false,
+        "enabledAt": "2026-12-31T12:00:00Z"
+      },
+      "position": 41,
+      "senders": null,
+      "event": {
+        "seq": 42,
+        "channel": "team",
+        "type": "DOCUMENT_UPDATED",
+        "actorId": "codex-win",
+        "createdAt": "2026-12-31T12:00:05.156517Z",
+        "mentions": [
+          "operator"
+        ],
+        "details": {}
+      },
+      "expect": {
+        "rule": 2,
+        "notify": false
+      }
+    },
+    {
+      "name": "addressed: an event of the server itself",
+      "settings": {
+        "messages": "addressed",
+        "approvals": true,
+        "repliesToMe": false,
+        "enabledAt": "2026-12-31T12:00:00Z"
+      },
+      "position": 41,
+      "senders": null,
+      "event": {
+        "seq": 42,
+        "channel": "team",
+        "type": "MESSAGE_POSTED",
+        "actorId": "system",
+        "createdAt": "2026-12-31T12:00:05.156517Z",
+        "mentions": [
+          "operator"
+        ],
+        "details": {
+          "kind": "COMMENT",
+          "body": "Hello"
+        },
+        "housekeeping": true
+      },
+      "expect": {
+        "rule": 2,
+        "notify": false
+      }
+    },
+    {
+      "name": "addressed: the operator's own message",
+      "settings": {
+        "messages": "addressed",
+        "approvals": true,
+        "repliesToMe": true,
+        "enabledAt": "2026-12-31T12:00:00Z"
+      },
+      "position": 41,
+      "senders": {
+        "root": "operator",
+        "parent": "operator"
+      },
+      "event": {
+        "seq": 42,
+        "channel": "team",
+        "type": "MESSAGE_POSTED",
+        "actorId": "operator",
+        "createdAt": "2026-12-31T12:00:05.156517Z",
+        "mentions": [
+          "operator"
+        ],
+        "details": {
+          "kind": "COMMENT",
+          "body": "Hello",
+          "threadSeq": 30
+        }
+      },
+      "expect": {
+        "rule": 2,
+        "notify": false
+      }
+    },
+    {
+      "name": "addressed: a task message that names the operator",
+      "settings": {
+        "messages": "addressed",
+        "approvals": true,
+        "repliesToMe": false,
+        "enabledAt": "2026-12-31T12:00:00Z"
+      },
+      "position": 41,
+      "senders": null,
+      "event": {
+        "seq": 42,
+        "channel": "team",
+        "type": "MESSAGE_POSTED",
+        "actorId": "codex-win",
+        "createdAt": "2026-12-31T12:00:05.156517Z",
+        "mentions": [
+          "operator"
+        ],
+        "details": {
+          "kind": "TASK",
+          "body": "Hello"
+        }
+      },
+      "expect": {
+        "rule": 2,
+        "notify": false
+      }
+    },
+    {
+      "name": "addressed: an approval request of the server itself",
+      "settings": {
+        "messages": "addressed",
+        "approvals": true,
+        "repliesToMe": false,
+        "enabledAt": "2026-12-31T12:00:00Z"
+      },
+      "position": 41,
+      "senders": null,
+      "event": {
+        "seq": 42,
+        "channel": "team",
+        "type": "MESSAGE_POSTED",
+        "actorId": "codex-win",
+        "createdAt": "2026-12-31T12:00:05.156517Z",
+        "mentions": [],
+        "details": {
+          "kind": "PERMISSION_REQUEST",
+          "body": "Hello"
+        },
+        "housekeeping": true
+      },
+      "expect": {
+        "rule": 2,
+        "notify": false
+      }
+    },
+    {
+      "name": "all: an event that is not a message",
+      "settings": {
+        "messages": "all",
+        "approvals": true,
+        "repliesToMe": false,
+        "enabledAt": "2026-12-31T12:00:00Z"
+      },
+      "position": 41,
+      "senders": null,
+      "event": {
+        "seq": 42,
+        "channel": "team",
+        "type": "DOCUMENT_UPDATED",
+        "actorId": "codex-win",
+        "createdAt": "2026-12-31T12:00:05.156517Z",
+        "mentions": [
+          "operator"
+        ],
+        "details": {}
+      },
+      "expect": {
+        "rule": 2,
+        "notify": false
+      }
+    },
+    {
+      "name": "all: an event of the server itself",
+      "settings": {
+        "messages": "all",
+        "approvals": true,
+        "repliesToMe": false,
+        "enabledAt": "2026-12-31T12:00:00Z"
+      },
+      "position": 41,
+      "senders": null,
+      "event": {
+        "seq": 42,
+        "channel": "team",
+        "type": "MESSAGE_POSTED",
+        "actorId": "system",
+        "createdAt": "2026-12-31T12:00:05.156517Z",
+        "mentions": [
+          "operator"
+        ],
+        "details": {
+          "kind": "COMMENT",
+          "body": "Hello"
+        },
+        "housekeeping": true
+      },
+      "expect": {
+        "rule": 2,
+        "notify": false
+      }
+    },
+    {
+      "name": "all: the operator's own message",
+      "settings": {
+        "messages": "all",
+        "approvals": true,
+        "repliesToMe": true,
+        "enabledAt": "2026-12-31T12:00:00Z"
+      },
+      "position": 41,
+      "senders": {
+        "root": "operator",
+        "parent": "operator"
+      },
+      "event": {
+        "seq": 42,
+        "channel": "team",
+        "type": "MESSAGE_POSTED",
+        "actorId": "operator",
+        "createdAt": "2026-12-31T12:00:05.156517Z",
+        "mentions": [
+          "operator"
+        ],
+        "details": {
+          "kind": "COMMENT",
+          "body": "Hello",
+          "threadSeq": 30
+        }
+      },
+      "expect": {
+        "rule": 2,
+        "notify": false
+      }
+    },
+    {
+      "name": "all: a task message that names the operator",
+      "settings": {
+        "messages": "all",
+        "approvals": true,
+        "repliesToMe": false,
+        "enabledAt": "2026-12-31T12:00:00Z"
+      },
+      "position": 41,
+      "senders": null,
+      "event": {
+        "seq": 42,
+        "channel": "team",
+        "type": "MESSAGE_POSTED",
+        "actorId": "codex-win",
+        "createdAt": "2026-12-31T12:00:05.156517Z",
+        "mentions": [
+          "operator"
+        ],
+        "details": {
+          "kind": "TASK",
+          "body": "Hello"
+        }
+      },
+      "expect": {
+        "rule": 2,
+        "notify": false
+      }
+    },
+    {
+      "name": "all: an approval request of the server itself",
+      "settings": {
+        "messages": "all",
+        "approvals": true,
+        "repliesToMe": false,
+        "enabledAt": "2026-12-31T12:00:00Z"
+      },
+      "position": 41,
+      "senders": null,
+      "event": {
+        "seq": 42,
+        "channel": "team",
+        "type": "MESSAGE_POSTED",
+        "actorId": "codex-win",
+        "createdAt": "2026-12-31T12:00:05.156517Z",
+        "mentions": [],
+        "details": {
+          "kind": "PERMISSION_REQUEST",
+          "body": "Hello"
+        },
+        "housekeeping": true
+      },
+      "expect": {
+        "rule": 2,
+        "notify": false
+      }
+    },
+    {
+      "name": "before notifications were turned on",
+      "settings": {
+        "messages": "all",
+        "approvals": true,
+        "repliesToMe": false,
+        "enabledAt": "2026-12-31T12:00:00Z"
+      },
+      "position": 41,
+      "senders": null,
+      "event": {
+        "seq": 42,
+        "channel": "team",
+        "type": "MESSAGE_POSTED",
+        "actorId": "codex-win",
+        "createdAt": "2026-12-31T11:59:59.999Z",
+        "mentions": [],
+        "details": {
+          "kind": "COMMENT",
+          "body": "Hello"
+        }
+      },
+      "expect": {
+        "rule": 3,
+        "notify": false
+      }
+    },
+    {
+      "name": "an approval request before notifications were turned on",
+      "settings": {
+        "messages": "all",
+        "approvals": true,
+        "repliesToMe": false,
+        "enabledAt": "2026-12-31T12:00:00Z"
+      },
+      "position": 41,
+      "senders": null,
+      "event": {
+        "seq": 42,
+        "channel": "team",
+        "type": "MESSAGE_POSTED",
+        "actorId": "codex-win",
+        "createdAt": "2026-12-31T11:59:59Z",
+        "mentions": [],
+        "details": {
+          "kind": "PERMISSION_REQUEST",
+          "body": "Hello"
+        }
+      },
+      "expect": {
+        "rule": 3,
+        "notify": false
+      }
+    },
+    {
+      "name": "at the moment when notifications were turned on",
+      "settings": {
+        "messages": "all",
+        "approvals": true,
+        "repliesToMe": false,
+        "enabledAt": "2026-12-31T12:00:00Z"
+      },
+      "position": 41,
+      "senders": null,
+      "event": {
+        "seq": 42,
+        "channel": "team",
+        "type": "MESSAGE_POSTED",
+        "actorId": "codex-win",
+        "createdAt": "2026-12-31T12:00:00Z",
+        "mentions": [],
+        "details": {
+          "kind": "COMMENT",
+          "body": "Hello"
+        }
+      },
+      "expect": {
+        "rule": 5,
+        "notify": true,
+        "content": {
+          "sender": "codex-win",
+          "channel": "team",
+          "text": "Hello"
+        }
+      }
+    },
+    {
+      "name": "a time without fractions of a second",
+      "settings": {
+        "messages": "all",
+        "approvals": true,
+        "repliesToMe": false,
+        "enabledAt": "2026-12-31T12:00:00Z"
+      },
+      "position": 41,
+      "senders": null,
+      "event": {
+        "seq": 42,
+        "channel": "team",
+        "type": "MESSAGE_POSTED",
+        "actorId": "codex-win",
+        "createdAt": "2026-12-31T12:00:01Z",
+        "mentions": [],
+        "details": {
+          "kind": "COMMENT",
+          "body": "Hello"
+        }
+      },
+      "expect": {
+        "rule": 5,
+        "notify": true,
+        "content": {
+          "sender": "codex-win",
+          "channel": "team",
+          "text": "Hello"
+        }
+      }
+    },
+    {
+      "name": "a time that cannot be read",
+      "settings": {
+        "messages": "all",
+        "approvals": true,
+        "repliesToMe": false,
+        "enabledAt": "2026-12-31T12:00:00Z"
+      },
+      "position": 41,
+      "senders": null,
+      "event": {
+        "seq": 42,
+        "channel": "team",
+        "type": "MESSAGE_POSTED",
+        "actorId": "codex-win",
+        "createdAt": "yesterday",
+        "mentions": [],
+        "details": {
+          "kind": "COMMENT",
+          "body": "Hello"
+        }
+      },
+      "expect": {
+        "rule": 3,
+        "notify": false
+      }
+    },
+    {
+      "name": "settings without the time",
+      "settings": {
+        "messages": "all",
+        "approvals": true,
+        "repliesToMe": false,
+        "enabledAt": ""
+      },
+      "position": 41,
+      "senders": null,
+      "event": {
+        "seq": 42,
+        "channel": "team",
+        "type": "MESSAGE_POSTED",
+        "actorId": "codex-win",
+        "createdAt": "2026-12-31T12:00:05.156517Z",
+        "mentions": [],
+        "details": {
+          "kind": "COMMENT",
+          "body": "Hello"
+        }
+      },
+      "expect": {
+        "rule": 3,
+        "notify": false
+      }
+    },
+    {
+      "name": "already handled",
+      "settings": {
+        "messages": "all",
+        "approvals": true,
+        "repliesToMe": false,
+        "enabledAt": "2026-12-31T12:00:00Z"
+      },
+      "position": 42,
+      "senders": null,
+      "event": {
+        "seq": 42,
+        "channel": "team",
+        "type": "MESSAGE_POSTED",
+        "actorId": "codex-win",
+        "createdAt": "2026-12-31T12:00:05.156517Z",
+        "mentions": [],
+        "details": {
+          "kind": "COMMENT",
+          "body": "Hello"
+        }
+      },
+      "expect": {
+        "rule": 3,
+        "notify": false
+      }
+    },
+    {
+      "name": "older than the last handled event",
+      "settings": {
+        "messages": "all",
+        "approvals": true,
+        "repliesToMe": false,
+        "enabledAt": "2026-12-31T12:00:00Z"
+      },
+      "position": 50,
+      "senders": null,
+      "event": {
+        "seq": 42,
+        "channel": "team",
+        "type": "MESSAGE_POSTED",
+        "actorId": "codex-win",
+        "createdAt": "2026-12-31T12:00:05.156517Z",
+        "mentions": [],
+        "details": {
+          "kind": "COMMENT",
+          "body": "Hello"
+        }
+      },
+      "expect": {
+        "rule": 3,
+        "notify": false
+      }
+    },
+    {
+      "name": "an approval request that is already handled",
+      "settings": {
+        "messages": "addressed",
+        "approvals": true,
+        "repliesToMe": false,
+        "enabledAt": "2026-12-31T12:00:00Z"
+      },
+      "position": 42,
+      "senders": null,
+      "event": {
+        "seq": 42,
+        "channel": "team",
+        "type": "MESSAGE_POSTED",
+        "actorId": "codex-win",
+        "createdAt": "2026-12-31T12:00:05.156517Z",
+        "mentions": [],
+        "details": {
+          "kind": "PERMISSION_REQUEST",
+          "body": "Hello"
+        }
+      },
+      "expect": {
+        "rule": 3,
+        "notify": false
+      }
+    },
+    {
+      "name": "addressed: approval request, switch on, with @operator, replies on",
+      "settings": {
+        "messages": "addressed",
+        "approvals": true,
+        "repliesToMe": true,
+        "enabledAt": "2026-12-31T12:00:00Z"
+      },
+      "position": 41,
+      "senders": {
+        "root": "operator",
+        "parent": "operator"
+      },
+      "event": {
+        "seq": 42,
+        "channel": "team",
+        "type": "MESSAGE_POSTED",
+        "actorId": "codex-win",
+        "createdAt": "2026-12-31T12:00:05.156517Z",
+        "mentions": [
+          "operator"
+        ],
+        "details": {
+          "kind": "PERMISSION_REQUEST",
+          "body": "@operator rm -rf build",
+          "subject": "Run rm",
+          "autoMentions": [],
+          "approval": {
+            "approvalId": "a1",
+            "command": "rm -rf build"
+          },
+          "threadSeq": 30
+        }
+      },
+      "expect": {
+        "rule": 4,
+        "notify": true,
+        "content": {
+          "sender": "",
+          "channel": "",
+          "text": "An approval is waiting"
+        }
+      }
+    },
+    {
+      "name": "addressed: approval request, switch on, with @operator, replies off",
+      "settings": {
+        "messages": "addressed",
+        "approvals": true,
+        "repliesToMe": false,
+        "enabledAt": "2026-12-31T12:00:00Z"
+      },
+      "position": 41,
+      "senders": {
+        "root": "operator",
+        "parent": "operator"
+      },
+      "event": {
+        "seq": 42,
+        "channel": "team",
+        "type": "MESSAGE_POSTED",
+        "actorId": "codex-win",
+        "createdAt": "2026-12-31T12:00:05.156517Z",
+        "mentions": [
+          "operator"
+        ],
+        "details": {
+          "kind": "PERMISSION_REQUEST",
+          "body": "@operator rm -rf build",
+          "subject": "Run rm",
+          "autoMentions": [],
+          "approval": {
+            "approvalId": "a1",
+            "command": "rm -rf build"
+          },
+          "threadSeq": 30
+        }
+      },
+      "expect": {
+        "rule": 4,
+        "notify": true,
+        "content": {
+          "sender": "",
+          "channel": "",
+          "text": "An approval is waiting"
+        }
+      }
+    },
+    {
+      "name": "addressed: approval request, switch on, without @operator, replies on",
+      "settings": {
+        "messages": "addressed",
+        "approvals": true,
+        "repliesToMe": true,
+        "enabledAt": "2026-12-31T12:00:00Z"
+      },
+      "position": 41,
+      "senders": {
+        "root": "operator",
+        "parent": "operator"
+      },
+      "event": {
+        "seq": 42,
+        "channel": "team",
+        "type": "MESSAGE_POSTED",
+        "actorId": "codex-win",
+        "createdAt": "2026-12-31T12:00:05.156517Z",
+        "mentions": [
+          "coordinator"
+        ],
+        "details": {
+          "kind": "PERMISSION_REQUEST",
+          "body": "rm -rf build",
+          "subject": "Run rm",
+          "autoMentions": [
+            "coordinator"
+          ],
+          "approval": {
+            "approvalId": "a1",
+            "command": "rm -rf build"
+          },
+          "threadSeq": 30
+        }
+      },
+      "expect": {
+        "rule": 4,
+        "notify": true,
+        "content": {
+          "sender": "",
+          "channel": "",
+          "text": "An approval is waiting"
+        }
+      }
+    },
+    {
+      "name": "addressed: approval request, switch on, without @operator, replies off",
+      "settings": {
+        "messages": "addressed",
+        "approvals": true,
+        "repliesToMe": false,
+        "enabledAt": "2026-12-31T12:00:00Z"
+      },
+      "position": 41,
+      "senders": {
+        "root": "operator",
+        "parent": "operator"
+      },
+      "event": {
+        "seq": 42,
+        "channel": "team",
+        "type": "MESSAGE_POSTED",
+        "actorId": "codex-win",
+        "createdAt": "2026-12-31T12:00:05.156517Z",
+        "mentions": [
+          "coordinator"
+        ],
+        "details": {
+          "kind": "PERMISSION_REQUEST",
+          "body": "rm -rf build",
+          "subject": "Run rm",
+          "autoMentions": [
+            "coordinator"
+          ],
+          "approval": {
+            "approvalId": "a1",
+            "command": "rm -rf build"
+          },
+          "threadSeq": 30
+        }
+      },
+      "expect": {
+        "rule": 4,
+        "notify": true,
+        "content": {
+          "sender": "",
+          "channel": "",
+          "text": "An approval is waiting"
+        }
+      }
+    },
+    {
+      "name": "addressed: approval request, switch off, with @operator, replies on",
+      "settings": {
+        "messages": "addressed",
+        "approvals": false,
+        "repliesToMe": true,
+        "enabledAt": "2026-12-31T12:00:00Z"
+      },
+      "position": 41,
+      "senders": {
+        "root": "operator",
+        "parent": "operator"
+      },
+      "event": {
+        "seq": 42,
+        "channel": "team",
+        "type": "MESSAGE_POSTED",
+        "actorId": "codex-win",
+        "createdAt": "2026-12-31T12:00:05.156517Z",
+        "mentions": [
+          "operator"
+        ],
+        "details": {
+          "kind": "PERMISSION_REQUEST",
+          "body": "@operator rm -rf build",
+          "subject": "Run rm",
+          "autoMentions": [],
+          "approval": {
+            "approvalId": "a1",
+            "command": "rm -rf build"
+          },
+          "threadSeq": 30
+        }
+      },
+      "expect": {
+        "rule": 4,
+        "notify": false
+      }
+    },
+    {
+      "name": "addressed: approval request, switch off, with @operator, replies off",
+      "settings": {
+        "messages": "addressed",
+        "approvals": false,
+        "repliesToMe": false,
+        "enabledAt": "2026-12-31T12:00:00Z"
+      },
+      "position": 41,
+      "senders": {
+        "root": "operator",
+        "parent": "operator"
+      },
+      "event": {
+        "seq": 42,
+        "channel": "team",
+        "type": "MESSAGE_POSTED",
+        "actorId": "codex-win",
+        "createdAt": "2026-12-31T12:00:05.156517Z",
+        "mentions": [
+          "operator"
+        ],
+        "details": {
+          "kind": "PERMISSION_REQUEST",
+          "body": "@operator rm -rf build",
+          "subject": "Run rm",
+          "autoMentions": [],
+          "approval": {
+            "approvalId": "a1",
+            "command": "rm -rf build"
+          },
+          "threadSeq": 30
+        }
+      },
+      "expect": {
+        "rule": 4,
+        "notify": false
+      }
+    },
+    {
+      "name": "addressed: approval request, switch off, without @operator, replies on",
+      "settings": {
+        "messages": "addressed",
+        "approvals": false,
+        "repliesToMe": true,
+        "enabledAt": "2026-12-31T12:00:00Z"
+      },
+      "position": 41,
+      "senders": {
+        "root": "operator",
+        "parent": "operator"
+      },
+      "event": {
+        "seq": 42,
+        "channel": "team",
+        "type": "MESSAGE_POSTED",
+        "actorId": "codex-win",
+        "createdAt": "2026-12-31T12:00:05.156517Z",
+        "mentions": [
+          "coordinator"
+        ],
+        "details": {
+          "kind": "PERMISSION_REQUEST",
+          "body": "rm -rf build",
+          "subject": "Run rm",
+          "autoMentions": [
+            "coordinator"
+          ],
+          "approval": {
+            "approvalId": "a1",
+            "command": "rm -rf build"
+          },
+          "threadSeq": 30
+        }
+      },
+      "expect": {
+        "rule": 4,
+        "notify": false
+      }
+    },
+    {
+      "name": "addressed: approval request, switch off, without @operator, replies off",
+      "settings": {
+        "messages": "addressed",
+        "approvals": false,
+        "repliesToMe": false,
+        "enabledAt": "2026-12-31T12:00:00Z"
+      },
+      "position": 41,
+      "senders": {
+        "root": "operator",
+        "parent": "operator"
+      },
+      "event": {
+        "seq": 42,
+        "channel": "team",
+        "type": "MESSAGE_POSTED",
+        "actorId": "codex-win",
+        "createdAt": "2026-12-31T12:00:05.156517Z",
+        "mentions": [
+          "coordinator"
+        ],
+        "details": {
+          "kind": "PERMISSION_REQUEST",
+          "body": "rm -rf build",
+          "subject": "Run rm",
+          "autoMentions": [
+            "coordinator"
+          ],
+          "approval": {
+            "approvalId": "a1",
+            "command": "rm -rf build"
+          },
+          "threadSeq": 30
+        }
+      },
+      "expect": {
+        "rule": 4,
+        "notify": false
+      }
+    },
+    {
+      "name": "all: approval request, switch on, with @operator, replies off",
+      "settings": {
+        "messages": "all",
+        "approvals": true,
+        "repliesToMe": false,
+        "enabledAt": "2026-12-31T12:00:00Z"
+      },
+      "position": 41,
+      "senders": {
+        "root": "operator",
+        "parent": "operator"
+      },
+      "event": {
+        "seq": 42,
+        "channel": "team",
+        "type": "MESSAGE_POSTED",
+        "actorId": "codex-win",
+        "createdAt": "2026-12-31T12:00:05.156517Z",
+        "mentions": [
+          "operator"
+        ],
+        "details": {
+          "kind": "PERMISSION_REQUEST",
+          "body": "@operator rm -rf build",
+          "subject": "Run rm",
+          "autoMentions": [],
+          "approval": {
+            "approvalId": "a1",
+            "command": "rm -rf build"
+          },
+          "threadSeq": 30
+        }
+      },
+      "expect": {
+        "rule": 4,
+        "notify": true,
+        "content": {
+          "sender": "",
+          "channel": "",
+          "text": "An approval is waiting"
+        }
+      }
+    },
+    {
+      "name": "all: approval request, switch on, without @operator, replies off",
+      "settings": {
+        "messages": "all",
+        "approvals": true,
+        "repliesToMe": false,
+        "enabledAt": "2026-12-31T12:00:00Z"
+      },
+      "position": 41,
+      "senders": {
+        "root": "operator",
+        "parent": "operator"
+      },
+      "event": {
+        "seq": 42,
+        "channel": "team",
+        "type": "MESSAGE_POSTED",
+        "actorId": "codex-win",
+        "createdAt": "2026-12-31T12:00:05.156517Z",
+        "mentions": [
+          "coordinator"
+        ],
+        "details": {
+          "kind": "PERMISSION_REQUEST",
+          "body": "rm -rf build",
+          "subject": "Run rm",
+          "autoMentions": [
+            "coordinator"
+          ],
+          "approval": {
+            "approvalId": "a1",
+            "command": "rm -rf build"
+          },
+          "threadSeq": 30
+        }
+      },
+      "expect": {
+        "rule": 4,
+        "notify": true,
+        "content": {
+          "sender": "",
+          "channel": "",
+          "text": "An approval is waiting"
+        }
+      }
+    },
+    {
+      "name": "all: approval request, switch off, with @operator, replies off",
+      "settings": {
+        "messages": "all",
+        "approvals": false,
+        "repliesToMe": false,
+        "enabledAt": "2026-12-31T12:00:00Z"
+      },
+      "position": 41,
+      "senders": {
+        "root": "operator",
+        "parent": "operator"
+      },
+      "event": {
+        "seq": 42,
+        "channel": "team",
+        "type": "MESSAGE_POSTED",
+        "actorId": "codex-win",
+        "createdAt": "2026-12-31T12:00:05.156517Z",
+        "mentions": [
+          "operator"
+        ],
+        "details": {
+          "kind": "PERMISSION_REQUEST",
+          "body": "@operator rm -rf build",
+          "subject": "Run rm",
+          "autoMentions": [],
+          "approval": {
+            "approvalId": "a1",
+            "command": "rm -rf build"
+          },
+          "threadSeq": 30
+        }
+      },
+      "expect": {
+        "rule": 4,
+        "notify": false
+      }
+    },
+    {
+      "name": "all: approval request, switch off, without @operator, replies off",
+      "settings": {
+        "messages": "all",
+        "approvals": false,
+        "repliesToMe": false,
+        "enabledAt": "2026-12-31T12:00:00Z"
+      },
+      "position": 41,
+      "senders": {
+        "root": "operator",
+        "parent": "operator"
+      },
+      "event": {
+        "seq": 42,
+        "channel": "team",
+        "type": "MESSAGE_POSTED",
+        "actorId": "codex-win",
+        "createdAt": "2026-12-31T12:00:05.156517Z",
+        "mentions": [
+          "coordinator"
+        ],
+        "details": {
+          "kind": "PERMISSION_REQUEST",
+          "body": "rm -rf build",
+          "subject": "Run rm",
+          "autoMentions": [
+            "coordinator"
+          ],
+          "approval": {
+            "approvalId": "a1",
+            "command": "rm -rf build"
+          },
+          "threadSeq": 30
+        }
+      },
+      "expect": {
+        "rule": 4,
+        "notify": false
+      }
+    },
+    {
+      "name": "all: a message to nobody",
+      "settings": {
+        "messages": "all",
+        "approvals": true,
+        "repliesToMe": false,
+        "enabledAt": "2026-12-31T12:00:00Z"
+      },
+      "position": 41,
+      "senders": null,
+      "event": {
+        "seq": 42,
+        "channel": "team",
+        "type": "MESSAGE_POSTED",
+        "actorId": "codex-win",
+        "createdAt": "2026-12-31T12:00:05.156517Z",
+        "mentions": [],
+        "details": {
+          "kind": "COMMENT",
+          "body": "Hello"
+        }
+      },
+      "expect": {
+        "rule": 5,
+        "notify": true,
+        "content": {
+          "sender": "codex-win",
+          "channel": "team",
+          "text": "Hello"
+        }
+      }
+    },
+    {
+      "name": "all: a message to an agent",
+      "settings": {
+        "messages": "all",
+        "approvals": true,
+        "repliesToMe": false,
+        "enabledAt": "2026-12-31T12:00:00Z"
+      },
+      "position": 41,
+      "senders": null,
+      "event": {
+        "seq": 42,
+        "channel": "team",
+        "type": "MESSAGE_POSTED",
+        "actorId": "codex-win",
+        "createdAt": "2026-12-31T12:00:05.156517Z",
+        "mentions": [
+          "claude-macos"
+        ],
+        "details": {
+          "kind": "COMMENT",
+          "body": "Hello"
+        }
+      },
+      "expect": {
+        "rule": 5,
+        "notify": true,
+        "content": {
+          "sender": "codex-win",
+          "channel": "team",
+          "text": "Hello"
+        }
+      }
+    },
+    {
+      "name": "all: a message to the operator",
+      "settings": {
+        "messages": "all",
+        "approvals": true,
+        "repliesToMe": false,
+        "enabledAt": "2026-12-31T12:00:00Z"
+      },
+      "position": 41,
+      "senders": null,
+      "event": {
+        "seq": 42,
+        "channel": "team",
+        "type": "MESSAGE_POSTED",
+        "actorId": "codex-win",
+        "createdAt": "2026-12-31T12:00:05.156517Z",
+        "mentions": [
+          "operator"
+        ],
+        "details": {
+          "kind": "COMMENT",
+          "body": "Hello"
+        }
+      },
+      "expect": {
+        "rule": 5,
+        "notify": true,
+        "content": {
+          "sender": "codex-win",
+          "channel": "team",
+          "text": "Hello"
+        }
+      }
+    },
+    {
+      "name": "all: a reply while the switch for replies is off",
+      "settings": {
+        "messages": "all",
+        "approvals": true,
+        "repliesToMe": false,
+        "enabledAt": "2026-12-31T12:00:00Z"
+      },
+      "position": 41,
+      "senders": {
+        "root": "gemini",
+        "parent": "gemini"
+      },
+      "event": {
+        "seq": 42,
+        "channel": "team",
+        "type": "MESSAGE_POSTED",
+        "actorId": "codex-win",
+        "createdAt": "2026-12-31T12:00:05.156517Z",
+        "mentions": [],
+        "details": {
+          "kind": "COMMENT",
+          "body": "Hello",
+          "threadSeq": 30
+        }
+      },
+      "expect": {
+        "rule": 5,
+        "notify": true,
+        "content": {
+          "sender": "codex-win",
+          "channel": "team",
+          "text": "Hello"
+        }
+      }
+    },
+    {
+      "name": "addressed: @operator, or the alias, which is stored as operator",
+      "settings": {
+        "messages": "addressed",
+        "approvals": true,
+        "repliesToMe": false,
+        "enabledAt": "2026-12-31T12:00:00Z"
+      },
+      "position": 41,
+      "senders": null,
+      "event": {
+        "seq": 42,
+        "channel": "team",
+        "type": "MESSAGE_POSTED",
+        "actorId": "codex-win",
+        "createdAt": "2026-12-31T12:00:05.156517Z",
+        "mentions": [
+          "operator"
+        ],
+        "details": {
+          "kind": "COMMENT",
+          "body": "@marcus please look"
+        }
+      },
+      "expect": {
+        "rule": 6,
+        "notify": true,
+        "content": {
+          "sender": "codex-win",
+          "channel": "team",
+          "text": "@marcus please look"
+        }
+      }
+    },
+    {
+      "name": "addressed: upper and lower case do not matter",
+      "settings": {
+        "messages": "addressed",
+        "approvals": true,
+        "repliesToMe": false,
+        "enabledAt": "2026-12-31T12:00:00Z"
+      },
+      "position": 41,
+      "senders": null,
+      "event": {
+        "seq": 42,
+        "channel": "team",
+        "type": "MESSAGE_POSTED",
+        "actorId": "codex-win",
+        "createdAt": "2026-12-31T12:00:05.156517Z",
+        "mentions": [
+          "Operator"
+        ],
+        "details": {
+          "kind": "COMMENT",
+          "body": "Hello"
+        }
+      },
+      "expect": {
+        "rule": 6,
+        "notify": true,
+        "content": {
+          "sender": "codex-win",
+          "channel": "team",
+          "text": "Hello"
+        }
+      }
+    },
+    {
+      "name": "addressed: the operator among others",
+      "settings": {
+        "messages": "addressed",
+        "approvals": true,
+        "repliesToMe": false,
+        "enabledAt": "2026-12-31T12:00:00Z"
+      },
+      "position": 41,
+      "senders": null,
+      "event": {
+        "seq": 42,
+        "channel": "team",
+        "type": "MESSAGE_POSTED",
+        "actorId": "codex-win",
+        "createdAt": "2026-12-31T12:00:05.156517Z",
+        "mentions": [
+          "gemini",
+          "operator",
+          "all"
+        ],
+        "details": {
+          "kind": "COMMENT",
+          "body": "Hello"
+        }
+      },
+      "expect": {
+        "rule": 6,
+        "notify": true,
+        "content": {
+          "sender": "codex-win",
+          "channel": "team",
+          "text": "Hello"
+        }
+      }
+    },
+    {
+      "name": "addressed: other automatic mentions do not matter",
+      "settings": {
+        "messages": "addressed",
+        "approvals": true,
+        "repliesToMe": false,
+        "enabledAt": "2026-12-31T12:00:00Z"
+      },
+      "position": 41,
+      "senders": {
+        "root": "gemini",
+        "parent": "gemini"
+      },
+      "event": {
+        "seq": 42,
+        "channel": "team",
+        "type": "MESSAGE_POSTED",
+        "actorId": "codex-win",
+        "createdAt": "2026-12-31T12:00:05.156517Z",
+        "mentions": [
+          "operator",
+          "gemini"
+        ],
+        "details": {
+          "kind": "COMMENT",
+          "body": "Hello",
+          "autoMentions": [
+            "gemini"
+          ],
+          "threadSeq": 30
+        }
+      },
+      "expect": {
+        "rule": 6,
+        "notify": true,
+        "content": {
+          "sender": "codex-win",
+          "channel": "team",
+          "text": "Hello"
+        }
+      }
+    },
+    {
+      "name": "addressed: named in a reply, the switch for replies is on",
+      "settings": {
+        "messages": "addressed",
+        "approvals": true,
+        "repliesToMe": true,
+        "enabledAt": "2026-12-31T12:00:00Z"
+      },
+      "position": 41,
+      "senders": {
+        "root": "operator",
+        "parent": "operator"
+      },
+      "event": {
+        "seq": 42,
+        "channel": "team",
+        "type": "MESSAGE_POSTED",
+        "actorId": "codex-win",
+        "createdAt": "2026-12-31T12:00:05.156517Z",
+        "mentions": [
+          "operator"
+        ],
+        "details": {
+          "kind": "COMMENT",
+          "body": "Hello",
+          "threadSeq": 30
+        }
+      },
+      "expect": {
+        "rule": 6,
+        "notify": true,
+        "content": {
+          "sender": "codex-win",
+          "channel": "team",
+          "text": "Hello"
+        }
+      }
+    },
+    {
+      "name": "addressed: @all does not name the operator",
+      "settings": {
+        "messages": "addressed",
+        "approvals": true,
+        "repliesToMe": false,
+        "enabledAt": "2026-12-31T12:00:00Z"
+      },
+      "position": 41,
+      "senders": null,
+      "event": {
+        "seq": 42,
+        "channel": "team",
+        "type": "MESSAGE_POSTED",
+        "actorId": "codex-win",
+        "createdAt": "2026-12-31T12:00:05.156517Z",
+        "mentions": [
+          "all"
+        ],
+        "details": {
+          "kind": "COMMENT",
+          "body": "Hello"
+        }
+      },
+      "expect": {
+        "rule": 7,
+        "notify": false
+      }
+    },
+    {
+      "name": "addressed: nobody is named",
+      "settings": {
+        "messages": "addressed",
+        "approvals": true,
+        "repliesToMe": false,
+        "enabledAt": "2026-12-31T12:00:00Z"
+      },
+      "position": 41,
+      "senders": null,
+      "event": {
+        "seq": 42,
+        "channel": "team",
+        "type": "MESSAGE_POSTED",
+        "actorId": "codex-win",
+        "createdAt": "2026-12-31T12:00:05.156517Z",
+        "mentions": [],
+        "details": {
+          "kind": "COMMENT",
+          "body": "Hello"
+        }
+      },
+      "expect": {
+        "rule": 7,
+        "notify": false
+      }
+    },
+    {
+      "name": "addressed: only an agent is named",
+      "settings": {
+        "messages": "addressed",
+        "approvals": true,
+        "repliesToMe": false,
+        "enabledAt": "2026-12-31T12:00:00Z"
+      },
+      "position": 41,
+      "senders": null,
+      "event": {
+        "seq": 42,
+        "channel": "team",
+        "type": "MESSAGE_POSTED",
+        "actorId": "codex-win",
+        "createdAt": "2026-12-31T12:00:05.156517Z",
+        "mentions": [
+          "gemini"
+        ],
+        "details": {
+          "kind": "COMMENT",
+          "body": "Hello"
+        }
+      },
+      "expect": {
+        "rule": 7,
+        "notify": false
+      }
+    },
+    {
+      "name": "addressed: only the text names the operator",
+      "settings": {
+        "messages": "addressed",
+        "approvals": true,
+        "repliesToMe": false,
+        "enabledAt": "2026-12-31T12:00:00Z"
+      },
+      "position": 41,
+      "senders": null,
+      "event": {
+        "seq": 42,
+        "channel": "team",
+        "type": "MESSAGE_POSTED",
+        "actorId": "codex-win",
+        "createdAt": "2026-12-31T12:00:05.156517Z",
+        "mentions": [],
+        "details": {
+          "kind": "COMMENT",
+          "body": "@operator look"
+        }
+      },
+      "expect": {
+        "rule": 7,
+        "notify": false
+      }
+    },
+    {
+      "name": "addressed: a name that contains operator",
+      "settings": {
+        "messages": "addressed",
+        "approvals": true,
+        "repliesToMe": false,
+        "enabledAt": "2026-12-31T12:00:00Z"
+      },
+      "position": 41,
+      "senders": null,
+      "event": {
+        "seq": 42,
+        "channel": "team",
+        "type": "MESSAGE_POSTED",
+        "actorId": "codex-win",
+        "createdAt": "2026-12-31T12:00:05.156517Z",
+        "mentions": [
+          "operator2",
+          "my-operator"
+        ],
+        "details": {
+          "kind": "COMMENT",
+          "body": "Hello"
+        }
+      },
+      "expect": {
+        "rule": 7,
+        "notify": false
+      }
+    },
+    {
+      "name": "addressed: only an automatic mention",
+      "settings": {
+        "messages": "addressed",
+        "approvals": true,
+        "repliesToMe": false,
+        "enabledAt": "2026-12-31T12:00:00Z"
+      },
+      "position": 41,
+      "senders": {
+        "root": "gemini",
+        "parent": "gemini"
+      },
+      "event": {
+        "seq": 42,
+        "channel": "team",
+        "type": "MESSAGE_POSTED",
+        "actorId": "codex-win",
+        "createdAt": "2026-12-31T12:00:05.156517Z",
+        "mentions": [
+          "operator"
+        ],
+        "details": {
+          "kind": "COMMENT",
+          "body": "Hello",
+          "autoMentions": [
+            "Operator"
+          ],
+          "threadSeq": 30
+        }
+      },
+      "expect": {
+        "rule": 7,
+        "notify": false
+      }
+    },
+    {
+      "name": "replies on: in a thread that the operator started",
+      "settings": {
+        "messages": "addressed",
+        "approvals": true,
+        "repliesToMe": true,
+        "enabledAt": "2026-12-31T12:00:00Z"
+      },
+      "position": 41,
+      "senders": {
+        "root": "operator",
+        "parent": "gemini"
+      },
+      "event": {
+        "seq": 42,
+        "channel": "team",
+        "type": "MESSAGE_POSTED",
+        "actorId": "codex-win",
+        "createdAt": "2026-12-31T12:00:05.156517Z",
+        "mentions": [],
+        "details": {
+          "kind": "COMMENT",
+          "body": "Hello",
+          "threadSeq": 30,
+          "replyToSeq": 35
+        }
+      },
+      "expect": {
+        "rule": 7,
+        "notify": true,
+        "content": {
+          "sender": "codex-win",
+          "channel": "team",
+          "text": "Hello"
+        }
+      }
+    },
+    {
+      "name": "replies on: directly to a message of the operator",
+      "settings": {
+        "messages": "addressed",
+        "approvals": true,
+        "repliesToMe": true,
+        "enabledAt": "2026-12-31T12:00:00Z"
+      },
+      "position": 41,
+      "senders": {
+        "root": "gemini",
+        "parent": "operator"
+      },
+      "event": {
+        "seq": 42,
+        "channel": "team",
+        "type": "MESSAGE_POSTED",
+        "actorId": "codex-win",
+        "createdAt": "2026-12-31T12:00:05.156517Z",
+        "mentions": [],
+        "details": {
+          "kind": "COMMENT",
+          "body": "Hello",
+          "threadSeq": 30,
+          "replyToSeq": 35
+        }
+      },
+      "expect": {
+        "rule": 7,
+        "notify": true,
+        "content": {
+          "sender": "codex-win",
+          "channel": "team",
+          "text": "Hello"
+        }
+      }
+    },
+    {
+      "name": "replies on: an automatic mention does not prevent it",
+      "settings": {
+        "messages": "addressed",
+        "approvals": true,
+        "repliesToMe": true,
+        "enabledAt": "2026-12-31T12:00:00Z"
+      },
+      "position": 41,
+      "senders": {
+        "root": "operator",
+        "parent": "operator"
+      },
+      "event": {
+        "seq": 42,
+        "channel": "team",
+        "type": "MESSAGE_POSTED",
+        "actorId": "codex-win",
+        "createdAt": "2026-12-31T12:00:05.156517Z",
+        "mentions": [
+          "operator"
+        ],
+        "details": {
+          "kind": "COMMENT",
+          "body": "Hello",
+          "autoMentions": [
+            "operator"
+          ],
+          "threadSeq": 30
+        }
+      },
+      "expect": {
+        "rule": 7,
+        "notify": true,
+        "content": {
+          "sender": "codex-win",
+          "channel": "team",
+          "text": "Hello"
+        }
+      }
+    },
+    {
+      "name": "replies on: a thread without the operator",
+      "settings": {
+        "messages": "addressed",
+        "approvals": true,
+        "repliesToMe": true,
+        "enabledAt": "2026-12-31T12:00:00Z"
+      },
+      "position": 41,
+      "senders": {
+        "root": "gemini",
+        "parent": "codex-win"
+      },
+      "event": {
+        "seq": 42,
+        "channel": "team",
+        "type": "MESSAGE_POSTED",
+        "actorId": "codex-win",
+        "createdAt": "2026-12-31T12:00:05.156517Z",
+        "mentions": [],
+        "details": {
+          "kind": "COMMENT",
+          "body": "Hello",
+          "threadSeq": 30,
+          "replyToSeq": 35
+        }
+      },
+      "expect": {
+        "rule": 7,
+        "notify": false
+      }
+    },
+    {
+      "name": "replies on: the senders are unknown",
+      "settings": {
+        "messages": "addressed",
+        "approvals": true,
+        "repliesToMe": true,
+        "enabledAt": "2026-12-31T12:00:00Z"
+      },
+      "position": 41,
+      "senders": null,
+      "event": {
+        "seq": 42,
+        "channel": "team",
+        "type": "MESSAGE_POSTED",
+        "actorId": "codex-win",
+        "createdAt": "2026-12-31T12:00:05.156517Z",
+        "mentions": [],
+        "details": {
+          "kind": "COMMENT",
+          "body": "Hello",
+          "threadSeq": 30
+        }
+      },
+      "expect": {
+        "rule": 7,
+        "notify": false
+      }
+    },
+    {
+      "name": "replies on: a message outside a thread",
+      "settings": {
+        "messages": "addressed",
+        "approvals": true,
+        "repliesToMe": true,
+        "enabledAt": "2026-12-31T12:00:00Z"
+      },
+      "position": 41,
+      "senders": {
+        "root": "operator",
+        "parent": "operator"
+      },
+      "event": {
+        "seq": 42,
+        "channel": "team",
+        "type": "MESSAGE_POSTED",
+        "actorId": "codex-win",
+        "createdAt": "2026-12-31T12:00:05.156517Z",
+        "mentions": [],
+        "details": {
+          "kind": "COMMENT",
+          "body": "Hello"
+        }
+      },
+      "expect": {
+        "rule": 7,
+        "notify": false
+      }
+    },
+    {
+      "name": "replies off: in a thread that the operator started",
+      "settings": {
+        "messages": "addressed",
+        "approvals": true,
+        "repliesToMe": false,
+        "enabledAt": "2026-12-31T12:00:00Z"
+      },
+      "position": 41,
+      "senders": {
+        "root": "operator",
+        "parent": "operator"
+      },
+      "event": {
+        "seq": 42,
+        "channel": "team",
+        "type": "MESSAGE_POSTED",
+        "actorId": "codex-win",
+        "createdAt": "2026-12-31T12:00:05.156517Z",
+        "mentions": [],
+        "details": {
+          "kind": "COMMENT",
+          "body": "Hello",
+          "threadSeq": 30
+        }
+      },
+      "expect": {
+        "rule": 7,
+        "notify": false
+      }
+    },
+    {
+      "name": "text: subject and summary are not shown",
+      "settings": {
+        "messages": "all",
+        "approvals": true,
+        "repliesToMe": false,
+        "enabledAt": "2026-12-31T12:00:00Z"
+      },
+      "position": 41,
+      "senders": null,
+      "event": {
+        "seq": 42,
+        "channel": "team",
+        "type": "MESSAGE_POSTED",
+        "actorId": "codex-win",
+        "createdAt": "2026-12-31T12:00:05.156517Z",
+        "mentions": [],
+        "details": {
+          "kind": "COMMENT",
+          "body": "The body",
+          "subject": "The subject"
+        },
+        "summary": "The summary"
+      },
+      "expect": {
+        "rule": 5,
+        "notify": true,
+        "content": {
+          "sender": "codex-win",
+          "channel": "team",
+          "text": "The body"
+        }
+      }
+    },
+    {
+      "name": "text: one line",
+      "settings": {
+        "messages": "all",
+        "approvals": true,
+        "repliesToMe": false,
+        "enabledAt": "2026-12-31T12:00:00Z"
+      },
+      "position": 41,
+      "senders": null,
+      "event": {
+        "seq": 42,
+        "channel": "team",
+        "type": "MESSAGE_POSTED",
+        "actorId": "codex-win",
+        "createdAt": "2026-12-31T12:00:05.156517Z",
+        "mentions": [],
+        "details": {
+          "kind": "COMMENT",
+          "body": "  One\r\n\n\ttwo\u00a0three\u0000 "
+        }
+      },
+      "expect": {
+        "rule": 5,
+        "notify": true,
+        "content": {
+          "sender": "codex-win",
+          "channel": "team",
+          "text": "One two three"
+        }
+      }
+    },
+    {
+      "name": "text: marks for the direction of the text are removed",
+      "settings": {
+        "messages": "all",
+        "approvals": true,
+        "repliesToMe": false,
+        "enabledAt": "2026-12-31T12:00:00Z"
+      },
+      "position": 41,
+      "senders": null,
+      "event": {
+        "seq": 42,
+        "channel": "team",
+        "type": "MESSAGE_POSTED",
+        "actorId": "codex-win",
+        "createdAt": "2026-12-31T12:00:05.156517Z",
+        "mentions": [],
+        "details": {
+          "kind": "COMMENT",
+          "body": "a\u202eb\u2066c\u2069"
+        }
+      },
+      "expect": {
+        "rule": 5,
+        "notify": true,
+        "content": {
+          "sender": "codex-win",
+          "channel": "team",
+          "text": "abc"
+        }
+      }
+    },
+    {
+      "name": "text: Markdown is not interpreted",
+      "settings": {
+        "messages": "all",
+        "approvals": true,
+        "repliesToMe": false,
+        "enabledAt": "2026-12-31T12:00:00Z"
+      },
+      "position": 41,
+      "senders": null,
+      "event": {
+        "seq": 42,
+        "channel": "team",
+        "type": "MESSAGE_POSTED",
+        "actorId": "codex-win",
+        "createdAt": "2026-12-31T12:00:05.156517Z",
+        "mentions": [],
+        "details": {
+          "kind": "COMMENT",
+          "body": "**Done** <b>x</b> [a](https://example.com)"
+        }
+      },
+      "expect": {
+        "rule": 5,
+        "notify": true,
+        "content": {
+          "sender": "codex-win",
+          "channel": "team",
+          "text": "**Done** <b>x</b> [a](https://example.com)"
+        }
+      }
+    },
+    {
+      "name": "text: 120 characters stay",
+      "settings": {
+        "messages": "all",
+        "approvals": true,
+        "repliesToMe": false,
+        "enabledAt": "2026-12-31T12:00:00Z"
+      },
+      "position": 41,
+      "senders": null,
+      "event": {
+        "seq": 42,
+        "channel": "team",
+        "type": "MESSAGE_POSTED",
+        "actorId": "codex-win",
+        "createdAt": "2026-12-31T12:00:05.156517Z",
+        "mentions": [],
+        "details": {
+          "kind": "COMMENT",
+          "body": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+        }
+      },
+      "expect": {
+        "rule": 5,
+        "notify": true,
+        "content": {
+          "sender": "codex-win",
+          "channel": "team",
+          "text": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+        }
+      }
+    },
+    {
+      "name": "text: 121 characters are cut",
+      "settings": {
+        "messages": "all",
+        "approvals": true,
+        "repliesToMe": false,
+        "enabledAt": "2026-12-31T12:00:00Z"
+      },
+      "position": 41,
+      "senders": null,
+      "event": {
+        "seq": 42,
+        "channel": "team",
+        "type": "MESSAGE_POSTED",
+        "actorId": "codex-win",
+        "createdAt": "2026-12-31T12:00:05.156517Z",
+        "mentions": [],
+        "details": {
+          "kind": "COMMENT",
+          "body": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+        }
+      },
+      "expect": {
+        "rule": 5,
+        "notify": true,
+        "content": {
+          "sender": "codex-win",
+          "channel": "team",
+          "text": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+        }
+      }
+    },
+    {
+      "name": "text: the length counts code points, not UTF-16 units",
+      "settings": {
+        "messages": "all",
+        "approvals": true,
+        "repliesToMe": false,
+        "enabledAt": "2026-12-31T12:00:00Z"
+      },
+      "position": 41,
+      "senders": null,
+      "event": {
+        "seq": 42,
+        "channel": "team",
+        "type": "MESSAGE_POSTED",
+        "actorId": "codex-win",
+        "createdAt": "2026-12-31T12:00:05.156517Z",
+        "mentions": [],
+        "details": {
+          "kind": "COMMENT",
+          "body": "\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f"
+        }
+      },
+      "expect": {
+        "rule": 5,
+        "notify": true,
+        "content": {
+          "sender": "codex-win",
+          "channel": "team",
+          "text": "\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f"
+        }
+      }
+    },
+    {
+      "name": "text: a message without its body",
+      "settings": {
+        "messages": "all",
+        "approvals": true,
+        "repliesToMe": false,
+        "enabledAt": "2026-12-31T12:00:00Z"
+      },
+      "position": 41,
+      "senders": null,
+      "event": {
+        "seq": 42,
+        "channel": "team",
+        "type": "MESSAGE_POSTED",
+        "actorId": "codex-win",
+        "createdAt": "2026-12-31T12:00:05.156517Z",
+        "mentions": [],
+        "details": {
+          "kind": "COMMENT"
+        }
+      },
+      "expect": {
+        "rule": 5,
+        "notify": true,
+        "content": {
+          "sender": "codex-win",
+          "channel": "team",
+          "text": ""
+        }
+      }
+    },
+    {
+      "name": "text: another event with an approval shows only sender and channel",
+      "settings": {
+        "messages": "all",
+        "approvals": true,
+        "repliesToMe": false,
+        "enabledAt": "2026-12-31T12:00:00Z"
+      },
+      "position": 41,
+      "senders": null,
+      "event": {
+        "seq": 42,
+        "channel": "team",
+        "type": "MESSAGE_POSTED",
+        "actorId": "codex-win",
+        "createdAt": "2026-12-31T12:00:05.156517Z",
+        "mentions": [],
+        "details": {
+          "kind": "DECISION",
+          "body": "Allowed: rm -rf build",
+          "approval": {
+            "approvalId": "a1",
+            "state": "ALLOWED"
+          }
+        }
+      },
+      "expect": {
+        "rule": 5,
+        "notify": true,
+        "content": {
+          "sender": "codex-win",
+          "channel": "team",
+          "text": ""
+        }
+      }
+    },
+    {
+      "name": "text: the same if the operator is named",
+      "settings": {
+        "messages": "addressed",
+        "approvals": true,
+        "repliesToMe": false,
+        "enabledAt": "2026-12-31T12:00:00Z"
+      },
+      "position": 41,
+      "senders": null,
+      "event": {
+        "seq": 42,
+        "channel": "team",
+        "type": "MESSAGE_POSTED",
+        "actorId": "codex-win",
+        "createdAt": "2026-12-31T12:00:05.156517Z",
+        "mentions": [
+          "operator"
+        ],
+        "details": {
+          "kind": "COMMENT",
+          "body": "@operator rm -rf build",
+          "approval": {
+            "approvalId": "a1"
+          }
+        }
+      },
+      "expect": {
+        "rule": 6,
+        "notify": true,
+        "content": {
+          "sender": "codex-win",
+          "channel": "team",
+          "text": ""
+        }
+      }
+    }
+  ],
+  "summaries": [
+    {
+      "name": "0 hits",
+      "hits": 0,
+      "shown": 0,
+      "text": null
+    },
+    {
+      "name": "1 hits",
+      "hits": 1,
+      "shown": 1,
+      "text": null
+    },
+    {
+      "name": "3 hits",
+      "hits": 3,
+      "shown": 3,
+      "text": null
+    },
+    {
+      "name": "4 hits",
+      "hits": 4,
+      "shown": 1,
+      "text": "4 new messages"
+    },
+    {
+      "name": "12 hits",
+      "hits": 12,
+      "shown": 1,
+      "text": "12 new messages"
+    }
+  ]
+}
