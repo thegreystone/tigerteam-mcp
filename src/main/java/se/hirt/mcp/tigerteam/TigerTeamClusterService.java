@@ -1680,8 +1680,8 @@ public class TigerTeamClusterService {
 					resolvedAgentVersion, resolvedMcpProto, myServerVersion, myProtoVersion, recentEventLimit);
 			eventHub.rememberAgentToken(localJoin.member().channel(), localJoin.member().agentId(),
 					localJoin.reconnectToken(), TigerTeamEventHub.joinedAtSeq(localJoin));
-			return new JoinResult(localJoin.createdChannel(), localJoin.member(), localJoin.state(),
-					localJoin.reconnectToken(), workerLoopHint());
+			return withWatchCommands(new JoinResult(localJoin.createdChannel(), localJoin.member(), localJoin.state(),
+					localJoin.reconnectToken(), workerLoopHint()));
 		}
 		boolean hasProvidedToken = reconnectToken != null && !reconnectToken.isBlank();
 		String spokeMintedToken = hasProvidedToken ? null : TigerTeamTlsAndAuth.randomHex(24);
@@ -1735,7 +1735,33 @@ public class TigerTeamClusterService {
 		eventHub.rememberAgentToken(finalRes.member().channel(), finalRes.member().agentId(), finalToken,
 				TigerTeamEventHub.joinedAtSeq(finalRes));
 
-		return finalRes;
+		return withWatchCommands(finalRes);
+	}
+
+	/** The program in the commands for listeners. */
+	List<String> watchProgram = WatchCommands.program();
+
+	/**
+	 * The caller listens at this node, so this node adds the commands and not the Hub. The join is
+	 * saved already, and only this answer has the token. So a problem here must not lose it.
+	 */
+	private JoinResult withWatchCommands(JoinResult res) {
+		if (res.member() == null || res.state() == null || res.state().channel() == null)
+			return res;
+		var member = res.member();
+		try {
+			// The ID of a new Spoke is temporary until its first snapshot. It has no commands before that.
+			var target = new WatchCommands.Target(localBaseUrl, adoptedClusterId(), member.channel(), member.agentId(),
+					res.state().channel().lastEventSeq(), HistoryResets.counter(store.historyResets()),
+					store.storageInstanceId());
+			boolean windows = "Windows".equals(PlatformInfo.localOs());
+			return new JoinResult(res.createdChannel(), member, res.state(), res.reconnectToken(), res.workerLoopHint(),
+					WatchCommands.claude(watchProgram, target, windows),
+					WatchCommands.codex(watchProgram, target, member.worktree(), windows));
+		} catch (RuntimeException e) {
+			LOG.warnf(e, "No commands for a listener in the answer to %s", member.agentId());
+			return res;
+		}
 	}
 
 	/**
@@ -2357,6 +2383,17 @@ public class TigerTeamClusterService {
 	}
 
 	private Object runOperatorApproval(Map<String, Object> args, String via) {
+		try {
+			return OperatorAuth.with("console-token".equals(via) ? OperatorAuth.TOKEN : OperatorAuth.LOOPBACK,
+					() -> applyOperatorApproval(args, via));
+		} catch (RuntimeException e) {
+			throw e;
+		} catch (Exception e) {
+			throw new IllegalStateException(e.getMessage(), e);
+		}
+	}
+
+	private Object applyOperatorApproval(Map<String, Object> args, String via) {
 		String channel = str(args.get("channel"));
 		if ("policy".equals(args.get("action")))
 			return store.approvals()

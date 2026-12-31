@@ -34,6 +34,7 @@ import io.quarkus.runtime.annotations.QuarkusMain;
 import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
+import java.nio.charset.StandardCharsets;
 import java.util.Map;
 import java.util.Properties;
 import java.util.function.IntPredicate;
@@ -74,9 +75,62 @@ public final class TigerTeamMain {
 			System.exit(TigerTeamApprovalHook.run(args, System.in, System.out, System.err));
 			return;
 		}
+		// Before anything opens the data directory. A question must not start a server.
+		String answer = answerOnly(args);
+		if (answer != null) {
+			System.out.print(answer);
+			System.out.flush();
+			System.exit(0);
+			return;
+		}
 		applyZeroConfigBootstrap(args, System.console() != null, System.getenv(), System.getProperties(),
 				TigerTeamMain::isTcpPortAvailable);
 		Quarkus.run(args);
+	}
+
+	static final String HELP = """
+			Usage: tigerteam-mcp-server [OPTION]...
+			Without options, it serves MCP over stdin and stdout if a harness starts it, and HTTP with the web
+			console at http://127.0.0.1:8089 if you start it in a terminal.
+
+			  --stdio                 always serve MCP over stdin and stdout
+			  --daemon, --http-only   never serve MCP over stdin and stdout
+			  --port=PORT             port of the web console and of /mcp (default 8089, or a free one)
+			  --host=ADDRESS          address for that port (default 127.0.0.1)
+			  --data-dir=DIR          data directory (default ~/.tigerteam-mcp)
+			  --hub=URL               address of the Hub
+			  --auth-token=TOKEN      shared secret of the cluster, turns on the encrypted LAN listener
+			  --operator-token=TOKEN  password for the web console
+			  --lan-port=PORT         port of the LAN listener (default 18089)
+			  --no-lan                no LAN listener
+
+			Other modes, each with its own --help:
+			  --watch                 wait for events of a running server
+			  --watch --codex         start turns in a Codex thread
+			  --approval-hook         ask the channel to approve a tool call
+
+			  -h, --help              show this text
+			  -V, --version           show the version
+
+			Other local users can see the arguments of a process. TIGERTEAM_AUTH_TOKEN and
+			TIGERTEAM_OPERATOR_TOKEN set the two secrets without that.
+			""";
+
+	/** The text for --help or --version, or null if the server has to start. */
+	static String answerOnly(String[] args) {
+		var given = java.util.Arrays.asList(args);
+		if (given.contains("--help") || given.contains("-h"))
+			return HELP;
+		return given.contains("--version") || given.contains("-V") ? "tigerteam-mcp-server " + version() + "\n" : null;
+	}
+
+	/** From the build, because the configuration is not there before the server starts. */
+	static String version() {
+		try (var in = TigerTeamMain.class.getResourceAsStream("/tigerteam-version.txt")) {
+			return in == null ? "unknown" : new String(in.readAllBytes(), StandardCharsets.UTF_8).trim();
+		} catch (IOException e) {
+			return "unknown";
+		}
 	}
 
 	static void applyZeroConfigBootstrap(

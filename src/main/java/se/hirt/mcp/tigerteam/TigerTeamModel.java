@@ -906,9 +906,16 @@ public final class TigerTeamModel {
 
 	@RegisterForReflection
 	public record JoinResult(boolean createdChannel, ChannelMember member, ChannelState state, String reconnectToken,
-			String workerLoopHint) {
+			String workerLoopHint, String watchCommand, String codexWatchCommand) {
 		public JoinResult {
 			workerLoopHint = workerLoopHint == null ? "" : workerLoopHint;
+			watchCommand = watchCommand == null ? "" : watchCommand;
+			codexWatchCommand = codexWatchCommand == null ? "" : codexWatchCommand;
+		}
+
+		public JoinResult(boolean createdChannel, ChannelMember member, ChannelState state, String reconnectToken,
+				String workerLoopHint) {
+			this(createdChannel, member, state, reconnectToken, workerLoopHint, "", "");
 		}
 
 		public JoinResult(boolean createdChannel, ChannelMember member, ChannelState state, String reconnectToken) {

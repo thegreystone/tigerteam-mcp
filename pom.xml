@@ -111,6 +111,16 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
     </dependencies>
 
     <build>
+        <resources>
+            <resource>
+                <directory>src/main/resources</directory>
+            </resource>
+            <!-- Holds the version for the version option, which must not start Quarkus -->
+            <resource>
+                <directory>src/main/resources-filtered</directory>
+                <filtering>true</filtering>
+            </resource>
+        </resources>
         <plugins>
             <!-- Formatting: Eclipse JDT profile borrowed from OpenJDK Mission Control
                  (config/formatter/tigerteam-mcp-formatting.xml: tabs, 120 columns). `mvn spotless:apply`

@@ -6848,7 +6848,11 @@ public class TigerTeamStore implements AutoCloseable {
 	ChannelEvent insertEvent(
 		Connection conn, String channel, EventType type, String actorId, String targetId, String summary,
 		Map<String, Object> details, List<String> mentions, String now, boolean housekeeping) throws SQLException {
-		String detailsJson = toJson(details != null ? details : Map.of());
+		Map<String, Object> stored = details != null ? new LinkedHashMap<>(details) : new LinkedHashMap<>();
+		// The server also uses the operator's name for what it does by itself.
+		if (TigerTeamModel.OPERATOR_ACTOR.equals(actorId) && !housekeeping)
+			OperatorAuth.mark(stored);
+		String detailsJson = toJson(stored);
 		String mentionsJson = toJson(mentions != null ? mentions : List.of());
 		long seq;
 		long channelSeq = nextChannelSeqInTx(conn, channel);
@@ -6874,8 +6878,7 @@ public class TigerTeamStore implements AutoCloseable {
 				seq = keys.next() ? keys.getLong(1) : 0L;
 			}
 		}
-		return new ChannelEvent(seq, channel, type, actorId, targetId, summary,
-				details != null ? Collections.unmodifiableMap(new LinkedHashMap<>(details)) : Map.of(),
+		return new ChannelEvent(seq, channel, type, actorId, targetId, summary, Collections.unmodifiableMap(stored),
 				mentions != null ? List.copyOf(mentions) : List.of(), now, channelSeq,
 				housekeeping ? Boolean.TRUE : null);
 	}

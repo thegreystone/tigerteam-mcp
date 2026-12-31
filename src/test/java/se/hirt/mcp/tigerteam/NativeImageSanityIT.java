@@ -35,6 +35,7 @@ import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 
 import java.io.ByteArrayOutputStream;
+import java.io.File;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.URI;
@@ -81,6 +82,31 @@ class NativeImageSanityIT {
 			"agentGuid\\\\?\"\\s*:\\s*\\\\?\"([0-9a-f]{8}-[0-9a-f]{4}-8[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})\\\\?\"");
 
 	private final ObjectMapper mapper = new ObjectMapper();
+
+	@Test
+	@EnabledIfSystemProperty(named = "native.image.path", matches = ".+")
+	void helpAndVersionLeaveTheDataDirectoryAlone(
+		@TempDir
+		Path dir) throws Exception {
+		Path data = dir.resolve("data");
+		for (String flag : List.of("--version", "-V", "--help", "-h")) {
+			var builder = new ProcessBuilder(
+					Path.of(System.getProperty("native.image.path")).toAbsolutePath().toString(), flag);
+			builder.environment().put("TIGERTEAM_DATA_DIR", data.toString());
+			Process p = builder.start();
+			try {
+				assertTrue(p.waitFor(10, java.util.concurrent.TimeUnit.SECONDS), flag + " did not end");
+				String text = new String(p.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+				assertEquals(0, p.exitValue(), text);
+				assertTrue(flag.toLowerCase().contains("v")
+						? text.matches("tigerteam-mcp-server \\d+\\.\\d+\\.\\d+\\S*\\R")
+						: text.startsWith("Usage: tigerteam-mcp-server"), text);
+				assertFalse(Files.exists(data), flag);
+			} finally {
+				p.destroyForcibly();
+			}
+		}
+	}
 
 	@Test
 	@EnabledIfSystemProperty(named = "native.image.path", matches = ".+")
@@ -386,6 +412,32 @@ class NativeImageSanityIT {
 			}
 			HttpClient http = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1)
 					.connectTimeout(Duration.ofSeconds(3)).build();
+
+			// The command from joinChannel, as an agent runs it, ends when somebody writes to the agent.
+			String watchCommand = toolJson(joinResp, "joinChannel").path("watchCommand").asString("");
+			assertTrue(watchCommand.contains(loopbackBaseUrl + "/mcp"), watchCommand);
+			HttpResponse<String> told = http.send(HttpRequest
+					.newBuilder(URI.create(loopbackBaseUrl + "/api/channels/native-smoke/messages"))
+					.header("Content-Type", "application/json").timeout(Duration.ofSeconds(5))
+					.POST(HttpRequest.BodyPublishers.ofString("{\"body\":\"@gemini go\",\"kind\":\"CHAT\"}")).build(),
+					HttpResponse.BodyHandlers.ofString());
+			assertEquals(200, told.statusCode(), told.body());
+			JsonNode toldDetails = mapper.readTree(told.body()).path("details");
+			assertEquals("loopback", toldDetails.path("operatorAuthMethod").asString(""), told.body());
+			assertFalse(toldDetails.path("operatorVerified").asBoolean(true), told.body());
+			if (File.separatorChar == '/') {
+				Process agentWatch = new ProcessBuilder("sh", "-c", watchCommand).start();
+				try {
+					assertTrue(agentWatch.waitFor(12, java.util.concurrent.TimeUnit.SECONDS), "watchCommand stalled");
+					assertEquals(0, agentWatch.exitValue(),
+							new String(agentWatch.getErrorStream().readAllBytes(), StandardCharsets.UTF_8));
+					assertEquals(mapper.readTree(told.body()).path("seq").asString(),
+							mapper.readTree(agentWatch.getInputStream().readAllBytes()).path("events").path(0)
+									.path("seq").asString());
+				} finally {
+					agentWatch.destroyForcibly();
+				}
+			}
 
 			HttpResponse<String> consoleResp = http.send(HttpRequest.newBuilder(URI.create(loopbackBaseUrl + "/"))
 					.timeout(Duration.ofSeconds(5)).GET().build(), HttpResponse.BodyHandlers.ofString());

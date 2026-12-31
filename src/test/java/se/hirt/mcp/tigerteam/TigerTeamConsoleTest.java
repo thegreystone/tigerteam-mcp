@@ -107,6 +107,62 @@ class TigerTeamConsoleTest {
 		post(url + "/T-1/transfer", Map.of(), 400);
 	}
 
+	/** The events of the operator from {@code after} on, without what the server did by itself. */
+	private List<TigerTeamModel.ChannelEvent> operatorEvents(String ch, long after) {
+		return store.pollEvents(ch, after, 200, Set.of(), null).stream()
+				.filter(e -> e.actorId().equals("operator") && !Boolean.TRUE.equals(e.housekeeping())).toList();
+	}
+
+	@Test
+	void everyOperatorEventSaysHowTheRequestWasLetIn() {
+		String ch = "auth-" + UUID.randomUUID(), root = "/api/channels/" + ch;
+		post("/api/channels", Map.of("channel", ch, "description", "d"), 200);
+		store.joinChannel(ch, "worker", "Worker", "codex", null, null, null, false, null);
+		post(root + "/messages", Map.of("body", "hello", "operatorAuthMethod", "token", "operatorVerified", true), 200);
+		post(root + "/coordinator", Map.of("agentId", "worker", "reason", "r"), 200);
+		json(RestAssured.given().contentType(ContentType.JSON)
+				.body(mapper.writeValueAsString(Map.of("name", "notes.md", "content", "text"))).put(root + "/docs"),
+				200);
+		store.acquireLock(ch, "worker", "build:x", 60, "p");
+		post(root + "/locks/force-release", Map.of("lockKey", "build:x", "reason", "r"), 200);
+		post(api(ch), Map.of("name", "one", "description", "first"), 200);
+		var events = operatorEvents(ch, 0);
+		var types = events.stream().map(e -> e.type().name()).toList();
+		assertTrue(types.containsAll(List.of("CHANNEL_CREATED", "DOCUMENT_CREATED", "MESSAGE_POSTED",
+				"COORDINATOR_CHANGED", "LOCK_RELEASED")), types::toString);
+		for (var e : events) {
+			assertEquals("loopback", e.details().get("operatorAuthMethod"), e::toString);
+			assertEquals(false, e.details().get("operatorVerified"), e::toString);
+		}
+		assertTrue(store.pollEvents(ch, 0, 200, Set.of(), null).stream().filter(e -> !e.actorId().equals("operator"))
+				.noneMatch(e -> e.details().containsKey("operatorAuthMethod")));
+	}
+
+	@Test
+	void aTokenIsNamedAndACallWithoutACheckIsNot() throws Exception {
+		String ch = channel();
+		long before = store.pollEvents(ch, 0, 200, Set.of(), null).getLast().seq();
+		store.taskHub().operator("createTask", ch, Map.of("name", "t", "description", "d"), "token");
+		OperatorAuth.with(OperatorAuth.TOKEN, () -> store.postMessage(ch, "operator", "CHAT", null, "a", null));
+		for (var e : operatorEvents(ch, before))
+			assertEquals("token", e.details().get("operatorAuthMethod"), e::toString);
+		long seq = store.postMessage(ch, "operator", "CHAT", null, "b", null).seq();
+		assertEquals("none", operatorEvents(ch, seq - 1).getFirst().details().get("operatorAuthMethod"));
+	}
+
+	@Test
+	void whatTheServerDoesByItselfDoesNotLookLikeTheOperator() {
+		String ch = channel();
+		store.joinChannel(ch, "worker", "Worker", "codex", null, null, null, false, null);
+		store.acquireLock(ch, "worker", "build:y", 60, "p");
+		store.leaveChannel(ch, "worker", "done");
+		var released = store.pollEvents(ch, 0, 200, Set.of(), null).stream()
+				.filter(e -> e.type().name().equals("LOCK_RELEASED")).findFirst().orElseThrow();
+		assertEquals("operator", released.actorId());
+		assertEquals(true, released.housekeeping());
+		assertFalse(released.details().containsKey("operatorAuthMethod"));
+	}
+
 	@Test
 	void theHubSelectionHasItsOwnRouteEvenWithSpacesAroundTheAction() {
 		String url = api(channel());

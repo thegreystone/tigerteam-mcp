@@ -340,6 +340,10 @@ class CarryOverTest {
 		assertEquals("Changes from lone are being carried over", told.details().get("subject"));
 		var messages = carried(hub);
 		assertEquals(List.of("operator", "alice"), messages.stream().map(ChannelEvent::actorId).toList());
+		// A copy says that the access check was made in another history, if it was.
+		assertEquals("carried", messages.get(0).details().get("operatorAuthMethod"));
+		assertEquals(false, messages.get(0).details().get("operatorVerified"));
+		assertFalse(messages.get(1).details().containsKey("operatorAuthMethod"));
 		var stop = messages.getFirst();
 		assertTrue(stop.seq() > before);
 		assertEquals(List.of(), stop.mentions());
@@ -1352,6 +1356,11 @@ class CarryOverTest {
 		assertTrue(state.channel().coordinatorId() == null || state.channel().coordinatorId().isEmpty());
 		assertEquals(List.of(), state.members());
 		assertEquals("their plan", hub.readDocument("only-there", "PLAN.md", "operator", null).content());
+		var plan = events(hub, "only-there").stream().filter(e -> "PLAN.md".equals(e.targetId())).findFirst()
+				.orElseThrow();
+		assertEquals("operator", plan.actorId());
+		assertEquals("carried", plan.details().get("operatorAuthMethod"));
+		assertEquals(false, plan.details().get("operatorVerified"));
 		assertEquals(Map.of("bob", NONE), hub.listDocuments("only-there", "operator").stream()
 				.filter(d -> d.name().equals("x.md")).findFirst().orElseThrow().acl().agentOverrides());
 		assertTrue(events(hub, "only-there").stream().anyMatch(CarriedItems::carried));

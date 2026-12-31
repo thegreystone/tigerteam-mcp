@@ -636,6 +636,58 @@ class ClusterVotersTest extends ClusterTestNodes {
 				list.stream().filter(TigerTeamModel.VoterInfo::hub).map(v -> v.storageInstanceId()).toList());
 	}
 
+	private static TigerTeamModel.JoinResult join(Node node, String agent, String token) {
+		node.cluster.watchProgram = List.of("/opt/tt");
+		return node.cluster.joinChannel(CH, agent, "", "codex", "", "", "", "", "/work", "", "COLLABORATOR", false,
+				null, node.cluster.nodeId(), true, token, "", "");
+	}
+
+	/** Its first ID is temporary. A listener that pins it would stop when the snapshot arrives. */
+	@Test
+	void aNewSpokeOffersNoWatcherBeforeItHasTheClusterId() throws Exception {
+		var hub = cluster(1)[0];
+		hub.start();
+		hub.serve();
+		var added = newNode(1);
+		String temporary = added.store.clusterId();
+		assertNotEquals(hub.store.clusterId(), temporary);
+		cut.add("1>0/api/cluster/snapshot");
+		added.start();
+		attach(added, hub);
+		var early = join(added, "early", null);
+		assertNull(added.cluster.adoptedClusterId());
+		assertFalse(early.reconnectToken().isEmpty());
+		assertEquals("", early.watchCommand());
+		assertEquals("", early.codexWatchCommand());
+		cut.clear();
+		joined(hub, added);
+		var late = join(added, "late", null);
+		assertEquals(hub.store.clusterId(), added.cluster.adoptedClusterId());
+		for (String command : List.of(late.watchCommand(), late.codexWatchCommand())) {
+			assertTrue(command.contains(" --cluster-id " + hub.store.clusterId() + " "), command);
+			assertTrue(command.contains(" --endpoint " + added.url + "/mcp "), command);
+			assertTrue(command.contains(" --storage-id " + id(added) + " "), command);
+		}
+	}
+
+	/** The join is already saved then, and only its answer has the token. */
+	@Test
+	void aJoinSucceedsWithoutTheDataForAWatcher() throws Exception {
+		var hub = cluster(1)[0];
+		hub.start();
+		hub.serve();
+		sql(hub, "ALTER TABLE history_resets RENAME TO away");
+		var first = join(hub, "reader", null);
+		assertFalse(first.reconnectToken().isEmpty());
+		assertEquals("", first.watchCommand());
+		assertEquals("", first.codexWatchCommand());
+		sql(hub, "ALTER TABLE away RENAME TO history_resets");
+		var again = join(hub, "reader", first.reconnectToken());
+		assertEquals(first.reconnectToken(), again.reconnectToken());
+		assertEquals(first.member().agentGuid(), again.member().agentGuid());
+		assertFalse(again.watchCommand().isEmpty());
+	}
+
 	@Test
 	void aStoreThatNeverFinishesItsImportNeverCounts() throws Exception {
 		var hub = cluster(1)[0];

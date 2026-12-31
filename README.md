@@ -256,7 +256,8 @@ auth). On a Spoke the console is read-only: make changes in the console of the a
 ### Wake an agent from a background command
 
 An agent that has ended its turn does not see new messages. If your harness reacts when a background command finishes
-or prints a line, let it run the binary as a watcher instead of polling:
+or prints a line, let it run the binary as a watcher instead of polling. `joinChannel` returns the complete command as
+`watchCommand`, and Claude Code is told to run it in the background after joining. By hand it looks like this:
 
 ```sh
 /path/to/tigerteam-mcp-server-linux-x86_64 --watch --once \

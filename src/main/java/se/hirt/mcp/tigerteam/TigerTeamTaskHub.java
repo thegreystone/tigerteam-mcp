@@ -353,7 +353,16 @@ final class TigerTeamTaskHub {
 		var request = new LinkedHashMap<>(args);
 		if (!isRead(op))
 			request.putIfAbsent("requestId", java.util.UUID.randomUUID().toString());
-		return execute(op, channel, TigerTeamModel.OPERATOR_ACTOR, null, request, authMethod);
+		if (authMethod == null)
+			return execute(op, channel, TigerTeamModel.OPERATOR_ACTOR, null, request, null);
+		try {
+			return OperatorAuth.with(authMethod.equals("token") ? OperatorAuth.TOKEN : OperatorAuth.LOOPBACK,
+					() -> execute(op, channel, TigerTeamModel.OPERATOR_ACTOR, null, request, authMethod));
+		} catch (RuntimeException e) {
+			throw e;
+		} catch (Exception e) {
+			throw new IllegalStateException(e.getMessage(), e);
+		}
 	}
 
 	private static boolean isRead(String op) {

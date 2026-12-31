@@ -616,6 +616,8 @@ public class OperatorWebConsole {
 				ctx.request().getHeader("Forwarded"), configuredOpToken.orElse(null), stateChanging);
 		if (decision.allowed()) {
 			ctx.put("taskOperatorMethod", configuredOpToken.isPresent() ? "token" : "loopback-no-token");
+			ctx.put(OperatorAuth.METHOD_FIELD,
+					configuredOpToken.isPresent() ? OperatorAuth.TOKEN : OperatorAuth.LOOPBACK);
 			cluster.alone().demand();
 			return true;
 		}
@@ -812,10 +814,11 @@ public class OperatorWebConsole {
 	}
 
 	private void runBlocking(RoutingContext ctx, ThrowingRunnable action) {
-		ctx.vertx().executeBlocking(() -> {
+		String method = ctx.get(OperatorAuth.METHOD_FIELD);
+		ctx.vertx().executeBlocking(() -> OperatorAuth.with(method, () -> {
 			action.run();
 			return null;
-		}).onFailure(err -> {
+		})).onFailure(err -> {
 			int status = (err instanceof IllegalArgumentException) ? 400
 					: (err instanceof SecurityException) ? 403 : (err instanceof IllegalStateException) ? 409 : 500;
 			writeJson(ctx, status, Map.of("error", err.getMessage() != null ? err.getMessage() : err.toString()));

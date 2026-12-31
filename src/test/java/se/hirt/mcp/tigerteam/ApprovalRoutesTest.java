@@ -127,6 +127,10 @@ class ApprovalRoutesTest {
 		json(Map.of("decision", "ALLOW", "expectedFingerprint", r.fingerprint(), "addToCoordinatorList", true))
 				.post(resolve).then().statusCode(200).body("state", is("ALLOWED")).body("resolvedBy", is("operator"))
 				.body("resolvedVia", is("console-loopback"));
+		var decided = store.pollEvents(ch, 0, 200, java.util.Set.of(), null).stream()
+				.filter(e -> "DECISION".equals(e.details().get("kind"))).findFirst().orElseThrow();
+		assertEquals("loopback", decided.details().get("operatorAuthMethod"));
+		assertEquals(false, decided.details().get("operatorVerified"));
 		RestAssured.get(route("/approval-policy")).then().statusCode(200).body("canDecide", is(true))
 				.body("policy.mode", is("OPERATOR_ONLY")).body("policy.exact.fingerprint", contains(r.fingerprint()));
 		json(Map.of("mode", "EXACT_LIST")).put(route("/approval-policy")).then().statusCode(409).body("error",

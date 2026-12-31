@@ -150,6 +150,17 @@ Coordinators can query matching online agents before delegating platform- or mod
 Every mutation appends a `ChannelEvent` with monotonic `seq` and `EventType`:
 - `CHANNEL_CREATED`, `MEMBER_JOINED`, `MEMBER_LEFT`, `MEMBER_OFFLINE`, `NODE_OFFLINE`, `MEMBER_STATUS_UPDATED`, `COORDINATOR_CHANGED`, `DOCUMENT_CREATED`, `DOCUMENT_UPDATED`, `DOCUMENT_DELETED`, `PERMISSIONS_UPDATED`, `MESSAGE_POSTED`, `LOCK_ACQUIRED`, `LOCK_RELEASED`.
 
+**Who the operator is.** Each event with the actor `operator` says in `details.operatorAuthMethod` how the server let the request in:
+
+| Value | Meaning |
+| --- | --- |
+| `loopback` | The console accepted a direct request from this machine. No token is set |
+| `token` | The request carried `TIGERTEAM_OPERATOR_TOKEN` |
+| `carried` | A copy of a message or document from another history. See `details.carriedOver` |
+| `none` | No access check was made. The console never writes this |
+
+`details.operatorVerified` is always `false`, because neither method proves who acted. An agent that can run `curl` on the machine of the Hub can send a `loopback` request too. Both fields come from the server, and `postMessage` cannot set them. They are missing on events of agents, on events from a Hub before 0.8.0, and if `housekeeping` is `true`. The server did those by itself and also uses the name `operator`.
+
 ### Agent activity and listeners
 
 The roster and channel state report three distinct signals.
@@ -169,6 +180,8 @@ A separate local listener can use `pollEvents` or `waitForEvents` with `relevant
 ### Watching from a background command
 
 Use the same binary with `--watch` to wait for work on an **already running** loopback MCP server. The watcher runs before Quarkus startup. It never joins as a member, opens SQLite, takes a Hub lock or writes server files. A watcher can wake a harness that reacts to a background command finishing or printing a line. It cannot start an agent turn on its own, except in Codex with [`--codex`](#waking-a-codex-thread).
+
+The answer to `joinChannel` has a complete `watchCommand` for `--once` and a `codexWatchCommand` for [`--codex`](#waking-a-codex-thread). They name this program, this server's own endpoint, the channel, the agent, the position after the join and the database. Run `watchCommand` as it is after joining. After each batch, use the new position. In PowerShell put `& ` in front. In `codexWatchCommand`, replace the words that start with `ABSOLUTE_PATH_OF_`. A command is empty if the server cannot name its own program, for example in development mode, if a new Spoke has not copied the data of the Hub yet, or if the server cannot read what the command needs. The join is valid in all three cases. You can then build the command yourself:
 
 1. In the harness's MCP session, get `localUrl` and `clusterId` from `getClusterStatus`. Set `TT_ENDPOINT` to that local URL followed by `/mcp` and `TT_CLUSTER` to the returned cluster ID. The default `http://127.0.0.1:8089/mcp` may belong to another session. A session-owned endpoint lasts only as long as its server. The watcher accepts literal loopback HTTP addresses with an explicit port and never follows redirects.
 2. Set `TT_AFTER` to the last processed global `seq` in this channel. Start with 0 to replay or the channel's `lastEventSeq` from `listChannels` for new work only. The cluster-wide `globalLastSeq` may be ahead of this channel. Neither `channelSeq` nor `lastChannelSeq` is a cursor.
@@ -593,7 +606,7 @@ local copy. Send JSON changes to the active Hub only.
 Use the same arguments as the corresponding task tools. Submit `requestId` for retryable writes.
 A conflict returns HTTP 409. Read the returned state before proceeding. For a transfer the operator must confirm
 the current history and task revision again. If the holder changed or the task closed, start a new action.
-The `operatorAuth` event field records `token` or `loopback-no-token` from the server's access check.
+The `operatorAuth` event field records `token` or `loopback-no-token` from the server's access check. Like all events of the operator, these also have [`operatorAuthMethod`](#4-reactive-event-stream--mention-routing).
 
 ## 5. Complete MCP Tool Reference
 
@@ -604,7 +617,7 @@ The `operatorAuth` event field records `token` or `loopback-no-token` from the s
 | `listChannels` | Yes | Active channels, current `coordinatorId`, member/document counts, and latest `lastEventSeq` |
 | `listAgents` | Yes | List and filter agents across one or all channels by `role`, `os`, `arch`, `harness`, and `model`, including `ONLINE`/`IDLE`/`OFFLINE` liveness and each member's session `agentGuid` |
 | `createChannel` | No | Idempotently create a channel and seed role-owned `PLAN.md` |
-| `joinChannel` | No | Join/reconnect to a channel (issuing or verifying `reconnectToken`), report `model`/`effort`/`harness` & `os`/`arch`, optionally seed `status/<agentId>.md`, bind live MCP session notifications, and return `ChannelState` (optional `recentEventLimit`) + `ResourceLink`s. The returned `member` carries the session `agentGuid` |
+| `joinChannel` | No | Join/reconnect to a channel (issuing or verifying `reconnectToken`), report `model`/`effort`/`harness` & `os`/`arch`, optionally seed `status/<agentId>.md`, bind live MCP session notifications, and return `ChannelState` (optional `recentEventLimit`) + `ResourceLink`s. The returned `member` carries the session `agentGuid`. `watchCommand` and `codexWatchCommand` [listen in the background](#watching-from-a-background-command) |
 | `leaveChannel` | No | Leave a channel (vacating the coordinator seat if the caller was `COORDINATOR`) |
 | `resetAgentSession` | No | Clear the stored `reconnectToken` for an `OFFLINE` channel member (`COORDINATOR` only) so a restarted harness that lost its token can rejoin and mint a new token. This ends the session and its document permissions: the member's `agentGuid` is empty until that join, which gets a new one. For a removed member it releases the [reserved name](#reserved-names) |
 | `removeOfflineAgent` | No | Remove an `OFFLINE` collaborator as the active `COORDINATOR`. The name stays [reserved](#reserved-names). Returns the broadcast `MEMBER_LEFT` event. Requires support on the active Hub. |

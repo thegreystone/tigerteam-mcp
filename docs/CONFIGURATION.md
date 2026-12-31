@@ -4,6 +4,8 @@
 
 ---
 
+`--help` lists the command-line options and `--version` shows the version. Both end at once and do not touch the data directory.
+
 ## 1. Environment Variables & System Properties
 
 | Environment Variable | System Property / CLI Flag | Default | Description |
