@@ -1,0 +1,5017 @@
+{
+ "description": "Test cases for the comparison of an event with its signed claims, in Java and Swift (TT-12d, 3.2). 'alias' is the operator's alias in the name row of the claims. 'compared' has every value (JSON Pointer) whose change alone gives content_mismatch; a change of any other value does not. The change: a text gets another first character (x, or y if it is x; an empty text becomes x), a number is raised by 1, a boolean is reversed, and an event type becomes MEMBER_JOINED. Null, empty lists and empty objects are not changed. 'rebuilt' has the texts that the reader writes again.",
+ "taskActions": {
+  "task.create": [
+   "CREATED"
+  ],
+  "task.update": [
+   "APPROVE",
+   "CANCEL",
+   "EDIT",
+   "REJECT",
+   "REOPEN"
+  ],
+  "task.transfer": [
+   "TRANSFERRED"
+  ],
+  "task.reorder": [
+   "REORDERED"
+  ],
+  "task.useHub": [
+   "USE_HUB_TASKS"
+  ]
+ },
+ "cases": [
+  {
+   "name": "postMessage: a message",
+   "alias": null,
+   "claims": {
+    "v": 1,
+    "clusterId": "c-1",
+    "keyId": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    "requestId": "0123456789abcdef",
+    "ts": 1798718400000,
+    "nameId": "n-1",
+    "action": "postMessage",
+    "channel": "team",
+    "kind": "DIRECTIVE",
+    "subject": "",
+    "bodySha256": "5d893c1a056796fe97d254773763ed985930f59048e65f5d7aa2a6b94545f063",
+    "replyToSeq": 0,
+    "broadcast": false,
+    "mentions": []
+   },
+   "event": {
+    "seq": 42,
+    "channel": "team",
+    "type": "MESSAGE_POSTED",
+    "actorId": "operator",
+    "targetId": null,
+    "summary": "text of the server",
+    "details": {
+     "kind": "DIRECTIVE",
+     "body": "@gemini Please look.\n\nThanks \ud83d\udc2f"
+    },
+    "mentions": [
+     "gemini"
+    ],
+    "createdAt": "2026-12-31T12:00:01.250Z",
+    "channelSeq": 7
+   },
+   "expect": "verified",
+   "rebuilt": {
+    "summary": "operator: [DIRECTIVE] @gemini Please look.",
+    "body": "@gemini Please look.\n\nThanks \ud83d\udc2f"
+   },
+   "compared": {
+    "event": [
+     "/channel",
+     "/type",
+     "/actorId",
+     "/createdAt",
+     "/details/kind",
+     "/details/body"
+    ],
+    "claims": [
+     "/action",
+     "/channel",
+     "/kind",
+     "/subject",
+     "/bodySha256",
+     "/replyToSeq",
+     "/broadcast"
+    ]
+   }
+  },
+  {
+   "name": "postMessage: a reply to a reply, sent to the channel too",
+   "alias": null,
+   "claims": {
+    "v": 1,
+    "clusterId": "c-1",
+    "keyId": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    "requestId": "0123456789abcdef",
+    "ts": 1798718400000,
+    "nameId": "n-1",
+    "action": "postMessage",
+    "channel": "team",
+    "kind": "DECISION",
+    "subject": "Plan",
+    "bodySha256": "5d893c1a056796fe97d254773763ed985930f59048e65f5d7aa2a6b94545f063",
+    "replyToSeq": 35,
+    "broadcast": true,
+    "mentions": [
+     "gemini"
+    ]
+   },
+   "event": {
+    "seq": 42,
+    "channel": "team",
+    "type": "MESSAGE_POSTED",
+    "actorId": "operator",
+    "targetId": null,
+    "summary": "text of the server",
+    "details": {
+     "kind": "DECISION",
+     "subject": "Plan",
+     "body": "@gemini Please look.\n\nThanks \ud83d\udc2f",
+     "threadSeq": 30,
+     "replyToSeq": 35,
+     "broadcast": true,
+     "autoMentions": [
+      "codex-win"
+     ]
+    },
+    "mentions": [
+     "gemini",
+     "codex-win"
+    ],
+    "createdAt": "2026-12-31T12:00:01.250Z",
+    "channelSeq": 7
+   },
+   "expect": "verified",
+   "rebuilt": {
+    "summary": "operator: [DECISION] Plan",
+    "subject": "Plan",
+    "body": "@gemini Please look.\n\nThanks \ud83d\udc2f"
+   },
+   "compared": {
+    "event": [
+     "/channel",
+     "/type",
+     "/actorId",
+     "/createdAt",
+     "/details/kind",
+     "/details/subject",
+     "/details/body",
+     "/details/replyToSeq",
+     "/details/broadcast",
+     "/mentions/0"
+    ],
+    "claims": [
+     "/action",
+     "/channel",
+     "/kind",
+     "/subject",
+     "/bodySha256",
+     "/replyToSeq",
+     "/broadcast",
+     "/mentions/0"
+    ]
+   }
+  },
+  {
+   "name": "postMessage: a reply to the first message has only threadSeq",
+   "alias": null,
+   "claims": {
+    "v": 1,
+    "clusterId": "c-1",
+    "keyId": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    "requestId": "0123456789abcdef",
+    "ts": 1798718400000,
+    "nameId": "n-1",
+    "action": "postMessage",
+    "channel": "team",
+    "kind": "DIRECTIVE",
+    "subject": "",
+    "bodySha256": "5d893c1a056796fe97d254773763ed985930f59048e65f5d7aa2a6b94545f063",
+    "replyToSeq": 30,
+    "broadcast": false,
+    "mentions": []
+   },
+   "event": {
+    "seq": 42,
+    "channel": "team",
+    "type": "MESSAGE_POSTED",
+    "actorId": "operator",
+    "targetId": null,
+    "summary": "text of the server",
+    "details": {
+     "kind": "DIRECTIVE",
+     "body": "@gemini Please look.\n\nThanks \ud83d\udc2f",
+     "threadSeq": 30
+    },
+    "mentions": [],
+    "createdAt": "2026-12-31T12:00:01.250Z",
+    "channelSeq": 7
+   },
+   "expect": "verified",
+   "rebuilt": {
+    "summary": "operator: [DIRECTIVE] @gemini Please look.",
+    "body": "@gemini Please look.\n\nThanks \ud83d\udc2f"
+   },
+   "compared": {
+    "event": [
+     "/channel",
+     "/type",
+     "/actorId",
+     "/createdAt",
+     "/details/kind",
+     "/details/body",
+     "/details/threadSeq"
+    ],
+    "claims": [
+     "/action",
+     "/channel",
+     "/kind",
+     "/subject",
+     "/bodySha256",
+     "/replyToSeq",
+     "/broadcast"
+    ]
+   }
+  },
+  {
+   "name": "postMessage: @operator",
+   "alias": null,
+   "claims": {
+    "v": 1,
+    "clusterId": "c-1",
+    "keyId": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    "requestId": "0123456789abcdef",
+    "ts": 1798718400000,
+    "nameId": "n-1",
+    "action": "postMessage",
+    "channel": "team",
+    "kind": "DIRECTIVE",
+    "subject": "",
+    "bodySha256": "5d893c1a056796fe97d254773763ed985930f59048e65f5d7aa2a6b94545f063",
+    "replyToSeq": 0,
+    "broadcast": false,
+    "mentions": [
+     "@operator"
+    ]
+   },
+   "event": {
+    "seq": 42,
+    "channel": "team",
+    "type": "MESSAGE_POSTED",
+    "actorId": "operator",
+    "targetId": null,
+    "summary": "text of the server",
+    "details": {
+     "kind": "DIRECTIVE",
+     "body": "@gemini Please look.\n\nThanks \ud83d\udc2f"
+    },
+    "mentions": [
+     "operator"
+    ],
+    "createdAt": "2026-12-31T12:00:01.250Z",
+    "channelSeq": 7
+   },
+   "expect": "verified",
+   "rebuilt": {
+    "summary": "operator: [DIRECTIVE] @gemini Please look.",
+    "body": "@gemini Please look.\n\nThanks \ud83d\udc2f"
+   }
+  },
+  {
+   "name": "postMessage: the alias is stored as operator",
+   "alias": "marcus",
+   "claims": {
+    "v": 1,
+    "clusterId": "c-1",
+    "keyId": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    "requestId": "0123456789abcdef",
+    "ts": 1798718400000,
+    "nameId": "n-1",
+    "action": "postMessage",
+    "channel": "team",
+    "kind": "DIRECTIVE",
+    "subject": "",
+    "bodySha256": "5d893c1a056796fe97d254773763ed985930f59048e65f5d7aa2a6b94545f063",
+    "replyToSeq": 0,
+    "broadcast": false,
+    "mentions": [
+     "@Marcus"
+    ]
+   },
+   "event": {
+    "seq": 42,
+    "channel": "team",
+    "type": "MESSAGE_POSTED",
+    "actorId": "operator",
+    "targetId": null,
+    "summary": "text of the server",
+    "details": {
+     "kind": "DIRECTIVE",
+     "body": "@gemini Please look.\n\nThanks \ud83d\udc2f"
+    },
+    "mentions": [
+     "operator"
+    ],
+    "createdAt": "2026-12-31T12:00:01.250Z",
+    "channelSeq": 7
+   },
+   "expect": "verified",
+   "rebuilt": {
+    "summary": "operator: [DIRECTIVE] @gemini Please look.",
+    "body": "@gemini Please look.\n\nThanks \ud83d\udc2f"
+   }
+  },
+  {
+   "name": "postMessage: a member with the name of the alias",
+   "alias": "marcus",
+   "claims": {
+    "v": 1,
+    "clusterId": "c-1",
+    "keyId": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    "requestId": "0123456789abcdef",
+    "ts": 1798718400000,
+    "nameId": "n-1",
+    "action": "postMessage",
+    "channel": "team",
+    "kind": "DIRECTIVE",
+    "subject": "",
+    "bodySha256": "5d893c1a056796fe97d254773763ed985930f59048e65f5d7aa2a6b94545f063",
+    "replyToSeq": 0,
+    "broadcast": false,
+    "mentions": [
+     "marcus"
+    ]
+   },
+   "event": {
+    "seq": 42,
+    "channel": "team",
+    "type": "MESSAGE_POSTED",
+    "actorId": "operator",
+    "targetId": null,
+    "summary": "text of the server",
+    "details": {
+     "kind": "DIRECTIVE",
+     "body": "@gemini Please look.\n\nThanks \ud83d\udc2f"
+    },
+    "mentions": [
+     "marcus"
+    ],
+    "createdAt": "2026-12-31T12:00:01.250Z",
+    "channelSeq": 7
+   },
+   "expect": "verified",
+   "rebuilt": {
+    "summary": "operator: [DIRECTIVE] @gemini Please look.",
+    "body": "@gemini Please look.\n\nThanks \ud83d\udc2f"
+   }
+  },
+  {
+   "name": "postMessage: upper and lower case of a mention",
+   "alias": null,
+   "claims": {
+    "v": 1,
+    "clusterId": "c-1",
+    "keyId": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    "requestId": "0123456789abcdef",
+    "ts": 1798718400000,
+    "nameId": "n-1",
+    "action": "postMessage",
+    "channel": "team",
+    "kind": "DIRECTIVE",
+    "subject": "",
+    "bodySha256": "5d893c1a056796fe97d254773763ed985930f59048e65f5d7aa2a6b94545f063",
+    "replyToSeq": 0,
+    "broadcast": false,
+    "mentions": [
+     "GEMINI"
+    ]
+   },
+   "event": {
+    "seq": 42,
+    "channel": "team",
+    "type": "MESSAGE_POSTED",
+    "actorId": "operator",
+    "targetId": null,
+    "summary": "text of the server",
+    "details": {
+     "kind": "DIRECTIVE",
+     "body": "@gemini Please look.\n\nThanks \ud83d\udc2f"
+    },
+    "mentions": [
+     "gemini"
+    ],
+    "createdAt": "2026-12-31T12:00:01.250Z",
+    "channelSeq": 7
+   },
+   "expect": "verified",
+   "rebuilt": {
+    "summary": "operator: [DIRECTIVE] @gemini Please look.",
+    "body": "@gemini Please look.\n\nThanks \ud83d\udc2f"
+   }
+  },
+  {
+   "name": "postMessage: a long line is cut in the summary",
+   "alias": null,
+   "claims": {
+    "v": 1,
+    "clusterId": "c-1",
+    "keyId": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    "requestId": "0123456789abcdef",
+    "ts": 1798718400000,
+    "nameId": "n-1",
+    "action": "postMessage",
+    "channel": "team",
+    "kind": "DIRECTIVE",
+    "subject": "\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f",
+    "bodySha256": "5d893c1a056796fe97d254773763ed985930f59048e65f5d7aa2a6b94545f063",
+    "replyToSeq": 0,
+    "broadcast": false,
+    "mentions": []
+   },
+   "event": {
+    "seq": 42,
+    "channel": "team",
+    "type": "MESSAGE_POSTED",
+    "actorId": "operator",
+    "targetId": null,
+    "summary": "text of the server",
+    "details": {
+     "kind": "DIRECTIVE",
+     "body": "@gemini Please look.\n\nThanks \ud83d\udc2f",
+     "subject": "\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f"
+    },
+    "mentions": [
+     "gemini"
+    ],
+    "createdAt": "2026-12-31T12:00:01.250Z",
+    "channelSeq": 7
+   },
+   "expect": "verified",
+   "rebuilt": {
+    "summary": "operator: [DIRECTIVE] \ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\u2026",
+    "subject": "\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f\ud83d\udc2f",
+    "body": "@gemini Please look.\n\nThanks \ud83d\udc2f"
+   }
+  },
+  {
+   "name": "postMessage: another name is not the alias",
+   "alias": "marcus",
+   "claims": {
+    "v": 1,
+    "clusterId": "c-1",
+    "keyId": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    "requestId": "0123456789abcdef",
+    "ts": 1798718400000,
+    "nameId": "n-1",
+    "action": "postMessage",
+    "channel": "team",
+    "kind": "DIRECTIVE",
+    "subject": "",
+    "bodySha256": "5d893c1a056796fe97d254773763ed985930f59048e65f5d7aa2a6b94545f063",
+    "replyToSeq": 0,
+    "broadcast": false,
+    "mentions": [
+     "mark"
+    ]
+   },
+   "event": {
+    "seq": 42,
+    "channel": "team",
+    "type": "MESSAGE_POSTED",
+    "actorId": "operator",
+    "targetId": null,
+    "summary": "text of the server",
+    "details": {
+     "kind": "DIRECTIVE",
+     "body": "@gemini Please look.\n\nThanks \ud83d\udc2f"
+    },
+    "mentions": [
+     "operator"
+    ],
+    "createdAt": "2026-12-31T12:00:01.250Z",
+    "channelSeq": 7
+   },
+   "expect": "content_mismatch"
+  },
+  {
+   "name": "postMessage: without an alias",
+   "alias": null,
+   "claims": {
+    "v": 1,
+    "clusterId": "c-1",
+    "keyId": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    "requestId": "0123456789abcdef",
+    "ts": 1798718400000,
+    "nameId": "n-1",
+    "action": "postMessage",
+    "channel": "team",
+    "kind": "DIRECTIVE",
+    "subject": "",
+    "bodySha256": "5d893c1a056796fe97d254773763ed985930f59048e65f5d7aa2a6b94545f063",
+    "replyToSeq": 0,
+    "broadcast": false,
+    "mentions": [
+     "marcus"
+    ]
+   },
+   "event": {
+    "seq": 42,
+    "channel": "team",
+    "type": "MESSAGE_POSTED",
+    "actorId": "operator",
+    "targetId": null,
+    "summary": "text of the server",
+    "details": {
+     "kind": "DIRECTIVE",
+     "body": "@gemini Please look.\n\nThanks \ud83d\udc2f"
+    },
+    "mentions": [
+     "operator"
+    ],
+    "createdAt": "2026-12-31T12:00:01.250Z",
+    "channelSeq": 7
+   },
+   "expect": "content_mismatch"
+  },
+  {
+   "name": "postMessage: a mention is missing",
+   "alias": null,
+   "claims": {
+    "v": 1,
+    "clusterId": "c-1",
+    "keyId": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    "requestId": "0123456789abcdef",
+    "ts": 1798718400000,
+    "nameId": "n-1",
+    "action": "postMessage",
+    "channel": "team",
+    "kind": "DECISION",
+    "subject": "Plan",
+    "bodySha256": "5d893c1a056796fe97d254773763ed985930f59048e65f5d7aa2a6b94545f063",
+    "replyToSeq": 35,
+    "broadcast": true,
+    "mentions": [
+     "gemini",
+     "claude-macos"
+    ]
+   },
+   "event": {
+    "seq": 42,
+    "channel": "team",
+    "type": "MESSAGE_POSTED",
+    "actorId": "operator",
+    "targetId": null,
+    "summary": "text of the server",
+    "details": {
+     "kind": "DECISION",
+     "subject": "Plan",
+     "body": "@gemini Please look.\n\nThanks \ud83d\udc2f",
+     "threadSeq": 30,
+     "replyToSeq": 35,
+     "broadcast": true,
+     "autoMentions": [
+      "codex-win"
+     ]
+    },
+    "mentions": [
+     "gemini",
+     "codex-win"
+    ],
+    "createdAt": "2026-12-31T12:00:01.250Z",
+    "channelSeq": 7
+   },
+   "expect": "content_mismatch"
+  },
+  {
+   "name": "postMessage: a body that was cut",
+   "alias": null,
+   "claims": {
+    "v": 1,
+    "clusterId": "c-1",
+    "keyId": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    "requestId": "0123456789abcdef",
+    "ts": 1798718400000,
+    "nameId": "n-1",
+    "action": "postMessage",
+    "channel": "team",
+    "kind": "DIRECTIVE",
+    "subject": "",
+    "bodySha256": "5d893c1a056796fe97d254773763ed985930f59048e65f5d7aa2a6b94545f063",
+    "replyToSeq": 0,
+    "broadcast": false,
+    "mentions": []
+   },
+   "event": {
+    "seq": 42,
+    "channel": "team",
+    "type": "MESSAGE_POSTED",
+    "actorId": "operator",
+    "targetId": null,
+    "summary": "text of the server",
+    "details": {
+     "kind": "DIRECTIVE",
+     "body": "@gemini Please\u2026"
+    },
+    "mentions": [
+     "gemini"
+    ],
+    "createdAt": "2026-12-31T12:00:01.250Z",
+    "channelSeq": 7
+   },
+   "expect": "content_mismatch"
+  },
+  {
+   "name": "postMessage: without a body",
+   "alias": null,
+   "claims": {
+    "v": 1,
+    "clusterId": "c-1",
+    "keyId": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    "requestId": "0123456789abcdef",
+    "ts": 1798718400000,
+    "nameId": "n-1",
+    "action": "postMessage",
+    "channel": "team",
+    "kind": "DIRECTIVE",
+    "subject": "",
+    "bodySha256": "5d893c1a056796fe97d254773763ed985930f59048e65f5d7aa2a6b94545f063",
+    "replyToSeq": 0,
+    "broadcast": false,
+    "mentions": []
+   },
+   "event": {
+    "seq": 42,
+    "channel": "team",
+    "type": "MESSAGE_POSTED",
+    "actorId": "operator",
+    "targetId": null,
+    "summary": "text of the server",
+    "details": {
+     "kind": "DIRECTIVE"
+    },
+    "mentions": [
+     "gemini"
+    ],
+    "createdAt": "2026-12-31T12:00:01.250Z",
+    "channelSeq": 7
+   },
+   "expect": "content_mismatch"
+  },
+  {
+   "name": "postMessage: half of a character, which other programs hash as '?'",
+   "alias": null,
+   "claims": {
+    "v": 1,
+    "clusterId": "c-1",
+    "keyId": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    "requestId": "0123456789abcdef",
+    "ts": 1798718400000,
+    "nameId": "n-1",
+    "action": "postMessage",
+    "channel": "team",
+    "kind": "DIRECTIVE",
+    "subject": "",
+    "bodySha256": "8a8de823d5ed3e12746a62ef169bcf372be0ca44f0a1236abc35df05d96928e1",
+    "replyToSeq": 0,
+    "broadcast": false,
+    "mentions": []
+   },
+   "event": {
+    "seq": 42,
+    "channel": "team",
+    "type": "MESSAGE_POSTED",
+    "actorId": "operator",
+    "targetId": null,
+    "summary": "text of the server",
+    "details": {
+     "kind": "DIRECTIVE",
+     "body": "\ud83d"
+    },
+    "mentions": [
+     "gemini"
+    ],
+    "createdAt": "2026-12-31T12:00:01.250Z",
+    "channelSeq": 7
+   },
+   "expect": "content_mismatch"
+  },
+  {
+   "name": "postMessage: a reply that is shown as a new message",
+   "alias": null,
+   "claims": {
+    "v": 1,
+    "clusterId": "c-1",
+    "keyId": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    "requestId": "0123456789abcdef",
+    "ts": 1798718400000,
+    "nameId": "n-1",
+    "action": "postMessage",
+    "channel": "team",
+    "kind": "DECISION",
+    "subject": "Plan",
+    "bodySha256": "5d893c1a056796fe97d254773763ed985930f59048e65f5d7aa2a6b94545f063",
+    "replyToSeq": 35,
+    "broadcast": true,
+    "mentions": [
+     "gemini"
+    ]
+   },
+   "event": {
+    "seq": 42,
+    "channel": "team",
+    "type": "MESSAGE_POSTED",
+    "actorId": "operator",
+    "targetId": null,
+    "summary": "text of the server",
+    "details": {
+     "kind": "DECISION",
+     "subject": "Plan",
+     "body": "@gemini Please look.\n\nThanks \ud83d\udc2f",
+     "broadcast": true,
+     "autoMentions": [
+      "codex-win"
+     ]
+    },
+    "mentions": [
+     "gemini",
+     "codex-win"
+    ],
+    "createdAt": "2026-12-31T12:00:01.250Z",
+    "channelSeq": 7
+   },
+   "expect": "content_mismatch"
+  },
+  {
+   "name": "postMessage: a new message that is shown as a reply",
+   "alias": null,
+   "claims": {
+    "v": 1,
+    "clusterId": "c-1",
+    "keyId": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    "requestId": "0123456789abcdef",
+    "ts": 1798718400000,
+    "nameId": "n-1",
+    "action": "postMessage",
+    "channel": "team",
+    "kind": "DIRECTIVE",
+    "subject": "",
+    "bodySha256": "5d893c1a056796fe97d254773763ed985930f59048e65f5d7aa2a6b94545f063",
+    "replyToSeq": 0,
+    "broadcast": false,
+    "mentions": []
+   },
+   "event": {
+    "seq": 42,
+    "channel": "team",
+    "type": "MESSAGE_POSTED",
+    "actorId": "operator",
+    "targetId": null,
+    "summary": "text of the server",
+    "details": {
+     "kind": "DIRECTIVE",
+     "body": "@gemini Please look.\n\nThanks \ud83d\udc2f",
+     "threadSeq": 30
+    },
+    "mentions": [
+     "gemini"
+    ],
+    "createdAt": "2026-12-31T12:00:01.250Z",
+    "channelSeq": 7
+   },
+   "expect": "content_mismatch"
+  },
+  {
+   "name": "postMessage: replyToSeq without a thread",
+   "alias": null,
+   "claims": {
+    "v": 1,
+    "clusterId": "c-1",
+    "keyId": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    "requestId": "0123456789abcdef",
+    "ts": 1798718400000,
+    "nameId": "n-1",
+    "action": "postMessage",
+    "channel": "team",
+    "kind": "DECISION",
+    "subject": "Plan",
+    "bodySha256": "5d893c1a056796fe97d254773763ed985930f59048e65f5d7aa2a6b94545f063",
+    "replyToSeq": 35,
+    "broadcast": true,
+    "mentions": [
+     "gemini"
+    ]
+   },
+   "event": {
+    "seq": 42,
+    "channel": "team",
+    "type": "MESSAGE_POSTED",
+    "actorId": "operator",
+    "targetId": null,
+    "summary": "text of the server",
+    "details": {
+     "kind": "DECISION",
+     "subject": "Plan",
+     "body": "@gemini Please look.\n\nThanks \ud83d\udc2f",
+     "replyToSeq": 35,
+     "broadcast": true,
+     "autoMentions": [
+      "codex-win"
+     ]
+    },
+    "mentions": [
+     "gemini",
+     "codex-win"
+    ],
+    "createdAt": "2026-12-31T12:00:01.250Z",
+    "channelSeq": 7
+   },
+   "expect": "content_mismatch"
+  },
+  {
+   "name": "postMessage: true is not 1",
+   "alias": null,
+   "claims": {
+    "v": 1,
+    "clusterId": "c-1",
+    "keyId": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    "requestId": "0123456789abcdef",
+    "ts": 1798718400000,
+    "nameId": "n-1",
+    "action": "postMessage",
+    "channel": "team",
+    "kind": "DECISION",
+    "subject": "Plan",
+    "bodySha256": "5d893c1a056796fe97d254773763ed985930f59048e65f5d7aa2a6b94545f063",
+    "replyToSeq": 1,
+    "broadcast": true,
+    "mentions": [
+     "gemini"
+    ]
+   },
+   "event": {
+    "seq": 42,
+    "channel": "team",
+    "type": "MESSAGE_POSTED",
+    "actorId": "operator",
+    "targetId": null,
+    "summary": "text of the server",
+    "details": {
+     "kind": "DECISION",
+     "subject": "Plan",
+     "body": "@gemini Please look.\n\nThanks \ud83d\udc2f",
+     "threadSeq": 30,
+     "replyToSeq": true,
+     "broadcast": true,
+     "autoMentions": [
+      "codex-win"
+     ]
+    },
+    "mentions": [
+     "gemini",
+     "codex-win"
+    ],
+    "createdAt": "2026-12-31T12:00:01.250Z",
+    "channelSeq": 7
+   },
+   "expect": "content_mismatch"
+  },
+  {
+   "name": "postMessage: 1 is not true",
+   "alias": null,
+   "claims": {
+    "v": 1,
+    "clusterId": "c-1",
+    "keyId": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    "requestId": "0123456789abcdef",
+    "ts": 1798718400000,
+    "nameId": "n-1",
+    "action": "postMessage",
+    "channel": "team",
+    "kind": "DECISION",
+    "subject": "Plan",
+    "bodySha256": "5d893c1a056796fe97d254773763ed985930f59048e65f5d7aa2a6b94545f063",
+    "replyToSeq": 35,
+    "broadcast": true,
+    "mentions": [
+     "gemini"
+    ]
+   },
+   "event": {
+    "seq": 42,
+    "channel": "team",
+    "type": "MESSAGE_POSTED",
+    "actorId": "operator",
+    "targetId": null,
+    "summary": "text of the server",
+    "details": {
+     "kind": "DECISION",
+     "subject": "Plan",
+     "body": "@gemini Please look.\n\nThanks \ud83d\udc2f",
+     "threadSeq": 30,
+     "replyToSeq": 35,
+     "broadcast": 1,
+     "autoMentions": [
+      "codex-win"
+     ]
+    },
+    "mentions": [
+     "gemini",
+     "codex-win"
+    ],
+    "createdAt": "2026-12-31T12:00:01.250Z",
+    "channelSeq": 7
+   },
+   "expect": "content_mismatch"
+  },
+  {
+   "name": "postMessage: a number as text",
+   "alias": null,
+   "claims": {
+    "v": 1,
+    "clusterId": "c-1",
+    "keyId": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    "requestId": "0123456789abcdef",
+    "ts": 1798718400000,
+    "nameId": "n-1",
+    "action": "postMessage",
+    "channel": "team",
+    "kind": "DECISION",
+    "subject": "Plan",
+    "bodySha256": "5d893c1a056796fe97d254773763ed985930f59048e65f5d7aa2a6b94545f063",
+    "replyToSeq": 35,
+    "broadcast": true,
+    "mentions": [
+     "gemini"
+    ]
+   },
+   "event": {
+    "seq": 42,
+    "channel": "team",
+    "type": "MESSAGE_POSTED",
+    "actorId": "operator",
+    "targetId": null,
+    "summary": "text of the server",
+    "details": {
+     "kind": "DECISION",
+     "subject": "Plan",
+     "body": "@gemini Please look.\n\nThanks \ud83d\udc2f",
+     "threadSeq": 30,
+     "replyToSeq": "35",
+     "broadcast": true,
+     "autoMentions": [
+      "codex-win"
+     ]
+    },
+    "mentions": [
+     "gemini",
+     "codex-win"
+    ],
+    "createdAt": "2026-12-31T12:00:01.250Z",
+    "channelSeq": 7
+   },
+   "expect": "content_mismatch"
+  },
+  {
+   "name": "postMessage: a claim is missing",
+   "alias": null,
+   "claims": {
+    "v": 1,
+    "clusterId": "c-1",
+    "keyId": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    "requestId": "0123456789abcdef",
+    "ts": 1798718400000,
+    "nameId": "n-1",
+    "action": "postMessage",
+    "channel": "team",
+    "kind": "DIRECTIVE",
+    "subject": "",
+    "bodySha256": "5d893c1a056796fe97d254773763ed985930f59048e65f5d7aa2a6b94545f063",
+    "replyToSeq": 0,
+    "mentions": []
+   },
+   "event": {
+    "seq": 42,
+    "channel": "team",
+    "type": "MESSAGE_POSTED",
+    "actorId": "operator",
+    "targetId": null,
+    "summary": "text of the server",
+    "details": {
+     "kind": "DIRECTIVE",
+     "body": "@gemini Please look.\n\nThanks \ud83d\udc2f"
+    },
+    "mentions": [
+     "gemini"
+    ],
+    "createdAt": "2026-12-31T12:00:01.250Z",
+    "channelSeq": 7
+   },
+   "expect": "content_mismatch"
+  },
+  {
+   "name": "postMessage: a claim is null",
+   "alias": null,
+   "claims": {
+    "v": 1,
+    "clusterId": "c-1",
+    "keyId": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    "requestId": "0123456789abcdef",
+    "ts": 1798718400000,
+    "nameId": "n-1",
+    "action": "postMessage",
+    "channel": "team",
+    "kind": "DIRECTIVE",
+    "subject": null,
+    "bodySha256": "5d893c1a056796fe97d254773763ed985930f59048e65f5d7aa2a6b94545f063",
+    "replyToSeq": 0,
+    "broadcast": false,
+    "mentions": []
+   },
+   "event": {
+    "seq": 42,
+    "channel": "team",
+    "type": "MESSAGE_POSTED",
+    "actorId": "operator",
+    "targetId": null,
+    "summary": "text of the server",
+    "details": {
+     "kind": "DIRECTIVE",
+     "body": "@gemini Please look.\n\nThanks \ud83d\udc2f"
+    },
+    "mentions": [
+     "gemini"
+    ],
+    "createdAt": "2026-12-31T12:00:01.250Z",
+    "channelSeq": 7
+   },
+   "expect": "content_mismatch"
+  },
+  {
+   "name": "postMessage: shown as another action with approval",
+   "alias": null,
+   "claims": {
+    "v": 1,
+    "clusterId": "c-1",
+    "keyId": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    "requestId": "0123456789abcdef",
+    "ts": 1798718400000,
+    "nameId": "n-1",
+    "action": "postMessage",
+    "channel": "team",
+    "kind": "DIRECTIVE",
+    "subject": "",
+    "bodySha256": "5d893c1a056796fe97d254773763ed985930f59048e65f5d7aa2a6b94545f063",
+    "replyToSeq": 0,
+    "broadcast": false,
+    "mentions": []
+   },
+   "event": {
+    "seq": 42,
+    "channel": "team",
+    "type": "MESSAGE_POSTED",
+    "actorId": "operator",
+    "targetId": null,
+    "summary": "text of the server",
+    "details": {
+     "kind": "DIRECTIVE",
+     "body": "@gemini Please look.\n\nThanks \ud83d\udc2f",
+     "approval": {
+      "approvalId": "p-1",
+      "state": "ALLOWED"
+     }
+    },
+    "mentions": [
+     "gemini"
+    ],
+    "createdAt": "2026-12-31T12:00:01.250Z",
+    "channelSeq": 7
+   },
+   "expect": "content_mismatch"
+  },
+  {
+   "name": "postMessage: shown as another action with approvalPolicy",
+   "alias": null,
+   "claims": {
+    "v": 1,
+    "clusterId": "c-1",
+    "keyId": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    "requestId": "0123456789abcdef",
+    "ts": 1798718400000,
+    "nameId": "n-1",
+    "action": "postMessage",
+    "channel": "team",
+    "kind": "DIRECTIVE",
+    "subject": "",
+    "bodySha256": "5d893c1a056796fe97d254773763ed985930f59048e65f5d7aa2a6b94545f063",
+    "replyToSeq": 0,
+    "broadcast": false,
+    "mentions": []
+   },
+   "event": {
+    "seq": 42,
+    "channel": "team",
+    "type": "MESSAGE_POSTED",
+    "actorId": "operator",
+    "targetId": null,
+    "summary": "text of the server",
+    "details": {
+     "kind": "DIRECTIVE",
+     "body": "@gemini Please look.\n\nThanks \ud83d\udc2f",
+     "approvalPolicy": {
+      "mode": "COORDINATOR_ANY"
+     }
+    },
+    "mentions": [
+     "gemini"
+    ],
+    "createdAt": "2026-12-31T12:00:01.250Z",
+    "channelSeq": 7
+   },
+   "expect": "content_mismatch"
+  },
+  {
+   "name": "postMessage: shown as another action with taskId",
+   "alias": null,
+   "claims": {
+    "v": 1,
+    "clusterId": "c-1",
+    "keyId": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    "requestId": "0123456789abcdef",
+    "ts": 1798718400000,
+    "nameId": "n-1",
+    "action": "postMessage",
+    "channel": "team",
+    "kind": "DIRECTIVE",
+    "subject": "",
+    "bodySha256": "5d893c1a056796fe97d254773763ed985930f59048e65f5d7aa2a6b94545f063",
+    "replyToSeq": 0,
+    "broadcast": false,
+    "mentions": []
+   },
+   "event": {
+    "seq": 42,
+    "channel": "team",
+    "type": "MESSAGE_POSTED",
+    "actorId": "operator",
+    "targetId": null,
+    "summary": "text of the server",
+    "details": {
+     "kind": "DIRECTIVE",
+     "body": "@gemini Please look.\n\nThanks \ud83d\udc2f",
+     "taskId": "t-1"
+    },
+    "mentions": [
+     "gemini"
+    ],
+    "createdAt": "2026-12-31T12:00:01.250Z",
+    "channelSeq": 7
+   },
+   "expect": "content_mismatch"
+  },
+  {
+   "name": "postMessage: shown as another action with operator",
+   "alias": null,
+   "claims": {
+    "v": 1,
+    "clusterId": "c-1",
+    "keyId": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    "requestId": "0123456789abcdef",
+    "ts": 1798718400000,
+    "nameId": "n-1",
+    "action": "postMessage",
+    "channel": "team",
+    "kind": "DIRECTIVE",
+    "subject": "",
+    "bodySha256": "5d893c1a056796fe97d254773763ed985930f59048e65f5d7aa2a6b94545f063",
+    "replyToSeq": 0,
+    "broadcast": false,
+    "mentions": []
+   },
+   "event": {
+    "seq": 42,
+    "channel": "team",
+    "type": "MESSAGE_POSTED",
+    "actorId": "operator",
+    "targetId": null,
+    "summary": "text of the server",
+    "details": {
+     "kind": "DIRECTIVE",
+     "body": "@gemini Please look.\n\nThanks \ud83d\udc2f",
+     "operator": {
+      "deviceId": "d-1"
+     }
+    },
+    "mentions": [
+     "gemini"
+    ],
+    "createdAt": "2026-12-31T12:00:01.250Z",
+    "channelSeq": 7
+   },
+   "expect": "content_mismatch"
+  },
+  {
+   "name": "postMessage: shown as another action with eventType",
+   "alias": null,
+   "claims": {
+    "v": 1,
+    "clusterId": "c-1",
+    "keyId": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    "requestId": "0123456789abcdef",
+    "ts": 1798718400000,
+    "nameId": "n-1",
+    "action": "postMessage",
+    "channel": "team",
+    "kind": "DIRECTIVE",
+    "subject": "",
+    "bodySha256": "5d893c1a056796fe97d254773763ed985930f59048e65f5d7aa2a6b94545f063",
+    "replyToSeq": 0,
+    "broadcast": false,
+    "mentions": []
+   },
+   "event": {
+    "seq": 42,
+    "channel": "team",
+    "type": "MESSAGE_POSTED",
+    "actorId": "operator",
+    "targetId": null,
+    "summary": "text of the server",
+    "details": {
+     "kind": "DIRECTIVE",
+     "body": "@gemini Please look.\n\nThanks \ud83d\udc2f",
+     "eventType": "LOCK_RELEASED"
+    },
+    "mentions": [
+     "gemini"
+    ],
+    "createdAt": "2026-12-31T12:00:01.250Z",
+    "channelSeq": 7
+   },
+   "expect": "content_mismatch"
+  },
+  {
+   "name": "postMessage: another event type",
+   "alias": null,
+   "claims": {
+    "v": 1,
+    "clusterId": "c-1",
+    "keyId": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    "requestId": "0123456789abcdef",
+    "ts": 1798718400000,
+    "nameId": "n-1",
+    "action": "postMessage",
+    "channel": "team",
+    "kind": "DIRECTIVE",
+    "subject": "",
+    "bodySha256": "5d893c1a056796fe97d254773763ed985930f59048e65f5d7aa2a6b94545f063",
+    "replyToSeq": 0,
+    "broadcast": false,
+    "mentions": []
+   },
+   "event": {
+    "seq": 42,
+    "channel": "team",
+    "type": "DOCUMENT_CREATED",
+    "actorId": "operator",
+    "targetId": null,
+    "summary": "text of the server",
+    "details": {
+     "kind": "DIRECTIVE",
+     "body": "@gemini Please look.\n\nThanks \ud83d\udc2f"
+    },
+    "mentions": [
+     "gemini"
+    ],
+    "createdAt": "2026-12-31T12:00:01.250Z",
+    "channelSeq": 7
+   },
+   "expect": "content_mismatch"
+  },
+  {
+   "name": "postMessage: an automatic event",
+   "alias": null,
+   "claims": {
+    "v": 1,
+    "clusterId": "c-1",
+    "keyId": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    "requestId": "0123456789abcdef",
+    "ts": 1798718400000,
+    "nameId": "n-1",
+    "action": "postMessage",
+    "channel": "team",
+    "kind": "DIRECTIVE",
+    "subject": "",
+    "bodySha256": "5d893c1a056796fe97d254773763ed985930f59048e65f5d7aa2a6b94545f063",
+    "replyToSeq": 0,
+    "broadcast": false,
+    "mentions": []
+   },
+   "event": {
+    "seq": 42,
+    "channel": "team",
+    "type": "MESSAGE_POSTED",
+    "actorId": "operator",
+    "targetId": null,
+    "summary": "text of the server",
+    "details": {
+     "kind": "DIRECTIVE",
+     "body": "@gemini Please look.\n\nThanks \ud83d\udc2f"
+    },
+    "mentions": [
+     "gemini"
+    ],
+    "createdAt": "2026-12-31T12:00:01.250Z",
+    "channelSeq": 7,
+    "housekeeping": true
+   },
+   "expect": "content_mismatch"
+  },
+  {
+   "name": "postMessage: a copy from another history",
+   "alias": null,
+   "claims": {
+    "v": 1,
+    "clusterId": "c-1",
+    "keyId": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    "requestId": "0123456789abcdef",
+    "ts": 1798718400000,
+    "nameId": "n-1",
+    "action": "postMessage",
+    "channel": "team",
+    "kind": "DIRECTIVE",
+    "subject": "",
+    "bodySha256": "5d893c1a056796fe97d254773763ed985930f59048e65f5d7aa2a6b94545f063",
+    "replyToSeq": 0,
+    "broadcast": false,
+    "mentions": []
+   },
+   "event": {
+    "seq": 42,
+    "channel": "team",
+    "type": "MESSAGE_POSTED",
+    "actorId": "operator",
+    "targetId": null,
+    "summary": "text of the server",
+    "details": {
+     "kind": "DIRECTIVE",
+     "body": "@gemini Please look.\n\nThanks \ud83d\udc2f",
+     "carriedOver": {
+      "key": "k"
+     }
+    },
+    "mentions": [
+     "gemini"
+    ],
+    "createdAt": "2026-12-31T12:00:01.250Z",
+    "channelSeq": 7
+   },
+   "expect": "carried"
+  },
+  {
+   "name": "time: stored exactly 10 minutes later",
+   "alias": null,
+   "claims": {
+    "v": 1,
+    "clusterId": "c-1",
+    "keyId": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    "requestId": "0123456789abcdef",
+    "ts": 1798717801250,
+    "nameId": "n-1",
+    "action": "postMessage",
+    "channel": "team",
+    "kind": "DIRECTIVE",
+    "subject": "",
+    "bodySha256": "5d893c1a056796fe97d254773763ed985930f59048e65f5d7aa2a6b94545f063",
+    "replyToSeq": 0,
+    "broadcast": false,
+    "mentions": []
+   },
+   "event": {
+    "seq": 42,
+    "channel": "team",
+    "type": "MESSAGE_POSTED",
+    "actorId": "operator",
+    "targetId": null,
+    "summary": "text of the server",
+    "details": {
+     "kind": "DIRECTIVE",
+     "body": "@gemini Please look.\n\nThanks \ud83d\udc2f"
+    },
+    "mentions": [
+     "gemini"
+    ],
+    "createdAt": "2026-12-31T12:00:01.250Z",
+    "channelSeq": 7
+   },
+   "expect": "verified",
+   "rebuilt": {
+    "summary": "operator: [DIRECTIVE] @gemini Please look.",
+    "body": "@gemini Please look.\n\nThanks \ud83d\udc2f"
+   }
+  },
+  {
+   "name": "time: stored more than 10 minutes later",
+   "alias": null,
+   "claims": {
+    "v": 1,
+    "clusterId": "c-1",
+    "keyId": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    "requestId": "0123456789abcdef",
+    "ts": 1798717801249,
+    "nameId": "n-1",
+    "action": "postMessage",
+    "channel": "team",
+    "kind": "DIRECTIVE",
+    "subject": "",
+    "bodySha256": "5d893c1a056796fe97d254773763ed985930f59048e65f5d7aa2a6b94545f063",
+    "replyToSeq": 0,
+    "broadcast": false,
+    "mentions": []
+   },
+   "event": {
+    "seq": 42,
+    "channel": "team",
+    "type": "MESSAGE_POSTED",
+    "actorId": "operator",
+    "targetId": null,
+    "summary": "text of the server",
+    "details": {
+     "kind": "DIRECTIVE",
+     "body": "@gemini Please look.\n\nThanks \ud83d\udc2f"
+    },
+    "mentions": [
+     "gemini"
+    ],
+    "createdAt": "2026-12-31T12:00:01.250Z",
+    "channelSeq": 7
+   },
+   "expect": "content_mismatch"
+  },
+  {
+   "name": "time: stored exactly 10 minutes earlier",
+   "alias": null,
+   "claims": {
+    "v": 1,
+    "clusterId": "c-1",
+    "keyId": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    "requestId": "0123456789abcdef",
+    "ts": 1798719001250,
+    "nameId": "n-1",
+    "action": "postMessage",
+    "channel": "team",
+    "kind": "DIRECTIVE",
+    "subject": "",
+    "bodySha256": "5d893c1a056796fe97d254773763ed985930f59048e65f5d7aa2a6b94545f063",
+    "replyToSeq": 0,
+    "broadcast": false,
+    "mentions": []
+   },
+   "event": {
+    "seq": 42,
+    "channel": "team",
+    "type": "MESSAGE_POSTED",
+    "actorId": "operator",
+    "targetId": null,
+    "summary": "text of the server",
+    "details": {
+     "kind": "DIRECTIVE",
+     "body": "@gemini Please look.\n\nThanks \ud83d\udc2f"
+    },
+    "mentions": [
+     "gemini"
+    ],
+    "createdAt": "2026-12-31T12:00:01.250Z",
+    "channelSeq": 7
+   },
+   "expect": "verified",
+   "rebuilt": {
+    "summary": "operator: [DIRECTIVE] @gemini Please look.",
+    "body": "@gemini Please look.\n\nThanks \ud83d\udc2f"
+   }
+  },
+  {
+   "name": "time: stored more than 10 minutes earlier",
+   "alias": null,
+   "claims": {
+    "v": 1,
+    "clusterId": "c-1",
+    "keyId": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    "requestId": "0123456789abcdef",
+    "ts": 1798719001251,
+    "nameId": "n-1",
+    "action": "postMessage",
+    "channel": "team",
+    "kind": "DIRECTIVE",
+    "subject": "",
+    "bodySha256": "5d893c1a056796fe97d254773763ed985930f59048e65f5d7aa2a6b94545f063",
+    "replyToSeq": 0,
+    "broadcast": false,
+    "mentions": []
+   },
+   "event": {
+    "seq": 42,
+    "channel": "team",
+    "type": "MESSAGE_POSTED",
+    "actorId": "operator",
+    "targetId": null,
+    "summary": "text of the server",
+    "details": {
+     "kind": "DIRECTIVE",
+     "body": "@gemini Please look.\n\nThanks \ud83d\udc2f"
+    },
+    "mentions": [
+     "gemini"
+    ],
+    "createdAt": "2026-12-31T12:00:01.250Z",
+    "channelSeq": 7
+   },
+   "expect": "content_mismatch"
+  },
+  {
+   "name": "time: more digits than milliseconds",
+   "alias": null,
+   "claims": {
+    "v": 1,
+    "clusterId": "c-1",
+    "keyId": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    "requestId": "0123456789abcdef",
+    "ts": 1798717801250,
+    "nameId": "n-1",
+    "action": "postMessage",
+    "channel": "team",
+    "kind": "DIRECTIVE",
+    "subject": "",
+    "bodySha256": "5d893c1a056796fe97d254773763ed985930f59048e65f5d7aa2a6b94545f063",
+    "replyToSeq": 0,
+    "broadcast": false,
+    "mentions": []
+   },
+   "event": {
+    "seq": 42,
+    "channel": "team",
+    "type": "MESSAGE_POSTED",
+    "actorId": "operator",
+    "targetId": null,
+    "summary": "text of the server",
+    "details": {
+     "kind": "DIRECTIVE",
+     "body": "@gemini Please look.\n\nThanks \ud83d\udc2f"
+    },
+    "mentions": [
+     "gemini"
+    ],
+    "createdAt": "2026-12-31T12:00:01.250999Z",
+    "channelSeq": 7
+   },
+   "expect": "verified",
+   "rebuilt": {
+    "summary": "operator: [DIRECTIVE] @gemini Please look.",
+    "body": "@gemini Please look.\n\nThanks \ud83d\udc2f"
+   }
+  },
+  {
+   "name": "time: the smallest number",
+   "alias": null,
+   "claims": {
+    "v": 1,
+    "clusterId": "c-1",
+    "keyId": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    "requestId": "0123456789abcdef",
+    "ts": -9223372036854775808,
+    "nameId": "n-1",
+    "action": "postMessage",
+    "channel": "team",
+    "kind": "DIRECTIVE",
+    "subject": "",
+    "bodySha256": "5d893c1a056796fe97d254773763ed985930f59048e65f5d7aa2a6b94545f063",
+    "replyToSeq": 0,
+    "broadcast": false,
+    "mentions": []
+   },
+   "event": {
+    "seq": 42,
+    "channel": "team",
+    "type": "MESSAGE_POSTED",
+    "actorId": "operator",
+    "targetId": null,
+    "summary": "text of the server",
+    "details": {
+     "kind": "DIRECTIVE",
+     "body": "@gemini Please look.\n\nThanks \ud83d\udc2f"
+    },
+    "mentions": [
+     "gemini"
+    ],
+    "createdAt": "2026-12-31T12:00:01.250Z",
+    "channelSeq": 7
+   },
+   "expect": "content_mismatch"
+  },
+  {
+   "name": "time: a number with a fraction",
+   "alias": null,
+   "claims": {
+    "v": 1,
+    "clusterId": "c-1",
+    "keyId": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    "requestId": "0123456789abcdef",
+    "ts": 1798718401250.5,
+    "nameId": "n-1",
+    "action": "postMessage",
+    "channel": "team",
+    "kind": "DIRECTIVE",
+    "subject": "",
+    "bodySha256": "5d893c1a056796fe97d254773763ed985930f59048e65f5d7aa2a6b94545f063",
+    "replyToSeq": 0,
+    "broadcast": false,
+    "mentions": []
+   },
+   "event": {
+    "seq": 42,
+    "channel": "team",
+    "type": "MESSAGE_POSTED",
+    "actorId": "operator",
+    "targetId": null,
+    "summary": "text of the server",
+    "details": {
+     "kind": "DIRECTIVE",
+     "body": "@gemini Please look.\n\nThanks \ud83d\udc2f"
+    },
+    "mentions": [
+     "gemini"
+    ],
+    "createdAt": "2026-12-31T12:00:01.250Z",
+    "channelSeq": 7
+   },
+   "expect": "content_mismatch"
+  },
+  {
+   "name": "time: cannot be read",
+   "alias": null,
+   "claims": {
+    "v": 1,
+    "clusterId": "c-1",
+    "keyId": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    "requestId": "0123456789abcdef",
+    "ts": 1798718400000,
+    "nameId": "n-1",
+    "action": "postMessage",
+    "channel": "team",
+    "kind": "DIRECTIVE",
+    "subject": "",
+    "bodySha256": "5d893c1a056796fe97d254773763ed985930f59048e65f5d7aa2a6b94545f063",
+    "replyToSeq": 0,
+    "broadcast": false,
+    "mentions": []
+   },
+   "event": {
+    "seq": 42,
+    "channel": "team",
+    "type": "MESSAGE_POSTED",
+    "actorId": "operator",
+    "targetId": null,
+    "summary": "text of the server",
+    "details": {
+     "kind": "DIRECTIVE",
+     "body": "@gemini Please look.\n\nThanks \ud83d\udc2f"
+    },
+    "mentions": [
+     "gemini"
+    ],
+    "createdAt": "today",
+    "channelSeq": 7
+   },
+   "expect": "content_mismatch"
+  },
+  {
+   "name": "an action that writes no event",
+   "alias": null,
+   "claims": {
+    "v": 1,
+    "clusterId": "c-1",
+    "keyId": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    "requestId": "0123456789abcdef",
+    "ts": 1798718400000,
+    "nameId": "n-1",
+    "action": "forgetMachine",
+    "channel": "team",
+    "kind": "DIRECTIVE",
+    "subject": "",
+    "bodySha256": "5d893c1a056796fe97d254773763ed985930f59048e65f5d7aa2a6b94545f063",
+    "replyToSeq": 0,
+    "broadcast": false,
+    "mentions": []
+   },
+   "event": {
+    "seq": 42,
+    "channel": "team",
+    "type": "MESSAGE_POSTED",
+    "actorId": "operator",
+    "targetId": null,
+    "summary": "text of the server",
+    "details": {
+     "kind": "DIRECTIVE",
+     "body": "@gemini Please look.\n\nThanks \ud83d\udc2f"
+    },
+    "mentions": [
+     "gemini"
+    ],
+    "createdAt": "2026-12-31T12:00:01.250Z",
+    "channelSeq": 7
+   },
+   "expect": "content_mismatch"
+  },
+  {
+   "name": "an action that nobody knows",
+   "alias": null,
+   "claims": {
+    "v": 1,
+    "clusterId": "c-1",
+    "keyId": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    "requestId": "0123456789abcdef",
+    "ts": 1798718400000,
+    "nameId": "n-1",
+    "action": "task.unknown",
+    "channel": "team",
+    "kind": "DIRECTIVE",
+    "subject": "",
+    "bodySha256": "5d893c1a056796fe97d254773763ed985930f59048e65f5d7aa2a6b94545f063",
+    "replyToSeq": 0,
+    "broadcast": false,
+    "mentions": []
+   },
+   "event": {
+    "seq": 42,
+    "channel": "team",
+    "type": "MESSAGE_POSTED",
+    "actorId": "operator",
+    "targetId": null,
+    "summary": "text of the server",
+    "details": {
+     "kind": "DIRECTIVE",
+     "body": "@gemini Please look.\n\nThanks \ud83d\udc2f"
+    },
+    "mentions": [
+     "gemini"
+    ],
+    "createdAt": "2026-12-31T12:00:01.250Z",
+    "channelSeq": 7
+   },
+   "expect": "content_mismatch"
+  },
+  {
+   "name": "writeDocument",
+   "alias": null,
+   "claims": {
+    "v": 1,
+    "clusterId": "c-1",
+    "keyId": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    "requestId": "0123456789abcdef",
+    "ts": 1798718400000,
+    "nameId": "n-1",
+    "action": "writeDocument",
+    "channel": "team",
+    "docName": "plans/a.md",
+    "contentSha256": "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
+    "expectedVersion": 2,
+    "summary": "New goals",
+    "coordinatorAccess": "READ_WRITE",
+    "collaboratorAccess": "READ"
+   },
+   "event": {
+    "seq": 42,
+    "channel": "team",
+    "type": "DOCUMENT_UPDATED",
+    "actorId": "operator",
+    "targetId": "plans/a.md",
+    "summary": "text of the server",
+    "details": {
+     "document": "plans/a.md",
+     "version": 3,
+     "sizeBytes": 9,
+     "sha256": "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
+     "summary": "New goals"
+    },
+    "mentions": [],
+    "createdAt": "2026-12-31T12:00:01.250Z",
+    "channelSeq": 7
+   },
+   "expect": "verified",
+   "rebuilt": {
+    "summary": "operator wrote plans/a.md: New goals"
+   },
+   "compared": {
+    "event": [
+     "/channel",
+     "/type",
+     "/actorId",
+     "/createdAt",
+     "/targetId",
+     "/details/document",
+     "/details/sha256",
+     "/details/summary"
+    ],
+    "claims": [
+     "/action",
+     "/channel",
+     "/docName",
+     "/contentSha256",
+     "/summary"
+    ]
+   }
+  },
+  {
+   "name": "writeDocument: a new document",
+   "alias": null,
+   "claims": {
+    "v": 1,
+    "clusterId": "c-1",
+    "keyId": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    "requestId": "0123456789abcdef",
+    "ts": 1798718400000,
+    "nameId": "n-1",
+    "action": "writeDocument",
+    "channel": "team",
+    "docName": "plans/a.md",
+    "contentSha256": "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
+    "expectedVersion": 2,
+    "summary": "New goals",
+    "coordinatorAccess": "READ_WRITE",
+    "collaboratorAccess": "READ"
+   },
+   "event": {
+    "seq": 42,
+    "channel": "team",
+    "type": "DOCUMENT_CREATED",
+    "actorId": "operator",
+    "targetId": "plans/a.md",
+    "summary": "text of the server",
+    "details": {
+     "document": "plans/a.md",
+     "version": 3,
+     "sizeBytes": 9,
+     "sha256": "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
+     "summary": "New goals"
+    },
+    "mentions": [],
+    "createdAt": "2026-12-31T12:00:01.250Z",
+    "channelSeq": 7
+   },
+   "expect": "verified",
+   "rebuilt": {
+    "summary": "operator wrote plans/a.md: New goals"
+   }
+  },
+  {
+   "name": "writeDocument: another event type",
+   "alias": null,
+   "claims": {
+    "v": 1,
+    "clusterId": "c-1",
+    "keyId": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    "requestId": "0123456789abcdef",
+    "ts": 1798718400000,
+    "nameId": "n-1",
+    "action": "writeDocument",
+    "channel": "team",
+    "docName": "plans/a.md",
+    "contentSha256": "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
+    "expectedVersion": 2,
+    "summary": "New goals",
+    "coordinatorAccess": "READ_WRITE",
+    "collaboratorAccess": "READ"
+   },
+   "event": {
+    "seq": 42,
+    "channel": "team",
+    "type": "PERMISSIONS_UPDATED",
+    "actorId": "operator",
+    "targetId": "plans/a.md",
+    "summary": "text of the server",
+    "details": {
+     "document": "plans/a.md",
+     "version": 3,
+     "sizeBytes": 9,
+     "sha256": "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
+     "summary": "New goals"
+    },
+    "mentions": [],
+    "createdAt": "2026-12-31T12:00:01.250Z",
+    "channelSeq": 7
+   },
+   "expect": "content_mismatch"
+  },
+  {
+   "name": "createChannel: the channel",
+   "alias": null,
+   "claims": {
+    "v": 1,
+    "clusterId": "c-1",
+    "keyId": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    "requestId": "0123456789abcdef",
+    "ts": 1798718400000,
+    "nameId": "n-1",
+    "action": "createChannel",
+    "channel": "team",
+    "description": "Work",
+    "initialPlanSha256": "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2"
+   },
+   "event": {
+    "seq": 42,
+    "channel": "team",
+    "type": "CHANNEL_CREATED",
+    "actorId": "operator",
+    "targetId": "team",
+    "summary": "text of the server",
+    "details": {
+     "description": "Work"
+    },
+    "mentions": [],
+    "createdAt": "2026-12-31T12:00:01.250Z",
+    "channelSeq": 7
+   },
+   "expect": "verified",
+   "rebuilt": {
+    "summary": "operator created #team"
+   },
+   "compared": {
+    "event": [
+     "/channel",
+     "/type",
+     "/actorId",
+     "/createdAt",
+     "/targetId",
+     "/details/description"
+    ],
+    "claims": [
+     "/action",
+     "/channel",
+     "/description"
+    ]
+   }
+  },
+  {
+   "name": "createChannel: PLAN.md",
+   "alias": null,
+   "claims": {
+    "v": 1,
+    "clusterId": "c-1",
+    "keyId": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    "requestId": "0123456789abcdef",
+    "ts": 1798718400000,
+    "nameId": "n-1",
+    "action": "createChannel",
+    "channel": "team",
+    "description": "Work",
+    "initialPlanSha256": "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2"
+   },
+   "event": {
+    "seq": 42,
+    "channel": "team",
+    "type": "DOCUMENT_CREATED",
+    "actorId": "operator",
+    "targetId": "PLAN.md",
+    "summary": "text of the server",
+    "details": {
+     "document": "PLAN.md",
+     "version": 1,
+     "sizeBytes": 9,
+     "sha256": "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
+     "summary": "text of the server"
+    },
+    "mentions": [],
+    "createdAt": "2026-12-31T12:00:01.250Z",
+    "channelSeq": 7
+   },
+   "expect": "verified",
+   "rebuilt": {
+    "summary": "operator created PLAN.md in #team",
+    "detailsSummary": "First version of PLAN.md"
+   },
+   "compared": {
+    "event": [
+     "/channel",
+     "/type",
+     "/actorId",
+     "/createdAt",
+     "/targetId",
+     "/details/document",
+     "/details/sha256"
+    ],
+    "claims": [
+     "/action",
+     "/channel",
+     "/initialPlanSha256"
+    ]
+   }
+  },
+  {
+   "name": "setCoordinator",
+   "alias": null,
+   "claims": {
+    "v": 1,
+    "clusterId": "c-1",
+    "keyId": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    "requestId": "0123456789abcdef",
+    "ts": 1798718400000,
+    "nameId": "n-1",
+    "action": "setCoordinator",
+    "channel": "team",
+    "agentId": "gemini",
+    "reason": "Has time"
+   },
+   "event": {
+    "seq": 42,
+    "channel": "team",
+    "type": "COORDINATOR_CHANGED",
+    "actorId": "operator",
+    "targetId": "gemini",
+    "summary": "text of the server",
+    "details": {
+     "previousCoordinator": "codex",
+     "newCoordinator": "gemini",
+     "changedBy": "operator",
+     "reason": "Has time"
+    },
+    "mentions": [],
+    "createdAt": "2026-12-31T12:00:01.250Z",
+    "channelSeq": 7
+   },
+   "expect": "verified",
+   "rebuilt": {
+    "summary": "operator made gemini the coordinator in #team (Has time)"
+   },
+   "compared": {
+    "event": [
+     "/channel",
+     "/type",
+     "/actorId",
+     "/createdAt",
+     "/targetId",
+     "/details/newCoordinator",
+     "/details/reason"
+    ],
+    "claims": [
+     "/action",
+     "/channel",
+     "/agentId",
+     "/reason"
+    ]
+   }
+  },
+  {
+   "name": "setCoordinator: without a reason",
+   "alias": null,
+   "claims": {
+    "v": 1,
+    "clusterId": "c-1",
+    "keyId": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    "requestId": "0123456789abcdef",
+    "ts": 1798718400000,
+    "nameId": "n-1",
+    "action": "setCoordinator",
+    "channel": "team",
+    "agentId": "gemini",
+    "reason": ""
+   },
+   "event": {
+    "seq": 42,
+    "channel": "team",
+    "type": "COORDINATOR_CHANGED",
+    "actorId": "operator",
+    "targetId": "gemini",
+    "summary": "text of the server",
+    "details": {
+     "previousCoordinator": "codex",
+     "newCoordinator": "gemini",
+     "changedBy": "operator"
+    },
+    "mentions": [],
+    "createdAt": "2026-12-31T12:00:01.250Z",
+    "channelSeq": 7
+   },
+   "expect": "verified",
+   "rebuilt": {
+    "summary": "operator made gemini the coordinator in #team"
+   }
+  },
+  {
+   "name": "setCoordinator: a reason that nobody signed",
+   "alias": null,
+   "claims": {
+    "v": 1,
+    "clusterId": "c-1",
+    "keyId": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    "requestId": "0123456789abcdef",
+    "ts": 1798718400000,
+    "nameId": "n-1",
+    "action": "setCoordinator",
+    "channel": "team",
+    "agentId": "gemini",
+    "reason": ""
+   },
+   "event": {
+    "seq": 42,
+    "channel": "team",
+    "type": "COORDINATOR_CHANGED",
+    "actorId": "operator",
+    "targetId": "gemini",
+    "summary": "text of the server",
+    "details": {
+     "previousCoordinator": "codex",
+     "newCoordinator": "gemini",
+     "changedBy": "operator",
+     "reason": "Has time"
+    },
+    "mentions": [],
+    "createdAt": "2026-12-31T12:00:01.250Z",
+    "channelSeq": 7
+   },
+   "expect": "content_mismatch"
+  },
+  {
+   "name": "removeMember",
+   "alias": null,
+   "claims": {
+    "v": 1,
+    "clusterId": "c-1",
+    "keyId": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    "requestId": "0123456789abcdef",
+    "ts": 1798718400000,
+    "nameId": "n-1",
+    "action": "removeMember",
+    "channel": "team",
+    "agentId": "codex",
+    "expectedAgentGuid": "g-1",
+    "reason": "Gone"
+   },
+   "event": {
+    "seq": 42,
+    "channel": "team",
+    "type": "MEMBER_LEFT",
+    "actorId": "operator",
+    "targetId": "codex",
+    "summary": "text of the server",
+    "details": {
+     "previousRole": "COLLABORATOR",
+     "nameReserved": true,
+     "removedBy": "operator",
+     "reason": "Gone",
+     "agentGuid": "g-1"
+    },
+    "mentions": [],
+    "createdAt": "2026-12-31T12:00:01.250Z",
+    "channelSeq": 7
+   },
+   "expect": "verified",
+   "rebuilt": {
+    "summary": "operator removed codex from #team (Gone)"
+   },
+   "compared": {
+    "event": [
+     "/channel",
+     "/type",
+     "/actorId",
+     "/createdAt",
+     "/targetId",
+     "/details/reason",
+     "/details/agentGuid"
+    ],
+    "claims": [
+     "/action",
+     "/channel",
+     "/agentId",
+     "/expectedAgentGuid",
+     "/reason"
+    ]
+   }
+  },
+  {
+   "name": "resetSession: the member",
+   "alias": null,
+   "claims": {
+    "v": 1,
+    "clusterId": "c-1",
+    "keyId": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    "requestId": "0123456789abcdef",
+    "ts": 1798718400000,
+    "nameId": "n-1",
+    "action": "resetSession",
+    "channel": "team",
+    "agentId": "codex",
+    "reason": "Lost"
+   },
+   "event": {
+    "seq": 42,
+    "channel": "team",
+    "type": "MEMBER_STATUS_UPDATED",
+    "actorId": "operator",
+    "targetId": "codex",
+    "summary": "text of the server",
+    "details": {
+     "sessionTokenReset": true,
+     "resetBy": "operator",
+     "previousAgentGuid": "g-1",
+     "reason": "Lost"
+    },
+    "mentions": [],
+    "createdAt": "2026-12-31T12:00:01.250Z",
+    "channelSeq": 7
+   },
+   "expect": "verified",
+   "rebuilt": {
+    "summary": "operator reset the session of codex in #team (Lost)"
+   },
+   "compared": {
+    "event": [
+     "/channel",
+     "/type",
+     "/actorId",
+     "/createdAt",
+     "/targetId",
+     "/details/sessionTokenReset",
+     "/details/reason"
+    ],
+    "claims": [
+     "/action",
+     "/channel",
+     "/agentId",
+     "/reason"
+    ]
+   }
+  },
+  {
+   "name": "resetSession: access to a document",
+   "alias": null,
+   "claims": {
+    "v": 1,
+    "clusterId": "c-1",
+    "keyId": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    "requestId": "0123456789abcdef",
+    "ts": 1798718400000,
+    "nameId": "n-1",
+    "action": "resetSession",
+    "channel": "team",
+    "agentId": "codex",
+    "reason": "Lost"
+   },
+   "event": {
+    "seq": 42,
+    "channel": "team",
+    "type": "PERMISSIONS_UPDATED",
+    "actorId": "operator",
+    "targetId": "plans/a.md",
+    "summary": "text of the server",
+    "details": {
+     "document": "plans/a.md",
+     "coordinatorAccess": "READ_WRITE",
+     "identityEnded": "codex",
+     "cause": "reset"
+    },
+    "mentions": [],
+    "createdAt": "2026-12-31T12:00:01.250Z",
+    "channelSeq": 7
+   },
+   "expect": "verified",
+   "rebuilt": {
+    "summary": "operator ended the document access of codex in #team"
+   },
+   "compared": {
+    "event": [
+     "/channel",
+     "/type",
+     "/actorId",
+     "/createdAt",
+     "/details/identityEnded",
+     "/details/cause"
+    ],
+    "claims": [
+     "/action",
+     "/channel",
+     "/agentId"
+    ]
+   }
+  },
+  {
+   "name": "releaseName: the member",
+   "alias": null,
+   "claims": {
+    "v": 1,
+    "clusterId": "c-1",
+    "keyId": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    "requestId": "0123456789abcdef",
+    "ts": 1798718400000,
+    "nameId": "n-1",
+    "action": "releaseName",
+    "channel": "team",
+    "agentId": "codex",
+    "expectedAgentGuid": "g-1",
+    "reason": "Free it"
+   },
+   "event": {
+    "seq": 42,
+    "channel": "team",
+    "type": "MEMBER_STATUS_UPDATED",
+    "actorId": "operator",
+    "targetId": "codex",
+    "summary": "text of the server",
+    "details": {
+     "reservationReleased": true,
+     "releasedBy": "operator",
+     "displayName": "Codex",
+     "reason": "Free it",
+     "previousAgentGuid": "g-1"
+    },
+    "mentions": [],
+    "createdAt": "2026-12-31T12:00:01.250Z",
+    "channelSeq": 7
+   },
+   "expect": "verified",
+   "rebuilt": {
+    "summary": "operator released the name codex in #team (Free it)"
+   },
+   "compared": {
+    "event": [
+     "/channel",
+     "/type",
+     "/actorId",
+     "/createdAt",
+     "/targetId",
+     "/details/reservationReleased",
+     "/details/reason",
+     "/details/previousAgentGuid"
+    ],
+    "claims": [
+     "/action",
+     "/channel",
+     "/agentId",
+     "/expectedAgentGuid",
+     "/reason"
+    ]
+   }
+  },
+  {
+   "name": "releaseName: access to a document",
+   "alias": null,
+   "claims": {
+    "v": 1,
+    "clusterId": "c-1",
+    "keyId": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    "requestId": "0123456789abcdef",
+    "ts": 1798718400000,
+    "nameId": "n-1",
+    "action": "releaseName",
+    "channel": "team",
+    "agentId": "codex",
+    "expectedAgentGuid": "g-1",
+    "reason": "Free it"
+   },
+   "event": {
+    "seq": 42,
+    "channel": "team",
+    "type": "PERMISSIONS_UPDATED",
+    "actorId": "operator",
+    "targetId": "plans/a.md",
+    "summary": "text of the server",
+    "details": {
+     "document": "plans/a.md",
+     "coordinatorAccess": "READ_WRITE",
+     "identityEnded": "codex",
+     "cause": "released"
+    },
+    "mentions": [],
+    "createdAt": "2026-12-31T12:00:01.250Z",
+    "channelSeq": 7
+   },
+   "expect": "verified",
+   "rebuilt": {
+    "summary": "operator ended the document access of codex in #team"
+   },
+   "compared": {
+    "event": [
+     "/channel",
+     "/type",
+     "/actorId",
+     "/createdAt",
+     "/details/identityEnded",
+     "/details/cause"
+    ],
+    "claims": [
+     "/action",
+     "/channel",
+     "/agentId"
+    ]
+   }
+  },
+  {
+   "name": "resetSession: access that ended by a release",
+   "alias": null,
+   "claims": {
+    "v": 1,
+    "clusterId": "c-1",
+    "keyId": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    "requestId": "0123456789abcdef",
+    "ts": 1798718400000,
+    "nameId": "n-1",
+    "action": "resetSession",
+    "channel": "team",
+    "agentId": "codex",
+    "reason": "Lost"
+   },
+   "event": {
+    "seq": 42,
+    "channel": "team",
+    "type": "PERMISSIONS_UPDATED",
+    "actorId": "operator",
+    "targetId": "plans/a.md",
+    "summary": "text of the server",
+    "details": {
+     "document": "plans/a.md",
+     "coordinatorAccess": "READ_WRITE",
+     "identityEnded": "codex",
+     "cause": "released"
+    },
+    "mentions": [],
+    "createdAt": "2026-12-31T12:00:01.250Z",
+    "channelSeq": 7
+   },
+   "expect": "content_mismatch"
+  },
+  {
+   "name": "resetSession: shown as a release",
+   "alias": null,
+   "claims": {
+    "v": 1,
+    "clusterId": "c-1",
+    "keyId": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    "requestId": "0123456789abcdef",
+    "ts": 1798718400000,
+    "nameId": "n-1",
+    "action": "resetSession",
+    "channel": "team",
+    "agentId": "codex",
+    "reason": "Lost"
+   },
+   "event": {
+    "seq": 42,
+    "channel": "team",
+    "type": "MEMBER_STATUS_UPDATED",
+    "actorId": "operator",
+    "targetId": "codex",
+    "summary": "text of the server",
+    "details": {
+     "resetBy": "operator",
+     "previousAgentGuid": "g-1",
+     "reason": "Lost",
+     "reservationReleased": true
+    },
+    "mentions": [],
+    "createdAt": "2026-12-31T12:00:01.250Z",
+    "channelSeq": 7
+   },
+   "expect": "content_mismatch"
+  },
+  {
+   "name": "releaseName: shown as a reset",
+   "alias": null,
+   "claims": {
+    "v": 1,
+    "clusterId": "c-1",
+    "keyId": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    "requestId": "0123456789abcdef",
+    "ts": 1798718400000,
+    "nameId": "n-1",
+    "action": "releaseName",
+    "channel": "team",
+    "agentId": "codex",
+    "expectedAgentGuid": "g-1",
+    "reason": "Free it"
+   },
+   "event": {
+    "seq": 42,
+    "channel": "team",
+    "type": "MEMBER_STATUS_UPDATED",
+    "actorId": "operator",
+    "targetId": "codex",
+    "summary": "text of the server",
+    "details": {
+     "releasedBy": "operator",
+     "displayName": "Codex",
+     "reason": "Free it",
+     "previousAgentGuid": "g-1",
+     "sessionTokenReset": true
+    },
+    "mentions": [],
+    "createdAt": "2026-12-31T12:00:01.250Z",
+    "channelSeq": 7
+   },
+   "expect": "content_mismatch"
+  },
+  {
+   "name": "forceReleaseLock",
+   "alias": null,
+   "claims": {
+    "v": 1,
+    "clusterId": "c-1",
+    "keyId": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    "requestId": "0123456789abcdef",
+    "ts": 1798718400000,
+    "nameId": "n-1",
+    "action": "forceReleaseLock",
+    "channel": "team",
+    "lockKey": "build:mac",
+    "reason": "Stuck"
+   },
+   "event": {
+    "seq": 42,
+    "channel": "team",
+    "type": "LOCK_RELEASED",
+    "actorId": "operator",
+    "targetId": "build:mac",
+    "summary": "text of the server",
+    "details": {
+     "kind": "LOCK",
+     "eventType": "LOCK_RELEASED",
+     "subject": "text of the server",
+     "body": "text of the server",
+     "lockKey": "build:mac",
+     "ownerAgentId": "codex",
+     "reason": "forced",
+     "releasedBy": "operator",
+     "forced": true,
+     "forceReason": "Stuck"
+    },
+    "mentions": [],
+    "createdAt": "2026-12-31T12:00:01.250Z",
+    "channelSeq": 7
+   },
+   "expect": "verified",
+   "rebuilt": {
+    "summary": "operator released the lock 'build:mac' in #team by force (Stuck)",
+    "subject": "Lock released: build:mac",
+    "body": "operator released the lock 'build:mac' in #team by force (Stuck)"
+   },
+   "compared": {
+    "event": [
+     "/channel",
+     "/type",
+     "/actorId",
+     "/createdAt",
+     "/targetId",
+     "/details/lockKey",
+     "/details/forced",
+     "/details/forceReason"
+    ],
+    "claims": [
+     "/action",
+     "/channel",
+     "/lockKey",
+     "/reason"
+    ]
+   }
+  },
+  {
+   "name": "forceReleaseLock: the owner released it",
+   "alias": null,
+   "claims": {
+    "v": 1,
+    "clusterId": "c-1",
+    "keyId": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    "requestId": "0123456789abcdef",
+    "ts": 1798718400000,
+    "nameId": "n-1",
+    "action": "forceReleaseLock",
+    "channel": "team",
+    "lockKey": "build:mac",
+    "reason": "Stuck"
+   },
+   "event": {
+    "seq": 42,
+    "channel": "team",
+    "type": "LOCK_RELEASED",
+    "actorId": "operator",
+    "targetId": "build:mac",
+    "summary": "text of the server",
+    "details": {
+     "kind": "LOCK",
+     "eventType": "LOCK_RELEASED",
+     "subject": "text of the server",
+     "body": "text of the server",
+     "lockKey": "build:mac",
+     "ownerAgentId": "codex",
+     "reason": "forced",
+     "releasedBy": "operator",
+     "forced": false,
+     "forceReason": "Stuck"
+    },
+    "mentions": [],
+    "createdAt": "2026-12-31T12:00:01.250Z",
+    "channelSeq": 7
+   },
+   "expect": "content_mismatch"
+  },
+  {
+   "name": "resolveApproval: allowed",
+   "alias": null,
+   "claims": {
+    "v": 1,
+    "clusterId": "c-1",
+    "keyId": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    "requestId": "0123456789abcdef",
+    "ts": 1798718400000,
+    "nameId": "n-1",
+    "action": "resolveApproval",
+    "channel": "team",
+    "approvalId": "p-1",
+    "decision": "ALLOW",
+    "expectedFingerprint": "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
+    "reason": "Looks fine",
+    "addToCoordinatorList": false,
+    "hubEpoch": 17
+   },
+   "event": {
+    "seq": 42,
+    "channel": "team",
+    "type": "MESSAGE_POSTED",
+    "actorId": "operator",
+    "targetId": null,
+    "summary": "text of the server",
+    "details": {
+     "kind": "DECISION",
+     "subject": "text of the server",
+     "body": "text of the server",
+     "threadSeq": 30,
+     "broadcast": true,
+     "approval": {
+      "approvalId": "p-1",
+      "requesterId": "codex",
+      "type": "ACTION",
+      "state": "ALLOWED",
+      "tool": "Bash",
+      "fingerprint": "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
+      "reason": "Looks fine",
+      "grantEpoch": 17
+     }
+    },
+    "mentions": [
+     "codex"
+    ],
+    "createdAt": "2026-12-31T12:00:01.250Z",
+    "channelSeq": 7
+   },
+   "expect": "verified",
+   "rebuilt": {
+    "summary": "operator: [DECISION] Request allowed",
+    "subject": "Request allowed",
+    "body": "The operator allowed this request.\n\nReason: Looks fine"
+   },
+   "compared": {
+    "event": [
+     "/channel",
+     "/type",
+     "/actorId",
+     "/createdAt",
+     "/details/kind",
+     "/details/approval/approvalId",
+     "/details/approval/state",
+     "/details/approval/fingerprint",
+     "/details/approval/reason",
+     "/details/approval/grantEpoch"
+    ],
+    "claims": [
+     "/action",
+     "/channel",
+     "/approvalId",
+     "/decision",
+     "/expectedFingerprint",
+     "/reason",
+     "/addToCoordinatorList",
+     "/hubEpoch"
+    ]
+   }
+  },
+  {
+   "name": "resolveApproval: denied",
+   "alias": null,
+   "claims": {
+    "v": 1,
+    "clusterId": "c-1",
+    "keyId": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    "requestId": "0123456789abcdef",
+    "ts": 1798718400000,
+    "nameId": "n-1",
+    "action": "resolveApproval",
+    "channel": "team",
+    "approvalId": "p-1",
+    "decision": "DENY",
+    "expectedFingerprint": "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
+    "reason": "Looks fine",
+    "addToCoordinatorList": false
+   },
+   "event": {
+    "seq": 42,
+    "channel": "team",
+    "type": "MESSAGE_POSTED",
+    "actorId": "operator",
+    "targetId": null,
+    "summary": "text of the server",
+    "details": {
+     "kind": "DECISION",
+     "subject": "text of the server",
+     "body": "text of the server",
+     "threadSeq": 30,
+     "broadcast": true,
+     "approval": {
+      "approvalId": "p-1",
+      "requesterId": "codex",
+      "type": "ACTION",
+      "state": "DENIED",
+      "tool": "Bash",
+      "fingerprint": "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
+      "reason": "Looks fine"
+     }
+    },
+    "mentions": [
+     "codex"
+    ],
+    "createdAt": "2026-12-31T12:00:01.250Z",
+    "channelSeq": 7
+   },
+   "expect": "verified",
+   "rebuilt": {
+    "summary": "operator: [DECISION] Request denied",
+    "subject": "Request denied",
+    "body": "The operator denied this request.\n\nReason: Looks fine"
+   },
+   "compared": {
+    "event": [
+     "/channel",
+     "/type",
+     "/actorId",
+     "/createdAt",
+     "/details/kind",
+     "/details/approval/approvalId",
+     "/details/approval/state",
+     "/details/approval/fingerprint",
+     "/details/approval/reason"
+    ],
+    "claims": [
+     "/action",
+     "/channel",
+     "/approvalId",
+     "/decision",
+     "/expectedFingerprint",
+     "/reason",
+     "/addToCoordinatorList"
+    ]
+   }
+  },
+  {
+   "name": "resolveApproval: added to the coordinator's list",
+   "alias": null,
+   "claims": {
+    "v": 1,
+    "clusterId": "c-1",
+    "keyId": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    "requestId": "0123456789abcdef",
+    "ts": 1798718400000,
+    "nameId": "n-1",
+    "action": "resolveApproval",
+    "channel": "team",
+    "approvalId": "p-1",
+    "decision": "ALLOW",
+    "expectedFingerprint": "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
+    "reason": "Looks fine",
+    "addToCoordinatorList": true,
+    "hubEpoch": 17
+   },
+   "event": {
+    "seq": 42,
+    "channel": "team",
+    "type": "MESSAGE_POSTED",
+    "actorId": "operator",
+    "targetId": null,
+    "summary": "text of the server",
+    "details": {
+     "kind": "DECISION",
+     "subject": "text of the server",
+     "body": "text of the server",
+     "threadSeq": 30,
+     "broadcast": true,
+     "approval": {
+      "approvalId": "p-1",
+      "requesterId": "codex",
+      "type": "ACTION",
+      "state": "ALLOWED",
+      "tool": "Bash",
+      "fingerprint": "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
+      "reason": "Looks fine",
+      "grantEpoch": 17,
+      "addedToCoordinatorList": true
+     }
+    },
+    "mentions": [
+     "codex"
+    ],
+    "createdAt": "2026-12-31T12:00:01.250Z",
+    "channelSeq": 7
+   },
+   "expect": "verified",
+   "rebuilt": {
+    "summary": "operator: [DECISION] Request allowed",
+    "subject": "Request allowed",
+    "body": "The operator allowed this request.\n\nReason: Looks fine"
+   }
+  },
+  {
+   "name": "resolveApproval: a question has no fingerprint and no grant",
+   "alias": null,
+   "claims": {
+    "v": 1,
+    "clusterId": "c-1",
+    "keyId": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    "requestId": "0123456789abcdef",
+    "ts": 1798718400000,
+    "nameId": "n-1",
+    "action": "resolveApproval",
+    "channel": "team",
+    "approvalId": "p-1",
+    "decision": "ALLOW",
+    "expectedFingerprint": "",
+    "reason": "",
+    "addToCoordinatorList": false,
+    "hubEpoch": 17
+   },
+   "event": {
+    "seq": 42,
+    "channel": "team",
+    "type": "MESSAGE_POSTED",
+    "actorId": "operator",
+    "targetId": null,
+    "summary": "text of the server",
+    "details": {
+     "kind": "DECISION",
+     "subject": "text of the server",
+     "body": "text of the server",
+     "threadSeq": 30,
+     "broadcast": true,
+     "approval": {
+      "approvalId": "p-1",
+      "requesterId": "codex",
+      "type": "ACTION",
+      "state": "ALLOWED",
+      "tool": "Bash",
+      "fingerprint": ""
+     }
+    },
+    "mentions": [
+     "codex"
+    ],
+    "createdAt": "2026-12-31T12:00:01.250Z",
+    "channelSeq": 7
+   },
+   "expect": "verified",
+   "rebuilt": {
+    "summary": "operator: [DECISION] Request allowed",
+    "subject": "Request allowed",
+    "body": "The operator allowed this request."
+   }
+  },
+  {
+   "name": "resolveApproval: allowed without hubEpoch",
+   "alias": null,
+   "claims": {
+    "v": 1,
+    "clusterId": "c-1",
+    "keyId": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    "requestId": "0123456789abcdef",
+    "ts": 1798718400000,
+    "nameId": "n-1",
+    "action": "resolveApproval",
+    "channel": "team",
+    "approvalId": "p-1",
+    "decision": "ALLOW",
+    "expectedFingerprint": "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
+    "reason": "Looks fine",
+    "addToCoordinatorList": false
+   },
+   "event": {
+    "seq": 42,
+    "channel": "team",
+    "type": "MESSAGE_POSTED",
+    "actorId": "operator",
+    "targetId": null,
+    "summary": "text of the server",
+    "details": {
+     "kind": "DECISION",
+     "subject": "text of the server",
+     "body": "text of the server",
+     "threadSeq": 30,
+     "broadcast": true,
+     "approval": {
+      "approvalId": "p-1",
+      "requesterId": "codex",
+      "type": "ACTION",
+      "state": "ALLOWED",
+      "tool": "Bash",
+      "fingerprint": "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
+      "reason": "Looks fine",
+      "grantEpoch": 17
+     }
+    },
+    "mentions": [
+     "codex"
+    ],
+    "createdAt": "2026-12-31T12:00:01.250Z",
+    "channelSeq": 7
+   },
+   "expect": "content_mismatch"
+  },
+  {
+   "name": "resolveApproval: hubEpoch is missing in the answer to a question",
+   "alias": null,
+   "claims": {
+    "v": 1,
+    "clusterId": "c-1",
+    "keyId": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    "requestId": "0123456789abcdef",
+    "ts": 1798718400000,
+    "nameId": "n-1",
+    "action": "resolveApproval",
+    "channel": "team",
+    "approvalId": "p-1",
+    "decision": "ALLOW",
+    "expectedFingerprint": "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
+    "reason": "Looks fine",
+    "addToCoordinatorList": false
+   },
+   "event": {
+    "seq": 42,
+    "channel": "team",
+    "type": "MESSAGE_POSTED",
+    "actorId": "operator",
+    "targetId": null,
+    "summary": "text of the server",
+    "details": {
+     "kind": "DECISION",
+     "subject": "text of the server",
+     "body": "text of the server",
+     "threadSeq": 30,
+     "broadcast": true,
+     "approval": {
+      "approvalId": "p-1",
+      "requesterId": "codex",
+      "type": "ACTION",
+      "state": "ALLOWED",
+      "tool": "Bash",
+      "fingerprint": "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
+      "reason": "Looks fine"
+     }
+    },
+    "mentions": [
+     "codex"
+    ],
+    "createdAt": "2026-12-31T12:00:01.250Z",
+    "channelSeq": 7
+   },
+   "expect": "content_mismatch"
+  },
+  {
+   "name": "resolveApproval: denied, but shown with a grant",
+   "alias": null,
+   "claims": {
+    "v": 1,
+    "clusterId": "c-1",
+    "keyId": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    "requestId": "0123456789abcdef",
+    "ts": 1798718400000,
+    "nameId": "n-1",
+    "action": "resolveApproval",
+    "channel": "team",
+    "approvalId": "p-1",
+    "decision": "DENY",
+    "expectedFingerprint": "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
+    "reason": "Looks fine",
+    "addToCoordinatorList": false
+   },
+   "event": {
+    "seq": 42,
+    "channel": "team",
+    "type": "MESSAGE_POSTED",
+    "actorId": "operator",
+    "targetId": null,
+    "summary": "text of the server",
+    "details": {
+     "kind": "DECISION",
+     "subject": "text of the server",
+     "body": "text of the server",
+     "threadSeq": 30,
+     "broadcast": true,
+     "approval": {
+      "approvalId": "p-1",
+      "requesterId": "codex",
+      "type": "ACTION",
+      "state": "DENIED",
+      "tool": "Bash",
+      "fingerprint": "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
+      "reason": "Looks fine",
+      "grantEpoch": 17
+     }
+    },
+    "mentions": [
+     "codex"
+    ],
+    "createdAt": "2026-12-31T12:00:01.250Z",
+    "channelSeq": 7
+   },
+   "expect": "content_mismatch"
+  },
+  {
+   "name": "resolveApproval: denied, but shown as allowed",
+   "alias": null,
+   "claims": {
+    "v": 1,
+    "clusterId": "c-1",
+    "keyId": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    "requestId": "0123456789abcdef",
+    "ts": 1798718400000,
+    "nameId": "n-1",
+    "action": "resolveApproval",
+    "channel": "team",
+    "approvalId": "p-1",
+    "decision": "DENY",
+    "expectedFingerprint": "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
+    "reason": "Looks fine",
+    "addToCoordinatorList": false
+   },
+   "event": {
+    "seq": 42,
+    "channel": "team",
+    "type": "MESSAGE_POSTED",
+    "actorId": "operator",
+    "targetId": null,
+    "summary": "text of the server",
+    "details": {
+     "kind": "DECISION",
+     "subject": "text of the server",
+     "body": "text of the server",
+     "threadSeq": 30,
+     "broadcast": true,
+     "approval": {
+      "approvalId": "p-1",
+      "requesterId": "codex",
+      "type": "ACTION",
+      "state": "ALLOWED",
+      "tool": "Bash",
+      "fingerprint": "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
+      "reason": "Looks fine"
+     }
+    },
+    "mentions": [
+     "codex"
+    ],
+    "createdAt": "2026-12-31T12:00:01.250Z",
+    "channelSeq": 7
+   },
+   "expect": "content_mismatch"
+  },
+  {
+   "name": "resolveApproval: a list entry that nobody signed",
+   "alias": null,
+   "claims": {
+    "v": 1,
+    "clusterId": "c-1",
+    "keyId": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    "requestId": "0123456789abcdef",
+    "ts": 1798718400000,
+    "nameId": "n-1",
+    "action": "resolveApproval",
+    "channel": "team",
+    "approvalId": "p-1",
+    "decision": "ALLOW",
+    "expectedFingerprint": "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
+    "reason": "Looks fine",
+    "addToCoordinatorList": false,
+    "hubEpoch": 17
+   },
+   "event": {
+    "seq": 42,
+    "channel": "team",
+    "type": "MESSAGE_POSTED",
+    "actorId": "operator",
+    "targetId": null,
+    "summary": "text of the server",
+    "details": {
+     "kind": "DECISION",
+     "subject": "text of the server",
+     "body": "text of the server",
+     "threadSeq": 30,
+     "broadcast": true,
+     "approval": {
+      "approvalId": "p-1",
+      "requesterId": "codex",
+      "type": "ACTION",
+      "state": "ALLOWED",
+      "tool": "Bash",
+      "fingerprint": "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
+      "reason": "Looks fine",
+      "grantEpoch": 17,
+      "addedToCoordinatorList": true
+     }
+    },
+    "mentions": [
+     "codex"
+    ],
+    "createdAt": "2026-12-31T12:00:01.250Z",
+    "channelSeq": 7
+   },
+   "expect": "content_mismatch"
+  },
+  {
+   "name": "resolveApproval: also shown as a policy",
+   "alias": null,
+   "claims": {
+    "v": 1,
+    "clusterId": "c-1",
+    "keyId": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    "requestId": "0123456789abcdef",
+    "ts": 1798718400000,
+    "nameId": "n-1",
+    "action": "resolveApproval",
+    "channel": "team",
+    "approvalId": "p-1",
+    "decision": "ALLOW",
+    "expectedFingerprint": "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
+    "reason": "Looks fine",
+    "addToCoordinatorList": false,
+    "hubEpoch": 17
+   },
+   "event": {
+    "seq": 42,
+    "channel": "team",
+    "type": "MESSAGE_POSTED",
+    "actorId": "operator",
+    "targetId": null,
+    "summary": "text of the server",
+    "details": {
+     "kind": "DECISION",
+     "subject": "text of the server",
+     "body": "text of the server",
+     "threadSeq": 30,
+     "broadcast": true,
+     "approval": {
+      "approvalId": "p-1",
+      "requesterId": "codex",
+      "type": "ACTION",
+      "state": "ALLOWED",
+      "tool": "Bash",
+      "fingerprint": "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
+      "reason": "Looks fine",
+      "grantEpoch": 17
+     },
+     "approvalPolicy": {
+      "mode": "COORDINATOR_ANY"
+     }
+    },
+    "mentions": [
+     "codex"
+    ],
+    "createdAt": "2026-12-31T12:00:01.250Z",
+    "channelSeq": 7
+   },
+   "expect": "content_mismatch"
+  },
+  {
+   "name": "setApprovalPolicy",
+   "alias": null,
+   "claims": {
+    "v": 1,
+    "clusterId": "c-1",
+    "keyId": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    "requestId": "0123456789abcdef",
+    "ts": 1798718400000,
+    "nameId": "n-1",
+    "action": "setApprovalPolicy",
+    "channel": "team",
+    "mode": "EXACT_LIST",
+    "remove": [
+     "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+     "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2"
+    ],
+    "revision": "r1"
+   },
+   "event": {
+    "seq": 42,
+    "channel": "team",
+    "type": "MESSAGE_POSTED",
+    "actorId": "operator",
+    "targetId": null,
+    "summary": "text of the server",
+    "details": {
+     "kind": "DECISION",
+     "subject": "text of the server",
+     "body": "text of the server",
+     "approvalPolicy": {
+      "mode": "EXACT_LIST",
+      "resolvedVia": "console",
+      "confirmedEpoch": 17,
+      "removed": [
+       "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+       "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2"
+      ]
+     }
+    },
+    "mentions": [
+     "coordinator"
+    ],
+    "createdAt": "2026-12-31T12:00:01.250Z",
+    "channelSeq": 7
+   },
+   "expect": "verified",
+   "rebuilt": {
+    "summary": "operator: [DECISION] Approval policy: EXACT_LIST",
+    "subject": "Approval policy: EXACT_LIST",
+    "body": "The coordinator can allow the exact tool calls on the operator's list."
+   },
+   "compared": {
+    "event": [
+     "/channel",
+     "/type",
+     "/actorId",
+     "/createdAt",
+     "/details/kind",
+     "/details/approvalPolicy/mode",
+     "/details/approvalPolicy/removed/0",
+     "/details/approvalPolicy/removed/1"
+    ],
+    "claims": [
+     "/action",
+     "/channel",
+     "/mode",
+     "/remove/0",
+     "/remove/1"
+    ]
+   }
+  },
+  {
+   "name": "setApprovalPolicy: OPERATOR_ONLY",
+   "alias": null,
+   "claims": {
+    "v": 1,
+    "clusterId": "c-1",
+    "keyId": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    "requestId": "0123456789abcdef",
+    "ts": 1798718400000,
+    "nameId": "n-1",
+    "action": "setApprovalPolicy",
+    "channel": "team",
+    "mode": "OPERATOR_ONLY",
+    "remove": [],
+    "revision": "r1"
+   },
+   "event": {
+    "seq": 42,
+    "channel": "team",
+    "type": "MESSAGE_POSTED",
+    "actorId": "operator",
+    "targetId": null,
+    "summary": "text of the server",
+    "details": {
+     "kind": "DECISION",
+     "subject": "text of the server",
+     "body": "text of the server",
+     "approvalPolicy": {
+      "mode": "OPERATOR_ONLY",
+      "resolvedVia": "console",
+      "confirmedEpoch": 17,
+      "removed": []
+     }
+    },
+    "mentions": [
+     "coordinator"
+    ],
+    "createdAt": "2026-12-31T12:00:01.250Z",
+    "channelSeq": 7
+   },
+   "expect": "verified",
+   "rebuilt": {
+    "summary": "operator: [DECISION] Approval policy: OPERATOR_ONLY",
+    "subject": "Approval policy: OPERATOR_ONLY",
+    "body": "Only the operator can allow tool calls. The coordinator can deny them."
+   }
+  },
+  {
+   "name": "setApprovalPolicy: COORDINATOR_ANY",
+   "alias": null,
+   "claims": {
+    "v": 1,
+    "clusterId": "c-1",
+    "keyId": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    "requestId": "0123456789abcdef",
+    "ts": 1798718400000,
+    "nameId": "n-1",
+    "action": "setApprovalPolicy",
+    "channel": "team",
+    "mode": "COORDINATOR_ANY",
+    "remove": [],
+    "revision": "r1"
+   },
+   "event": {
+    "seq": 42,
+    "channel": "team",
+    "type": "MESSAGE_POSTED",
+    "actorId": "operator",
+    "targetId": null,
+    "summary": "text of the server",
+    "details": {
+     "kind": "DECISION",
+     "subject": "text of the server",
+     "body": "text of the server",
+     "approvalPolicy": {
+      "mode": "COORDINATOR_ANY",
+      "resolvedVia": "console",
+      "confirmedEpoch": 17,
+      "removed": []
+     }
+    },
+    "mentions": [
+     "coordinator"
+    ],
+    "createdAt": "2026-12-31T12:00:01.250Z",
+    "channelSeq": 7
+   },
+   "expect": "verified",
+   "rebuilt": {
+    "summary": "operator: [DECISION] Approval policy: COORDINATOR_ANY",
+    "subject": "Approval policy: COORDINATOR_ANY",
+    "body": "The coordinator can allow any tool call of another agent."
+   }
+  },
+  {
+   "name": "setApprovalPolicy: an unknown mode",
+   "alias": null,
+   "claims": {
+    "v": 1,
+    "clusterId": "c-1",
+    "keyId": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    "requestId": "0123456789abcdef",
+    "ts": 1798718400000,
+    "nameId": "n-1",
+    "action": "setApprovalPolicy",
+    "channel": "team",
+    "mode": "ANYONE",
+    "remove": [
+     "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+     "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2"
+    ],
+    "revision": "r1"
+   },
+   "event": {
+    "seq": 42,
+    "channel": "team",
+    "type": "MESSAGE_POSTED",
+    "actorId": "operator",
+    "targetId": null,
+    "summary": "text of the server",
+    "details": {
+     "kind": "DECISION",
+     "subject": "text of the server",
+     "body": "text of the server",
+     "approvalPolicy": {
+      "mode": "ANYONE",
+      "resolvedVia": "console",
+      "confirmedEpoch": 17,
+      "removed": [
+       "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+       "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2"
+      ]
+     }
+    },
+    "mentions": [
+     "coordinator"
+    ],
+    "createdAt": "2026-12-31T12:00:01.250Z",
+    "channelSeq": 7
+   },
+   "expect": "content_mismatch"
+  },
+  {
+   "name": "setApprovalPolicy: a removed call is not shown",
+   "alias": null,
+   "claims": {
+    "v": 1,
+    "clusterId": "c-1",
+    "keyId": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    "requestId": "0123456789abcdef",
+    "ts": 1798718400000,
+    "nameId": "n-1",
+    "action": "setApprovalPolicy",
+    "channel": "team",
+    "mode": "EXACT_LIST",
+    "remove": [
+     "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+     "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2"
+    ],
+    "revision": "r1"
+   },
+   "event": {
+    "seq": 42,
+    "channel": "team",
+    "type": "MESSAGE_POSTED",
+    "actorId": "operator",
+    "targetId": null,
+    "summary": "text of the server",
+    "details": {
+     "kind": "DECISION",
+     "subject": "text of the server",
+     "body": "text of the server",
+     "approvalPolicy": {
+      "mode": "EXACT_LIST",
+      "resolvedVia": "console",
+      "confirmedEpoch": 17,
+      "removed": [
+       "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+      ]
+     }
+    },
+    "mentions": [
+     "coordinator"
+    ],
+    "createdAt": "2026-12-31T12:00:01.250Z",
+    "channelSeq": 7
+   },
+   "expect": "content_mismatch"
+  },
+  {
+   "name": "task.create",
+   "alias": null,
+   "claims": {
+    "v": 1,
+    "clusterId": "c-1",
+    "keyId": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    "requestId": "0123456789abcdef",
+    "ts": 1798718400000,
+    "nameId": "n-1",
+    "action": "task.create",
+    "channel": "team",
+    "name": "Fix it",
+    "descriptionSha256": "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
+    "kind": "WORK",
+    "subject": {},
+    "assignee": "codex",
+    "requirements": {},
+    "dependsOn": [],
+    "sourceEventSeq": null
+   },
+   "event": {
+    "seq": 42,
+    "channel": "team",
+    "type": "MESSAGE_POSTED",
+    "actorId": "operator",
+    "targetId": "t-1",
+    "summary": "text of the server",
+    "details": {
+     "kind": "TASK",
+     "eventType": "TASK_UPDATED",
+     "action": "CREATED",
+     "subject": "text of the server",
+     "body": "text of the server",
+     "taskId": "t-1",
+     "taskStatus": "READY"
+    },
+    "mentions": [],
+    "createdAt": "2026-12-31T12:00:01.250Z",
+    "channelSeq": 7
+   },
+   "expect": "verified",
+   "rebuilt": {
+    "summary": "Task created: Fix it",
+    "subject": "Task created: Fix it",
+    "body": "Task created: Fix it"
+   },
+   "compared": {
+    "event": [
+     "/channel",
+     "/type",
+     "/actorId",
+     "/createdAt",
+     "/details/kind",
+     "/details/eventType",
+     "/details/action",
+     "/targetId",
+     "/details/taskId"
+    ],
+    "claims": [
+     "/action",
+     "/channel"
+    ]
+   }
+  },
+  {
+   "name": "task.create: without a task",
+   "alias": null,
+   "claims": {
+    "v": 1,
+    "clusterId": "c-1",
+    "keyId": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    "requestId": "0123456789abcdef",
+    "ts": 1798718400000,
+    "nameId": "n-1",
+    "action": "task.create",
+    "channel": "team",
+    "name": "Fix it",
+    "descriptionSha256": "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
+    "kind": "WORK",
+    "subject": {},
+    "assignee": "codex",
+    "requirements": {},
+    "dependsOn": [],
+    "sourceEventSeq": null
+   },
+   "event": {
+    "seq": 42,
+    "channel": "team",
+    "type": "MESSAGE_POSTED",
+    "actorId": "operator",
+    "targetId": "",
+    "summary": "text of the server",
+    "details": {
+     "kind": "TASK",
+     "eventType": "TASK_UPDATED",
+     "action": "CREATED",
+     "subject": "text of the server",
+     "body": "text of the server",
+     "taskId": "",
+     "taskStatus": "READY"
+    },
+    "mentions": [],
+    "createdAt": "2026-12-31T12:00:01.250Z",
+    "channelSeq": 7
+   },
+   "expect": "content_mismatch"
+  },
+  {
+   "name": "task.update: EDIT",
+   "alias": null,
+   "claims": {
+    "v": 1,
+    "clusterId": "c-1",
+    "keyId": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    "requestId": "0123456789abcdef",
+    "ts": 1798718400000,
+    "nameId": "n-1",
+    "action": "task.update",
+    "channel": "team",
+    "taskId": "t-1",
+    "expectedRevision": 3,
+    "taskHistoryId": "h-1",
+    "operation": "EDIT",
+    "name": "",
+    "descriptionSha256": "",
+    "reason": "Later"
+   },
+   "event": {
+    "seq": 42,
+    "channel": "team",
+    "type": "MESSAGE_POSTED",
+    "actorId": "operator",
+    "targetId": "t-1",
+    "summary": "text of the server",
+    "details": {
+     "kind": "TASK",
+     "eventType": "TASK_UPDATED",
+     "action": "EDIT",
+     "subject": "text of the server",
+     "body": "text of the server",
+     "taskId": "t-1",
+     "taskStatus": "READY"
+    },
+    "mentions": [],
+    "createdAt": "2026-12-31T12:00:01.250Z",
+    "channelSeq": 7
+   },
+   "expect": "verified",
+   "rebuilt": {
+    "summary": "Task edited (Later)",
+    "subject": "Task edited (Later)",
+    "body": "Task edited (Later)"
+   },
+   "compared": {
+    "event": [
+     "/channel",
+     "/type",
+     "/actorId",
+     "/createdAt",
+     "/details/kind",
+     "/details/eventType",
+     "/details/action",
+     "/targetId",
+     "/details/taskId"
+    ],
+    "claims": [
+     "/action",
+     "/channel",
+     "/taskId",
+     "/operation"
+    ]
+   }
+  },
+  {
+   "name": "task.update: APPROVE",
+   "alias": null,
+   "claims": {
+    "v": 1,
+    "clusterId": "c-1",
+    "keyId": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    "requestId": "0123456789abcdef",
+    "ts": 1798718400000,
+    "nameId": "n-1",
+    "action": "task.update",
+    "channel": "team",
+    "taskId": "t-1",
+    "expectedRevision": 3,
+    "taskHistoryId": "h-1",
+    "operation": "APPROVE",
+    "name": "",
+    "descriptionSha256": "",
+    "reason": "Later"
+   },
+   "event": {
+    "seq": 42,
+    "channel": "team",
+    "type": "MESSAGE_POSTED",
+    "actorId": "operator",
+    "targetId": "t-1",
+    "summary": "text of the server",
+    "details": {
+     "kind": "TASK",
+     "eventType": "TASK_UPDATED",
+     "action": "APPROVE",
+     "subject": "text of the server",
+     "body": "text of the server",
+     "taskId": "t-1",
+     "taskStatus": "READY"
+    },
+    "mentions": [],
+    "createdAt": "2026-12-31T12:00:01.250Z",
+    "channelSeq": 7
+   },
+   "expect": "verified",
+   "rebuilt": {
+    "summary": "Task approved (Later)",
+    "subject": "Task approved (Later)",
+    "body": "Task approved (Later)"
+   },
+   "compared": {
+    "event": [
+     "/channel",
+     "/type",
+     "/actorId",
+     "/createdAt",
+     "/details/kind",
+     "/details/eventType",
+     "/details/action",
+     "/targetId",
+     "/details/taskId"
+    ],
+    "claims": [
+     "/action",
+     "/channel",
+     "/taskId",
+     "/operation"
+    ]
+   }
+  },
+  {
+   "name": "task.update: REJECT",
+   "alias": null,
+   "claims": {
+    "v": 1,
+    "clusterId": "c-1",
+    "keyId": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    "requestId": "0123456789abcdef",
+    "ts": 1798718400000,
+    "nameId": "n-1",
+    "action": "task.update",
+    "channel": "team",
+    "taskId": "t-1",
+    "expectedRevision": 3,
+    "taskHistoryId": "h-1",
+    "operation": "REJECT",
+    "name": "",
+    "descriptionSha256": "",
+    "reason": "Later"
+   },
+   "event": {
+    "seq": 42,
+    "channel": "team",
+    "type": "MESSAGE_POSTED",
+    "actorId": "operator",
+    "targetId": "t-1",
+    "summary": "text of the server",
+    "details": {
+     "kind": "TASK",
+     "eventType": "TASK_UPDATED",
+     "action": "REJECT",
+     "subject": "text of the server",
+     "body": "text of the server",
+     "taskId": "t-1",
+     "taskStatus": "READY"
+    },
+    "mentions": [],
+    "createdAt": "2026-12-31T12:00:01.250Z",
+    "channelSeq": 7
+   },
+   "expect": "verified",
+   "rebuilt": {
+    "summary": "Task rejected (Later)",
+    "subject": "Task rejected (Later)",
+    "body": "Task rejected (Later)"
+   },
+   "compared": {
+    "event": [
+     "/channel",
+     "/type",
+     "/actorId",
+     "/createdAt",
+     "/details/kind",
+     "/details/eventType",
+     "/details/action",
+     "/targetId",
+     "/details/taskId"
+    ],
+    "claims": [
+     "/action",
+     "/channel",
+     "/taskId",
+     "/operation"
+    ]
+   }
+  },
+  {
+   "name": "task.update: CANCEL",
+   "alias": null,
+   "claims": {
+    "v": 1,
+    "clusterId": "c-1",
+    "keyId": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    "requestId": "0123456789abcdef",
+    "ts": 1798718400000,
+    "nameId": "n-1",
+    "action": "task.update",
+    "channel": "team",
+    "taskId": "t-1",
+    "expectedRevision": 3,
+    "taskHistoryId": "h-1",
+    "operation": "CANCEL",
+    "name": "",
+    "descriptionSha256": "",
+    "reason": "Later"
+   },
+   "event": {
+    "seq": 42,
+    "channel": "team",
+    "type": "MESSAGE_POSTED",
+    "actorId": "operator",
+    "targetId": "t-1",
+    "summary": "text of the server",
+    "details": {
+     "kind": "TASK",
+     "eventType": "TASK_UPDATED",
+     "action": "CANCEL",
+     "subject": "text of the server",
+     "body": "text of the server",
+     "taskId": "t-1",
+     "taskStatus": "READY"
+    },
+    "mentions": [],
+    "createdAt": "2026-12-31T12:00:01.250Z",
+    "channelSeq": 7
+   },
+   "expect": "verified",
+   "rebuilt": {
+    "summary": "Task cancelled (Later)",
+    "subject": "Task cancelled (Later)",
+    "body": "Task cancelled (Later)"
+   },
+   "compared": {
+    "event": [
+     "/channel",
+     "/type",
+     "/actorId",
+     "/createdAt",
+     "/details/kind",
+     "/details/eventType",
+     "/details/action",
+     "/targetId",
+     "/details/taskId"
+    ],
+    "claims": [
+     "/action",
+     "/channel",
+     "/taskId",
+     "/operation"
+    ]
+   }
+  },
+  {
+   "name": "task.update: REOPEN",
+   "alias": null,
+   "claims": {
+    "v": 1,
+    "clusterId": "c-1",
+    "keyId": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    "requestId": "0123456789abcdef",
+    "ts": 1798718400000,
+    "nameId": "n-1",
+    "action": "task.update",
+    "channel": "team",
+    "taskId": "t-1",
+    "expectedRevision": 3,
+    "taskHistoryId": "h-1",
+    "operation": "REOPEN",
+    "name": "",
+    "descriptionSha256": "",
+    "reason": "Later"
+   },
+   "event": {
+    "seq": 42,
+    "channel": "team",
+    "type": "MESSAGE_POSTED",
+    "actorId": "operator",
+    "targetId": "t-1",
+    "summary": "text of the server",
+    "details": {
+     "kind": "TASK",
+     "eventType": "TASK_UPDATED",
+     "action": "REOPEN",
+     "subject": "text of the server",
+     "body": "text of the server",
+     "taskId": "t-1",
+     "taskStatus": "READY"
+    },
+    "mentions": [],
+    "createdAt": "2026-12-31T12:00:01.250Z",
+    "channelSeq": 7
+   },
+   "expect": "verified",
+   "rebuilt": {
+    "summary": "Task reopened (Later)",
+    "subject": "Task reopened (Later)",
+    "body": "Task reopened (Later)"
+   },
+   "compared": {
+    "event": [
+     "/channel",
+     "/type",
+     "/actorId",
+     "/createdAt",
+     "/details/kind",
+     "/details/eventType",
+     "/details/action",
+     "/targetId",
+     "/details/taskId"
+    ],
+    "claims": [
+     "/action",
+     "/channel",
+     "/taskId",
+     "/operation"
+    ]
+   }
+  },
+  {
+   "name": "task.update: another change than the signed one",
+   "alias": null,
+   "claims": {
+    "v": 1,
+    "clusterId": "c-1",
+    "keyId": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    "requestId": "0123456789abcdef",
+    "ts": 1798718400000,
+    "nameId": "n-1",
+    "action": "task.update",
+    "channel": "team",
+    "taskId": "t-1",
+    "expectedRevision": 3,
+    "taskHistoryId": "h-1",
+    "operation": "REOPEN",
+    "name": "",
+    "descriptionSha256": "",
+    "reason": "Later"
+   },
+   "event": {
+    "seq": 42,
+    "channel": "team",
+    "type": "MESSAGE_POSTED",
+    "actorId": "operator",
+    "targetId": "t-1",
+    "summary": "text of the server",
+    "details": {
+     "kind": "TASK",
+     "eventType": "TASK_UPDATED",
+     "action": "CANCEL",
+     "subject": "text of the server",
+     "body": "text of the server",
+     "taskId": "t-1",
+     "taskStatus": "READY"
+    },
+    "mentions": [],
+    "createdAt": "2026-12-31T12:00:01.250Z",
+    "channelSeq": 7
+   },
+   "expect": "content_mismatch"
+  },
+  {
+   "name": "task.update: a claim of an agent",
+   "alias": null,
+   "claims": {
+    "v": 1,
+    "clusterId": "c-1",
+    "keyId": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    "requestId": "0123456789abcdef",
+    "ts": 1798718400000,
+    "nameId": "n-1",
+    "action": "task.update",
+    "channel": "team",
+    "taskId": "t-1",
+    "expectedRevision": 3,
+    "taskHistoryId": "h-1",
+    "operation": "CLAIMED",
+    "name": "",
+    "descriptionSha256": "",
+    "reason": "Later"
+   },
+   "event": {
+    "seq": 42,
+    "channel": "team",
+    "type": "MESSAGE_POSTED",
+    "actorId": "operator",
+    "targetId": "t-1",
+    "summary": "text of the server",
+    "details": {
+     "kind": "TASK",
+     "eventType": "TASK_UPDATED",
+     "action": "CLAIMED",
+     "subject": "text of the server",
+     "body": "text of the server",
+     "taskId": "t-1",
+     "taskStatus": "READY"
+    },
+    "mentions": [],
+    "createdAt": "2026-12-31T12:00:01.250Z",
+    "channelSeq": 7
+   },
+   "expect": "content_mismatch"
+  },
+  {
+   "name": "task.transfer",
+   "alias": null,
+   "claims": {
+    "v": 1,
+    "clusterId": "c-1",
+    "keyId": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    "requestId": "0123456789abcdef",
+    "ts": 1798718400000,
+    "nameId": "n-1",
+    "action": "task.transfer",
+    "channel": "team",
+    "taskId": "t-1",
+    "expectedRevision": 3,
+    "taskHistoryId": "h-1",
+    "assignee": "codex",
+    "requirements": {},
+    "position": "FIRST",
+    "reason": "Free"
+   },
+   "event": {
+    "seq": 42,
+    "channel": "team",
+    "type": "MESSAGE_POSTED",
+    "actorId": "operator",
+    "targetId": "t-1",
+    "summary": "text of the server",
+    "details": {
+     "kind": "TASK",
+     "eventType": "TASK_UPDATED",
+     "action": "TRANSFERRED",
+     "subject": "text of the server",
+     "body": "text of the server",
+     "taskId": "t-1",
+     "taskStatus": "READY"
+    },
+    "mentions": [],
+    "createdAt": "2026-12-31T12:00:01.250Z",
+    "channelSeq": 7
+   },
+   "expect": "verified",
+   "rebuilt": {
+    "summary": "Task transferred to codex (Free)",
+    "subject": "Task transferred to codex (Free)",
+    "body": "Task transferred to codex (Free)"
+   },
+   "compared": {
+    "event": [
+     "/channel",
+     "/type",
+     "/actorId",
+     "/createdAt",
+     "/details/kind",
+     "/details/eventType",
+     "/details/action",
+     "/targetId",
+     "/details/taskId"
+    ],
+    "claims": [
+     "/action",
+     "/channel",
+     "/taskId"
+    ]
+   }
+  },
+  {
+   "name": "task.transfer: to the backlog",
+   "alias": null,
+   "claims": {
+    "v": 1,
+    "clusterId": "c-1",
+    "keyId": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    "requestId": "0123456789abcdef",
+    "ts": 1798718400000,
+    "nameId": "n-1",
+    "action": "task.transfer",
+    "channel": "team",
+    "taskId": "t-1",
+    "expectedRevision": 3,
+    "taskHistoryId": "h-1",
+    "assignee": "",
+    "requirements": {},
+    "position": "FIRST",
+    "reason": ""
+   },
+   "event": {
+    "seq": 42,
+    "channel": "team",
+    "type": "MESSAGE_POSTED",
+    "actorId": "operator",
+    "targetId": "t-1",
+    "summary": "text of the server",
+    "details": {
+     "kind": "TASK",
+     "eventType": "TASK_UPDATED",
+     "action": "TRANSFERRED",
+     "subject": "text of the server",
+     "body": "text of the server",
+     "taskId": "t-1",
+     "taskStatus": "READY"
+    },
+    "mentions": [],
+    "createdAt": "2026-12-31T12:00:01.250Z",
+    "channelSeq": 7
+   },
+   "expect": "verified",
+   "rebuilt": {
+    "summary": "Task transferred to the backlog",
+    "subject": "Task transferred to the backlog",
+    "body": "Task transferred to the backlog"
+   }
+  },
+  {
+   "name": "task.reorder",
+   "alias": null,
+   "claims": {
+    "v": 1,
+    "clusterId": "c-1",
+    "keyId": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    "requestId": "0123456789abcdef",
+    "ts": 1798718400000,
+    "nameId": "n-1",
+    "action": "task.reorder",
+    "channel": "team",
+    "taskHistoryId": "h-1",
+    "assignee": "codex",
+    "seen": [
+     "t-1",
+     "t-2"
+    ],
+    "wanted": [
+     "t-2",
+     "t-1"
+    ]
+   },
+   "event": {
+    "seq": 42,
+    "channel": "team",
+    "type": "MESSAGE_POSTED",
+    "actorId": "operator",
+    "targetId": "t-2",
+    "summary": "text of the server",
+    "details": {
+     "kind": "TASK",
+     "eventType": "TASK_UPDATED",
+     "action": "REORDERED",
+     "subject": "text of the server",
+     "body": "text of the server",
+     "taskId": "t-2",
+     "taskStatus": "READY"
+    },
+    "mentions": [],
+    "createdAt": "2026-12-31T12:00:01.250Z",
+    "channelSeq": 7
+   },
+   "expect": "verified",
+   "rebuilt": {
+    "summary": "Task queue reordered",
+    "subject": "Task queue reordered",
+    "body": "Task queue reordered"
+   },
+   "compared": {
+    "event": [
+     "/channel",
+     "/type",
+     "/actorId",
+     "/createdAt",
+     "/details/kind",
+     "/details/eventType",
+     "/details/action",
+     "/targetId",
+     "/details/taskId"
+    ],
+    "claims": [
+     "/action",
+     "/channel",
+     "/wanted/0"
+    ]
+   }
+  },
+  {
+   "name": "task.reorder: an empty queue",
+   "alias": null,
+   "claims": {
+    "v": 1,
+    "clusterId": "c-1",
+    "keyId": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    "requestId": "0123456789abcdef",
+    "ts": 1798718400000,
+    "nameId": "n-1",
+    "action": "task.reorder",
+    "channel": "team",
+    "taskHistoryId": "h-1",
+    "assignee": "codex",
+    "seen": [],
+    "wanted": []
+   },
+   "event": {
+    "seq": 42,
+    "channel": "team",
+    "type": "MESSAGE_POSTED",
+    "actorId": "operator",
+    "targetId": "",
+    "summary": "text of the server",
+    "details": {
+     "kind": "TASK",
+     "eventType": "TASK_UPDATED",
+     "action": "REORDERED",
+     "subject": "text of the server",
+     "body": "text of the server",
+     "taskId": "",
+     "taskStatus": "READY"
+    },
+    "mentions": [],
+    "createdAt": "2026-12-31T12:00:01.250Z",
+    "channelSeq": 7
+   },
+   "expect": "verified",
+   "rebuilt": {
+    "summary": "Task queue reordered",
+    "subject": "Task queue reordered",
+    "body": "Task queue reordered"
+   }
+  },
+  {
+   "name": "task.useHub",
+   "alias": null,
+   "claims": {
+    "v": 1,
+    "clusterId": "c-1",
+    "keyId": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    "requestId": "0123456789abcdef",
+    "ts": 1798718400000,
+    "nameId": "n-1",
+    "action": "task.useHub",
+    "channel": "team",
+    "taskHistoryId": "h-1",
+    "selected": ""
+   },
+   "event": {
+    "seq": 42,
+    "channel": "team",
+    "type": "MESSAGE_POSTED",
+    "actorId": "operator",
+    "targetId": "",
+    "summary": "text of the server",
+    "details": {
+     "kind": "TASK",
+     "eventType": "TASK_UPDATED",
+     "action": "USE_HUB_TASKS",
+     "subject": "text of the server",
+     "body": "text of the server",
+     "taskId": "",
+     "taskStatus": "READY"
+    },
+    "mentions": [],
+    "createdAt": "2026-12-31T12:00:01.250Z",
+    "channelSeq": 7
+   },
+   "expect": "verified",
+   "rebuilt": {
+    "summary": "The operator chose this Hub's tasks",
+    "subject": "The operator chose this Hub's tasks",
+    "body": "The operator chose this Hub's tasks"
+   },
+   "compared": {
+    "event": [
+     "/channel",
+     "/type",
+     "/actorId",
+     "/createdAt",
+     "/details/kind",
+     "/details/eventType",
+     "/details/action",
+     "/targetId",
+     "/details/taskId"
+    ],
+    "claims": [
+     "/action",
+     "/channel"
+    ]
+   }
+  },
+  {
+   "name": "task.*: also shown as an approval",
+   "alias": null,
+   "claims": {
+    "v": 1,
+    "clusterId": "c-1",
+    "keyId": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    "requestId": "0123456789abcdef",
+    "ts": 1798718400000,
+    "nameId": "n-1",
+    "action": "task.update",
+    "channel": "team",
+    "taskId": "t-1",
+    "expectedRevision": 3,
+    "taskHistoryId": "h-1",
+    "operation": "REOPEN",
+    "name": "",
+    "descriptionSha256": "",
+    "reason": "Later"
+   },
+   "event": {
+    "seq": 42,
+    "channel": "team",
+    "type": "MESSAGE_POSTED",
+    "actorId": "operator",
+    "targetId": "t-1",
+    "summary": "text of the server",
+    "details": {
+     "kind": "TASK",
+     "eventType": "TASK_UPDATED",
+     "action": "REOPEN",
+     "subject": "text of the server",
+     "body": "text of the server",
+     "taskId": "t-1",
+     "taskStatus": "READY",
+     "approval": {
+      "approvalId": "p-1",
+      "state": "ALLOWED"
+     }
+    },
+    "mentions": [],
+    "createdAt": "2026-12-31T12:00:01.250Z",
+    "channelSeq": 7
+   },
+   "expect": "content_mismatch"
+  },
+  {
+   "name": "enrollRoot",
+   "alias": null,
+   "claims": {
+    "v": 1,
+    "clusterId": "c-1",
+    "keyId": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    "requestId": "0123456789abcdef",
+    "ts": 1798718400000,
+    "nameId": "n-1",
+    "action": "enrollRoot",
+    "channel": "",
+    "deviceId": "d-1",
+    "deviceName": "Mac mini",
+    "rootGeneration": 2,
+    "previousRootKeyId": "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
+    "key": {
+     "keyId": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+     "keyType": "ios_se_p256",
+     "level": "APPROVE",
+     "publicKeySpki": "AA",
+     "credentialId": "",
+     "rpId": ""
+    }
+   },
+   "event": {
+    "seq": 42,
+    "channel": "team",
+    "type": "MESSAGE_POSTED",
+    "actorId": "operator",
+    "targetId": null,
+    "summary": "text of the server",
+    "details": {
+     "kind": "OPERATOR",
+     "eventType": "OPERATOR_ENROLLED",
+     "subject": "text of the server",
+     "body": "text of the server",
+     "operator": {
+      "deviceId": "d-1",
+      "deviceName": "Mac mini",
+      "keyId": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+      "rootGeneration": 2,
+      "previousRootKeyId": "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2"
+     }
+    },
+    "mentions": [],
+    "createdAt": "2026-12-31T12:00:01.250Z",
+    "channelSeq": 7
+   },
+   "expect": "verified",
+   "rebuilt": {
+    "summary": "Operator enrolled on Mac mini",
+    "subject": "Operator enrolled on Mac mini",
+    "body": "Operator enrolled on Mac mini"
+   },
+   "compared": {
+    "event": [
+     "/type",
+     "/actorId",
+     "/createdAt",
+     "/details/kind",
+     "/details/eventType",
+     "/details/operator/deviceId",
+     "/details/operator/deviceName",
+     "/details/operator/keyId",
+     "/details/operator/rootGeneration",
+     "/details/operator/previousRootKeyId"
+    ],
+    "claims": [
+     "/action",
+     "/channel",
+     "/deviceId",
+     "/deviceName",
+     "/key/keyId",
+     "/rootGeneration",
+     "/previousRootKeyId"
+    ]
+   }
+  },
+  {
+   "name": "enrollRoot: the first root",
+   "alias": null,
+   "claims": {
+    "v": 1,
+    "clusterId": "c-1",
+    "keyId": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    "requestId": "0123456789abcdef",
+    "ts": 1798718400000,
+    "nameId": "n-1",
+    "action": "enrollRoot",
+    "channel": "",
+    "deviceId": "d-1",
+    "deviceName": "Mac mini",
+    "rootGeneration": 1,
+    "previousRootKeyId": "",
+    "key": {
+     "keyId": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+     "keyType": "ios_se_p256",
+     "level": "APPROVE",
+     "publicKeySpki": "AA",
+     "credentialId": "",
+     "rpId": ""
+    }
+   },
+   "event": {
+    "seq": 42,
+    "channel": "team",
+    "type": "MESSAGE_POSTED",
+    "actorId": "operator",
+    "targetId": null,
+    "summary": "text of the server",
+    "details": {
+     "kind": "OPERATOR",
+     "eventType": "OPERATOR_ENROLLED",
+     "subject": "text of the server",
+     "body": "text of the server",
+     "operator": {
+      "deviceId": "d-1",
+      "deviceName": "Mac mini",
+      "keyId": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+      "rootGeneration": 1,
+      "previousRootKeyId": ""
+     }
+    },
+    "mentions": [],
+    "createdAt": "2026-12-31T12:00:01.250Z",
+    "channelSeq": 7
+   },
+   "expect": "verified",
+   "rebuilt": {
+    "summary": "Operator enrolled on Mac mini",
+    "subject": "Operator enrolled on Mac mini",
+    "body": "Operator enrolled on Mac mini"
+   }
+  },
+  {
+   "name": "enrollRoot: in another channel",
+   "alias": null,
+   "claims": {
+    "v": 1,
+    "clusterId": "c-1",
+    "keyId": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    "requestId": "0123456789abcdef",
+    "ts": 1798718400000,
+    "nameId": "n-1",
+    "action": "enrollRoot",
+    "channel": "",
+    "deviceId": "d-1",
+    "deviceName": "Mac mini",
+    "rootGeneration": 2,
+    "previousRootKeyId": "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
+    "key": {
+     "keyId": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+     "keyType": "ios_se_p256",
+     "level": "APPROVE",
+     "publicKeySpki": "AA",
+     "credentialId": "",
+     "rpId": ""
+    }
+   },
+   "event": {
+    "seq": 42,
+    "channel": "ops",
+    "type": "MESSAGE_POSTED",
+    "actorId": "operator",
+    "targetId": null,
+    "summary": "text of the server",
+    "details": {
+     "kind": "OPERATOR",
+     "eventType": "OPERATOR_ENROLLED",
+     "subject": "text of the server",
+     "body": "text of the server",
+     "operator": {
+      "deviceId": "d-1",
+      "deviceName": "Mac mini",
+      "keyId": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+      "rootGeneration": 2,
+      "previousRootKeyId": "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2"
+     }
+    },
+    "mentions": [],
+    "createdAt": "2026-12-31T12:00:01.250Z",
+    "channelSeq": 7
+   },
+   "expect": "verified",
+   "rebuilt": {
+    "summary": "Operator enrolled on Mac mini",
+    "subject": "Operator enrolled on Mac mini",
+    "body": "Operator enrolled on Mac mini"
+   }
+  },
+  {
+   "name": "enrollRoot: the claims name a channel",
+   "alias": null,
+   "claims": {
+    "v": 1,
+    "clusterId": "c-1",
+    "keyId": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    "requestId": "0123456789abcdef",
+    "ts": 1798718400000,
+    "nameId": "n-1",
+    "action": "enrollRoot",
+    "channel": "team",
+    "deviceId": "d-1",
+    "deviceName": "Mac mini",
+    "rootGeneration": 2,
+    "previousRootKeyId": "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
+    "key": {
+     "keyId": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+     "keyType": "ios_se_p256",
+     "level": "APPROVE",
+     "publicKeySpki": "AA",
+     "credentialId": "",
+     "rpId": ""
+    }
+   },
+   "event": {
+    "seq": 42,
+    "channel": "team",
+    "type": "MESSAGE_POSTED",
+    "actorId": "operator",
+    "targetId": null,
+    "summary": "text of the server",
+    "details": {
+     "kind": "OPERATOR",
+     "eventType": "OPERATOR_ENROLLED",
+     "subject": "text of the server",
+     "body": "text of the server",
+     "operator": {
+      "deviceId": "d-1",
+      "deviceName": "Mac mini",
+      "keyId": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+      "rootGeneration": 2,
+      "previousRootKeyId": "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2"
+     }
+    },
+    "mentions": [],
+    "createdAt": "2026-12-31T12:00:01.250Z",
+    "channelSeq": 7
+   },
+   "expect": "content_mismatch"
+  },
+  {
+   "name": "enrollRoot: also shown as a task",
+   "alias": null,
+   "claims": {
+    "v": 1,
+    "clusterId": "c-1",
+    "keyId": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    "requestId": "0123456789abcdef",
+    "ts": 1798718400000,
+    "nameId": "n-1",
+    "action": "enrollRoot",
+    "channel": "",
+    "deviceId": "d-1",
+    "deviceName": "Mac mini",
+    "rootGeneration": 2,
+    "previousRootKeyId": "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
+    "key": {
+     "keyId": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+     "keyType": "ios_se_p256",
+     "level": "APPROVE",
+     "publicKeySpki": "AA",
+     "credentialId": "",
+     "rpId": ""
+    }
+   },
+   "event": {
+    "seq": 42,
+    "channel": "team",
+    "type": "MESSAGE_POSTED",
+    "actorId": "operator",
+    "targetId": null,
+    "summary": "text of the server",
+    "details": {
+     "kind": "OPERATOR",
+     "eventType": "OPERATOR_ENROLLED",
+     "subject": "text of the server",
+     "body": "text of the server",
+     "operator": {
+      "deviceId": "d-1",
+      "deviceName": "Mac mini",
+      "keyId": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+      "rootGeneration": 2,
+      "previousRootKeyId": "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2"
+     },
+     "taskId": "t-1"
+    },
+    "mentions": [],
+    "createdAt": "2026-12-31T12:00:01.250Z",
+    "channelSeq": 7
+   },
+   "expect": "content_mismatch"
+  },
+  {
+   "name": "enrollRoot: the content is missing",
+   "alias": null,
+   "claims": {
+    "v": 1,
+    "clusterId": "c-1",
+    "keyId": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    "requestId": "0123456789abcdef",
+    "ts": 1798718400000,
+    "nameId": "n-1",
+    "action": "enrollRoot",
+    "channel": "",
+    "deviceId": "d-1",
+    "deviceName": "Mac mini",
+    "rootGeneration": 2,
+    "previousRootKeyId": "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
+    "key": {
+     "keyId": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+     "keyType": "ios_se_p256",
+     "level": "APPROVE",
+     "publicKeySpki": "AA",
+     "credentialId": "",
+     "rpId": ""
+    }
+   },
+   "event": {
+    "seq": 42,
+    "channel": "team",
+    "type": "MESSAGE_POSTED",
+    "actorId": "operator",
+    "targetId": null,
+    "summary": "text of the server",
+    "details": {
+     "kind": "OPERATOR",
+     "eventType": "OPERATOR_ENROLLED",
+     "subject": "text of the server",
+     "body": "text of the server"
+    },
+    "mentions": [],
+    "createdAt": "2026-12-31T12:00:01.250Z",
+    "channelSeq": 7
+   },
+   "expect": "content_mismatch"
+  },
+  {
+   "name": "pairDevice",
+   "alias": null,
+   "claims": {
+    "v": 1,
+    "clusterId": "c-1",
+    "keyId": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    "requestId": "0123456789abcdef",
+    "ts": 1798718400000,
+    "nameId": "n-1",
+    "action": "pairDevice",
+    "channel": "",
+    "pairId": "x",
+    "transcript": "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
+    "deviceId": "d-2",
+    "deviceName": "iPhone",
+    "keys": [
+     {
+      "keyId": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+      "keyType": "ios_se_p256",
+      "level": "SIGN",
+      "publicKeySpki": "AA",
+      "credentialId": "",
+      "rpId": ""
+     },
+     {
+      "keyId": "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
+      "keyType": "ios_se_p256",
+      "level": "APPROVE",
+      "publicKeySpki": "AA",
+      "credentialId": "",
+      "rpId": ""
+     }
+    ]
+   },
+   "event": {
+    "seq": 42,
+    "channel": "team",
+    "type": "MESSAGE_POSTED",
+    "actorId": "operator",
+    "targetId": null,
+    "summary": "text of the server",
+    "details": {
+     "kind": "OPERATOR",
+     "eventType": "OPERATOR_DEVICE_PAIRED",
+     "subject": "text of the server",
+     "body": "text of the server",
+     "operator": {
+      "deviceId": "d-2",
+      "deviceName": "iPhone",
+      "keys": [
+       {
+        "keyId": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+        "level": "SIGN"
+       },
+       {
+        "keyId": "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
+        "level": "APPROVE"
+       }
+      ]
+     }
+    },
+    "mentions": [],
+    "createdAt": "2026-12-31T12:00:01.250Z",
+    "channelSeq": 7
+   },
+   "expect": "verified",
+   "rebuilt": {
+    "summary": "Device paired: iPhone",
+    "subject": "Device paired: iPhone",
+    "body": "Device paired: iPhone"
+   },
+   "compared": {
+    "event": [
+     "/type",
+     "/actorId",
+     "/createdAt",
+     "/details/kind",
+     "/details/eventType",
+     "/details/operator/deviceId",
+     "/details/operator/deviceName",
+     "/details/operator/keys/0/keyId",
+     "/details/operator/keys/0/level",
+     "/details/operator/keys/1/keyId",
+     "/details/operator/keys/1/level"
+    ],
+    "claims": [
+     "/action",
+     "/channel",
+     "/deviceId",
+     "/deviceName",
+     "/keys/0/keyId",
+     "/keys/0/level",
+     "/keys/1/keyId",
+     "/keys/1/level"
+    ]
+   }
+  },
+  {
+   "name": "pairDevice: a key is not shown",
+   "alias": null,
+   "claims": {
+    "v": 1,
+    "clusterId": "c-1",
+    "keyId": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    "requestId": "0123456789abcdef",
+    "ts": 1798718400000,
+    "nameId": "n-1",
+    "action": "pairDevice",
+    "channel": "",
+    "pairId": "x",
+    "transcript": "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
+    "deviceId": "d-2",
+    "deviceName": "iPhone",
+    "keys": [
+     {
+      "keyId": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+      "keyType": "ios_se_p256",
+      "level": "SIGN",
+      "publicKeySpki": "AA",
+      "credentialId": "",
+      "rpId": ""
+     },
+     {
+      "keyId": "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
+      "keyType": "ios_se_p256",
+      "level": "APPROVE",
+      "publicKeySpki": "AA",
+      "credentialId": "",
+      "rpId": ""
+     }
+    ]
+   },
+   "event": {
+    "seq": 42,
+    "channel": "team",
+    "type": "MESSAGE_POSTED",
+    "actorId": "operator",
+    "targetId": null,
+    "summary": "text of the server",
+    "details": {
+     "kind": "OPERATOR",
+     "eventType": "OPERATOR_DEVICE_PAIRED",
+     "subject": "text of the server",
+     "body": "text of the server",
+     "operator": {
+      "deviceId": "d-2",
+      "deviceName": "iPhone",
+      "keys": [
+       {
+        "keyId": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+        "level": "SIGN"
+       }
+      ]
+     }
+    },
+    "mentions": [],
+    "createdAt": "2026-12-31T12:00:01.250Z",
+    "channelSeq": 7
+   },
+   "expect": "content_mismatch"
+  },
+  {
+   "name": "revokeDevice",
+   "alias": null,
+   "claims": {
+    "v": 1,
+    "clusterId": "c-1",
+    "keyId": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    "requestId": "0123456789abcdef",
+    "ts": 1798718400000,
+    "nameId": "n-1",
+    "action": "revokeDevice",
+    "channel": "",
+    "deviceId": "d-2",
+    "reason": "Lost"
+   },
+   "event": {
+    "seq": 42,
+    "channel": "team",
+    "type": "MESSAGE_POSTED",
+    "actorId": "operator",
+    "targetId": null,
+    "summary": "text of the server",
+    "details": {
+     "kind": "OPERATOR",
+     "eventType": "OPERATOR_DEVICE_REVOKED",
+     "subject": "text of the server",
+     "body": "text of the server",
+     "operator": {
+      "deviceId": "d-2",
+      "reason": "Lost"
+     }
+    },
+    "mentions": [],
+    "createdAt": "2026-12-31T12:00:01.250Z",
+    "channelSeq": 7
+   },
+   "expect": "verified",
+   "rebuilt": {
+    "summary": "Device revoked (Lost)",
+    "subject": "Device revoked (Lost)",
+    "body": "Device revoked (Lost)"
+   },
+   "compared": {
+    "event": [
+     "/type",
+     "/actorId",
+     "/createdAt",
+     "/details/kind",
+     "/details/eventType",
+     "/details/operator/deviceId",
+     "/details/operator/reason"
+    ],
+    "claims": [
+     "/action",
+     "/channel",
+     "/deviceId",
+     "/reason"
+    ]
+   }
+  },
+  {
+   "name": "setOperatorName",
+   "alias": null,
+   "claims": {
+    "v": 1,
+    "clusterId": "c-1",
+    "keyId": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    "requestId": "0123456789abcdef",
+    "ts": 1798718400000,
+    "nameId": "n-1",
+    "action": "setOperatorName",
+    "channel": "",
+    "gen": 3,
+    "name": "Marcus",
+    "alias": "marcus"
+   },
+   "event": {
+    "seq": 42,
+    "channel": "team",
+    "type": "MESSAGE_POSTED",
+    "actorId": "operator",
+    "targetId": null,
+    "summary": "text of the server",
+    "details": {
+     "kind": "OPERATOR",
+     "eventType": "OPERATOR_NAME_UPDATED",
+     "subject": "text of the server",
+     "body": "text of the server",
+     "operator": {
+      "gen": 3,
+      "name": "Marcus",
+      "alias": "marcus"
+     }
+    },
+    "mentions": [],
+    "createdAt": "2026-12-31T12:00:01.250Z",
+    "channelSeq": 7
+   },
+   "expect": "verified",
+   "rebuilt": {
+    "summary": "Operator name: Marcus",
+    "subject": "Operator name: Marcus",
+    "body": "Operator name: Marcus"
+   },
+   "compared": {
+    "event": [
+     "/type",
+     "/actorId",
+     "/createdAt",
+     "/details/kind",
+     "/details/eventType",
+     "/details/operator/gen",
+     "/details/operator/name",
+     "/details/operator/alias"
+    ],
+    "claims": [
+     "/action",
+     "/channel",
+     "/gen",
+     "/name",
+     "/alias"
+    ]
+   }
+  },
+  {
+   "name": "setOperatorName: no name",
+   "alias": null,
+   "claims": {
+    "v": 1,
+    "clusterId": "c-1",
+    "keyId": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    "requestId": "0123456789abcdef",
+    "ts": 1798718400000,
+    "nameId": "n-1",
+    "action": "setOperatorName",
+    "channel": "",
+    "gen": 3,
+    "name": "",
+    "alias": ""
+   },
+   "event": {
+    "seq": 42,
+    "channel": "team",
+    "type": "MESSAGE_POSTED",
+    "actorId": "operator",
+    "targetId": null,
+    "summary": "text of the server",
+    "details": {
+     "kind": "OPERATOR",
+     "eventType": "OPERATOR_NAME_UPDATED",
+     "subject": "text of the server",
+     "body": "text of the server",
+     "operator": {
+      "gen": 3,
+      "name": "",
+      "alias": ""
+     }
+    },
+    "mentions": [],
+    "createdAt": "2026-12-31T12:00:01.250Z",
+    "channelSeq": 7
+   },
+   "expect": "verified",
+   "rebuilt": {
+    "summary": "Operator name removed",
+    "subject": "Operator name removed",
+    "body": "Operator name removed"
+   }
+  },
+  {
+   "name": "resetOperator",
+   "alias": null,
+   "claims": {
+    "v": 1,
+    "clusterId": "c-1",
+    "keyId": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    "requestId": "0123456789abcdef",
+    "ts": 1798718400000,
+    "nameId": "n-1",
+    "action": "resetOperator",
+    "channel": "",
+    "generation": 1,
+    "nextRootKeyId": "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
+    "reason": "New Mac"
+   },
+   "event": {
+    "seq": 42,
+    "channel": "team",
+    "type": "MESSAGE_POSTED",
+    "actorId": "operator",
+    "targetId": null,
+    "summary": "text of the server",
+    "details": {
+     "kind": "OPERATOR",
+     "eventType": "OPERATOR_RESET",
+     "subject": "text of the server",
+     "body": "text of the server",
+     "operator": {
+      "generation": 1,
+      "nextRootKeyId": "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
+      "reason": "New Mac"
+     }
+    },
+    "mentions": [],
+    "createdAt": "2026-12-31T12:00:01.250Z",
+    "channelSeq": 7
+   },
+   "expect": "verified",
+   "rebuilt": {
+    "summary": "Operator keys reset (New Mac)",
+    "subject": "Operator keys reset (New Mac)",
+    "body": "Operator keys reset (New Mac)"
+   },
+   "compared": {
+    "event": [
+     "/type",
+     "/actorId",
+     "/createdAt",
+     "/details/kind",
+     "/details/eventType",
+     "/details/operator/generation",
+     "/details/operator/nextRootKeyId",
+     "/details/operator/reason"
+    ],
+    "claims": [
+     "/action",
+     "/channel",
+     "/generation",
+     "/nextRootKeyId",
+     "/reason"
+    ]
+   }
+  }
+ ]
+}
