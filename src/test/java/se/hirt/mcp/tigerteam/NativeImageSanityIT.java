@@ -109,6 +109,32 @@ class NativeImageSanityIT {
 		}
 	}
 
+	/**
+	 * On macOS this also tests the entitlements: without {@code allow-jit}, a signed binary cannot
+	 * create the callback of the prompt. Shows nothing. The answer depends on the computer.
+	 */
+	@Test
+	@EnabledIfSystemProperty(named = "native.image.path", matches = ".+")
+	void theCodeOfTheOsPromptWorks(
+		@TempDir
+		Path dir) throws Exception {
+		Path data = dir.resolve("data"), output = dir.resolve("output");
+		var builder = new ProcessBuilder(Path.of(System.getProperty("native.image.path")).toAbsolutePath().toString(),
+				TigerTeamMain.CHECK_OS_PROMPT).redirectErrorStream(true).redirectOutput(output.toFile());
+		builder.environment().put("TIGERTEAM_DATA_DIR", data.toString());
+		Process p = builder.start();
+		try {
+			assertTrue(p.waitFor(60, java.util.concurrent.TimeUnit.SECONDS), "did not end");
+			String text = Files.readString(output);
+			assertEquals(0, p.exitValue(), text);
+			// On macOS, null means that the callback never came.
+			assertTrue(text.contains("=") && !text.contains("reply=null"), text);
+			assertFalse(Files.exists(data));
+		} finally {
+			p.destroyForcibly();
+		}
+	}
+
 	@Test
 	@EnabledIfSystemProperty(named = "native.image.path", matches = ".+")
 	void nativeBinaryZeroConfigStdioSqliteResourcesPromptsAndHttpWorkEndToEnd(

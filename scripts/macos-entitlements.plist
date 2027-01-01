@@ -5,5 +5,8 @@
 	<!-- Required under macOS Hardened Runtime so sqlite-jdbc can dlopen its runtime-extracted libsqlitejdbc.dylib -->
 	<key>com.apple.security.cs.disable-library-validation</key>
 	<true/>
+	<!-- Required under macOS Hardened Runtime for the callback of the Touch ID or password prompt (OperatorOsEnrollmentGate) -->
+	<key>com.apple.security.cs.allow-jit</key>
+	<true/>
 </dict>
 </plist>

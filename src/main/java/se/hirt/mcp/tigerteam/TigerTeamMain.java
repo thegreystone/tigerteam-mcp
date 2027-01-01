@@ -82,6 +82,11 @@ public final class TigerTeamMain {
 			System.exit(verifyEnrollExitCode(args));
 			return;
 		}
+		if (args.length == 1 && args[0].equals(CHECK_OS_PROMPT)) {
+			System.setProperty("java.util.logging.manager", "org.jboss.logmanager.LogManager");
+			System.exit(checkOsPrompt(System.out, System.err));
+			return;
+		}
 		// TT-12c §2.3.3: opens only the database and the trust file, never a server.
 		if (OperatorRecoveryCli.handles(args)) {
 			System.exit(OperatorRecoveryCli.run(args, System.getenv(), System.out, System.err));
@@ -138,6 +143,23 @@ public final class TigerTeamMain {
 			Other local users can see the arguments of a process. TIGERTEAM_AUTH_TOKEN and
 			TIGERTEAM_OPERATOR_TOKEN set the two secrets without that.
 			""";
+
+	/**
+	 * For NativeImageSanityIT: only the release binary itself has its registrations and, on macOS,
+	 * its signature and entitlements. It shows no prompt.
+	 */
+	static final String CHECK_OS_PROMPT = "--internal-check-os-prompt";
+
+	static int checkOsPrompt(java.io.PrintStream out, java.io.PrintStream err) {
+		try {
+			out.println(OperatorOsEnrollmentGate.silentCheck());
+			out.flush();
+			return 0;
+		} catch (Throwable t) {
+			t.printStackTrace(err);
+			return 1;
+		}
+	}
 
 	static final String VERIFY_ENROLL = "--internal-verify-enroll";
 
