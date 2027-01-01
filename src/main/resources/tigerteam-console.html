@@ -59,7 +59,8 @@
   .topbar { height: 48px; min-height: 48px; background: var(--sidebar); border-bottom: 1px solid var(--border); display: flex; align-items: center; justify-content: space-between; padding: 0 12px; gap: 10px; }
   .topbar-left, .topbar-center, .topbar-right { display: flex; align-items: center; gap: 8px; }
   .topbar-left { min-width: 0; flex-shrink: 0; }
-  .topbar-center { flex: 1; min-width: 0; justify-content: center; overflow-x: auto; }
+  .topbar-center { flex: 1; min-width: 0; justify-content: safe center; overflow-x: auto; scrollbar-width: thin; }
+  .topbar-center .search-input { flex: 0 1 170px; min-width: 60px; }
   .topbar-right { flex-shrink: 0; }
   .brand { font-weight: 700; font-size: 14px; letter-spacing: 0.2px; display: flex; align-items: center; gap: 6px; white-space: nowrap; }
   .brand-mark { display: block; width: 22px; height: 22px; border-radius: 5px; flex-shrink: 0; }
@@ -81,6 +82,10 @@
 
   .spoke-banner { display: none; background: rgba(210, 153, 34, 0.14); border-bottom: 1px solid var(--coord); padding: 6px 14px; font-size: 12px; color: #f2cc60; align-items: center; justify-content: space-between; gap: 10px; }
   .spoke-banner a { color: var(--accent); font-weight: 600; }
+  .operator-banner { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; background: var(--warn-bg); border-bottom: 1px solid var(--warn); padding: 7px 14px; font-size: 12px; }
+  .operator-banner.danger { background: var(--danger-bg); border-color: var(--danger); }
+  .operator-banner a { color: var(--accent); font-weight: 600; }
+  .fingerprint { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-weight: 700; white-space: nowrap; }
 
   .grid-body { flex: 1; min-height: 0; display: grid; grid-template-columns: 240px minmax(420px, 1fr) 420px; transition: grid-template-columns 0.14s ease; }
   .grid-body.drawer-collapsed { grid-template-columns: 240px minmax(420px, 1fr) 0px; }
@@ -125,6 +130,9 @@
   .badge.COORDINATOR { background: var(--coord-bg); color: #e3b341; border: 1px solid rgba(210, 153, 34, 0.45); }
   .badge.COLLABORATOR { background: var(--accent-bg); color: var(--accent); }
   .badge.OPERATOR { background: var(--violet-bg); color: var(--violet); }
+  .badge.CREATOR { background: var(--operator); color: #0d1117; border: 1px solid var(--operator); }
+  .badge.CREATOR-SESSION { background: transparent; color: var(--operator); border: 1px dashed var(--operator); }
+  .badge.NOT-VERIFIED { background: var(--danger-bg); color: var(--danger); border: 1px solid var(--danger); }
   .badge.ONLINE { background: var(--ok-bg); color: var(--ok); }
   .badge.IDLE { background: var(--coord-bg); color: #e3b341; }
   .badge.OFFLINE { background: var(--danger-bg); color: var(--danger); }
@@ -227,6 +235,10 @@
   dialog::backdrop { background: rgba(0, 0, 0, 0.62); }
   .dialog-body { display: flex; flex-direction: column; gap: 10px; }
   .dialog-title { font-size: 15px; font-weight: 700; margin: 0; }
+  #operatorDialog { width: min(620px, 94vw); }
+  .operator-part { display: flex; flex-direction: column; gap: 8px; border-top: 1px solid var(--border); padding-top: 10px; }
+  #passkeyFingerprint { font-size: 20px; letter-spacing: 1px; text-align: center; padding: 8px; border: 1px solid var(--border); border-radius: 6px; background: var(--panel-alt); }
+  #phonePairing svg { display: block; width: 100%; height: auto; background: #fff; }
   .field-label { font-size: 11.5px; font-weight: 600; color: var(--fg-soft); margin-bottom: 3px; display: block; }
 
   @media (max-width: 1099px) {
@@ -338,6 +350,8 @@
       </div>
     </div>
     <div class="topbar-right">
+      <button id="sessionBtn" type="button" class="pill ok" style="display:none" title="Until then, messages and tasks need no touch of your passkey. Each action of yours extends it. Click to end it now."></button>
+      <button id="operatorBtn" type="button" title="Passkey, name, devices and notifications">Operator</button>
       <div class="drawer-tabs">
         <button type="button" id="tabBtnThread" class="drawer-tab" data-tab="thread">Thread</button>
         <button type="button" id="tabBtnAgents" class="drawer-tab active" data-tab="agents">Agents (0/0)</button>
@@ -352,6 +366,7 @@
 
   <div id="spokeBanner" class="spoke-banner"></div>
   <div id="quorumBanner" class="spoke-banner" role="alert"></div>
+  <div id="operatorBanners"></div>
 
   <div id="gridBody" class="grid-body">
     <aside class="sidebar">
@@ -505,6 +520,7 @@
           </div>
           <div id="agentsLivenessBanner" class="banner"></div>
           <div id="memberRemovalBanner" class="banner" role="alert"></div>
+          <div id="nameConflictBanner" class="banner" role="status"></div>
           <div id="memberList" style="display:flex;flex-direction:column;gap:8px"></div>
           <div id="reservedPane" style="display:none;flex-direction:column;gap:8px">
             <strong>Reserved names</strong>
@@ -646,9 +662,82 @@
     <label id="approvalAddLine" class="check-line"><input id="approvalAdd" type="checkbox"> The coordinator may allow this exact call from now on</label>
     <div id="approvalErr" class="inline-err" role="alert"></div>
     <div class="row" style="justify-content:flex-end">
+      <button id="approvalReadBtn" type="button" hidden>Read again</button>
       <button id="approvalCloseBtn" type="button">Close</button>
       <button id="approvalDenyBtn" class="danger-btn" type="button">Deny</button>
       <button id="approvalAllowBtn" class="primary" type="button">Allow once</button>
+    </div>
+  </div>
+</dialog>
+
+<dialog id="operatorDialog" aria-labelledby="operatorTitle">
+  <div class="dialog-body">
+    <div class="row">
+      <h3 id="operatorTitle" class="dialog-title">Operator</h3>
+      <button id="operatorCloseBtn" type="button">Close</button>
+    </div>
+    <div id="operatorKeyText"></div>
+    <div class="row-wrap">
+      <button id="enrollOpenBtn" class="primary" type="button">Set up your passkey&#8230;</button>
+      <button id="browserPairOpenBtn" class="primary" type="button">Pair this browser&#8230;</button>
+      <button id="keyUseOpenBtn" type="button">Use a passkey I have&#8230;</button>
+      <button id="resetOpenBtn" class="danger-btn" type="button">Replace the Creator key&#8230;</button>
+    </div>
+    <div id="operatorNamePart" class="operator-part">
+      <strong>Your name</strong>
+      <div class="muted">Shown next to the badge of your messages. With the alias, agents and notifications can address you as @alias. Saving asks for your passkey.</div>
+      <div class="row-wrap">
+        <input id="operatorName" maxlength="40" placeholder="Name" aria-label="Name" style="width:200px">
+        <input id="operatorAlias" maxlength="64" placeholder="Alias, for example marcus" aria-label="Alias" style="width:200px">
+        <button id="operatorNameSave" type="button">Save name</button>
+      </div>
+      <div id="operatorNameErr" class="inline-err" role="alert"></div>
+    </div>
+    <div id="operatorDevicesPart" class="operator-part">
+      <strong>Devices</strong>
+      <div id="deviceList" style="display:flex;flex-direction:column;gap:6px"></div>
+      <div id="operatorDeviceErr" class="inline-err" role="alert"></div>
+      <div><button id="phonePairBtn" type="button">Pair an iPhone&#8230;</button></div>
+      <div id="phonePairing"></div>
+    </div>
+    <div class="operator-part">
+      <strong>Notifications of this browser</strong>
+      <select id="notifyMessages" aria-label="Notify me about messages">
+        <option value="off">Off</option>
+        <option value="addressed">Only when I am addressed</option>
+        <option value="all">All messages</option>
+      </select>
+      <label class="checkbox-row"><input id="notifyApprovals" type="checkbox"> Approval requests</label>
+      <label class="checkbox-row"><input id="notifyReplies" type="checkbox"> Replies to my messages, only with &#8220;Only when I am addressed&#8221;</label>
+      <div class="muted">They appear only while the console is open in a tab. The iPhone app shows them at once only while it is open.</div>
+      <div id="notifyErr" class="inline-err" role="alert"></div>
+    </div>
+  </div>
+</dialog>
+
+<dialog id="passkeyDialog" aria-labelledby="passkeyTitle">
+  <div class="dialog-body">
+    <h3 id="passkeyTitle" class="dialog-title">Passkey</h3>
+    <div id="passkeyText" role="status"></div>
+    <div id="passkeyDeviceLine">
+      <label class="field-label" for="passkeyDevice">Name of this device</label>
+      <input id="passkeyDevice" maxlength="80">
+    </div>
+    <div id="passkeyReasonLine">
+      <label class="field-label" for="passkeyReason">Reason (optional)</label>
+      <input id="passkeyReason" maxlength="500">
+    </div>
+    <div id="passkeyChoiceLine">
+      <label class="field-label" for="passkeyChoice">Passkey</label>
+      <select id="passkeyChoice"></select>
+    </div>
+    <div id="passkeyFingerprint" class="fingerprint"></div>
+    <div id="passkeyNote" class="muted" role="status"></div>
+    <div id="passkeyErr" class="inline-err" role="alert"></div>
+    <div id="passkeyBlockers" style="display:flex;flex-direction:column;gap:6px"></div>
+    <div class="row" style="justify-content:flex-end">
+      <button id="passkeyCancelBtn" type="button">Cancel</button>
+      <button id="passkeyNextBtn" class="primary" type="button">Create passkey</button>
     </div>
   </div>
 </dialog>
@@ -666,6 +755,9 @@
     </div>
   </div>
 </dialog>
+<script src="/operator-auth.js"></script>
+<script src="/operator-notifications.js"></script>
+<script src="/operator-pairing.js"></script>
 <script>
 (() => {
   'use strict';
@@ -830,7 +922,7 @@
   }
 
   function canMutateActiveChannel() {
-    return Boolean(currentChannel && snapshotLoaded && !snapshotFailed && !isSpokeMode());
+    return Boolean(currentChannel && snapshotLoaded && !snapshotFailed && !readOnlyReason());
   }
 
   function syncEditorDirtyFromDom() {
@@ -1056,9 +1148,984 @@
       const err = new Error((data && data.error) ? data.error : ('HTTP ' + res.status));
       err.status = res.status;
     err.payload=data;
+      // For signAction() of operator-auth.js, and to show what a refusal is about.
+      Object.assign(err, { code: data && data.code, nameId: data && data.nameId, details: data && data.details, blockers: data && data.blockers });
       throw err;
     }
     return data;
+  }
+
+  // ── Operator: Creator key, passkey of this browser, signed requests (TT-12c §2.2, §2.3) ──
+
+  const OPERATOR_API = '/api/operator/';
+  const THIS_BROWSER = 'tigerteam.operator.browser';
+  const PASSKEY_TYPES = ['webauthn_es256', 'webauthn_rs256'];
+  const PASSKEY_REQUEST_MS = 180000;
+  const LOCKED_TOOLTIP = 'Locked. Only a browser with the operator’s passkey can change something. Pair this browser first.';
+
+  // status and devices are what the server reported last. auth signs with key, the passkey of this browser.
+  const op = {
+    status: null, devices: [], auth: null, key: null, clusterId: '', memory: {},
+    seq: 0, timer: null, deciding: false, decideError: null, nameBusy: false, deviceBusy: false, writable: null
+  };
+  let passkeyFlow = null;
+  let phoneView = null;
+
+  const operatorLocked = () => Boolean(op.status && op.status.enrolled);
+
+  /** Only hints and nothing secret: which key is the one of this browser, and which Creator keys it knows. */
+  function browserMemory(clusterId) {
+    let saved = null;
+    try {
+      saved = (JSON.parse(localStorage.getItem(THIS_BROWSER)) || {})[clusterId];
+    } catch (_e) {
+      // Then only this page remembers.
+    }
+    const mine = saved || op.memory[clusterId] || {};
+    return { keyId: typeof mine.keyId === 'string' ? mine.keyId : '', roots: Array.isArray(mine.roots) ? mine.roots : [] };
+  }
+
+  function rememberKey(clusterId, keyId, root) {
+    const roots = [...new Set([...browserMemory(clusterId).roots, root])].filter(Boolean).slice(-10);
+    op.memory[clusterId] = { keyId, roots };
+    try {
+      const all = JSON.parse(localStorage.getItem(THIS_BROWSER)) || {};
+      all[clusterId] = { keyId, roots };
+      localStorage.setItem(THIS_BROWSER, JSON.stringify(all));
+    } catch (_e) {
+      // After a reload the operator chooses the passkey again.
+    }
+  }
+
+  /** Why no passkey can be used on this page, or ''. */
+  function passkeyProblem() {
+    const s = op.status, page = window.location;
+    if (!s) return 'The state of the Creator key is not known yet.';
+    if (!globalThis.TigerTeamOperatorAuth) return 'The page could not load the script that signs. Reload the page.';
+    if (s.ipv6LoopbackOccupied) return s.ipv6LoopbackProblem || 'Another program uses this port on [::1], so passkeys are switched off.';
+    if (page.hostname !== 'localhost') return 'A passkey works only if the console is open as http://localhost:' + page.port + '/.';
+    if (!s.clusterId) return 'This server does not report its cluster ID, so nothing can be signed. Update TigerTeam.';
+    return '';
+  }
+
+  const canSign = () => Boolean(operatorLocked() && op.auth && !op.status.pendingSignedReset && !passkeyProblem());
+
+  /** Why nothing can be changed here, as a tooltip, or ''. */
+  function readOnlyReason() {
+    if (operatorLocked()) return canSign() ? '' : LOCKED_TOOLTIP;
+    return isSpokeMode() ? SPOKE_READONLY_TOOLTIP : '';
+  }
+
+  const usableKey = k => !k.revokedMs && k.level === 'APPROVE' && PASSKEY_TYPES.includes(k.keyType) && Boolean(k.credentialId);
+
+  /** Keeps the open session as long as the key of this browser is the same and not revoked. */
+  function adoptKey() {
+    const s = op.status, clusterId = (s && s.clusterId) || '';
+    const mine = browserMemory(clusterId).keyId;
+    const key = operatorLocked() && clusterId && globalThis.TigerTeamOperatorAuth
+      && op.devices.find(k => k.keyId === mine && usableKey(k)) || null;
+    const nameId = (s && s.currentName && s.currentName.nameId) || '';
+    if ((op.key && op.key.keyId) !== (key && key.keyId) || op.clusterId !== clusterId) {
+      useKey(clusterId, key, key && TigerTeamOperatorAuth.create({ clusterId, key, nameId }));
+    } else if (op.auth) {
+      op.auth.setNameId(nameId);
+    }
+    if (key && !browserMemory(clusterId).roots.includes(s.rootKeySha256)) rememberKey(clusterId, key.keyId, s.rootKeySha256);
+  }
+
+  function useKey(clusterId, key, auth) {
+    if (op.auth) op.auth.close();
+    Object.assign(op, { clusterId, key, auth });
+  }
+
+  /**
+   * Reads who may sign, and returns true if that worked. A failed request changes nothing, so that a
+   * short break does not unlock the page.
+   */
+  async function refreshOperator() {
+    const seq = ++op.seq;
+    clearTimeout(op.timer);
+    try {
+      let status = null, devices = [];
+      try {
+        status = await api(OPERATOR_API + 'status');
+      } catch (err) {
+        // A server from before the Creator key.
+        if (err.status !== 404) throw err;
+      }
+      if (status) devices = (await api(OPERATOR_API + 'devices')).keys;
+      if (seq !== op.seq) return;
+      op.status = status;
+      op.devices = Array.isArray(devices) ? devices : [];
+      adoptKey();
+      drawOperator();
+      startNotifications();
+      return true;
+    } catch (_e) {
+      // The next look comes in a moment.
+    } finally {
+      if (seq === op.seq) op.timer = setTimeout(refreshOperator, document.hidden ? 30000 : 5000);
+    }
+  }
+
+  /** As of the last look, or 0. */
+  const activeHubEpoch = () => Number(op.status?.hubEpoch) || 0;
+
+  /**
+   * Sends a change. Without a Creator key it is the plain request, and with one it is signed.
+   *
+   * plain: the body of the plain request. options: channel, fields and payload for signAction().
+   */
+  async function mutate(method, path, plain, action, options) {
+    if (operatorLocked()) return signed(method, path, action, options);
+    try {
+      return await api(path, { method, body: JSON.stringify(plain) });
+    } catch (err) {
+      if (err.code !== 'OPERATOR_SIGNATURE_REQUIRED') throw err;
+      // Somebody has set up the key since the last look.
+      await refreshOperator();
+      return signed(method, path, action, options);
+    }
+  }
+
+  async function signed(method, path, action, options) {
+    if (!canSign()) throw new Error(passkeyProblem() || LOCKED_TOOLTIP);
+    const epoch = options.fields?.hubEpoch;
+    if (epoch !== undefined && epoch !== activeHubEpoch()) {
+      throw Object.assign(new Error('The Hub has changed since this was read. Look at it again, and then decide.'), { status: 409 });
+    }
+    const auth = op.auth;
+    try {
+      return await auth.signAction(action, options, request => sendSigned(method, path, request));
+    } catch (err) {
+      if (err.status === 401 || err.status === 403) refreshOperator();
+      throw err;
+    } finally {
+      drawSession();
+    }
+  }
+
+  /**
+   * Without an answer the server may have done it. The same signed request counts only once, so it
+   * is safe to send it again.
+   */
+  async function sendSigned(method, path, request) {
+    const init = { method, body: JSON.stringify(request) };
+    for (let attempt = 1; ; attempt++) {
+      try {
+        return await api(path, init);
+      } catch (err) {
+        if (err.status !== undefined) throw err;
+        if (attempt === 3) throw new Error('No answer from the server. Look whether it was done before you try again.');
+        await new Promise(resolve => setTimeout(resolve, attempt * 1000));
+      }
+    }
+  }
+
+  // ── Operator: what the page shows ──
+
+  function drawOperator() {
+    drawOperatorBanners();
+    drawSession();
+    drawOperatorDialog();
+    drawPasskeyDialog();
+    renderNameConflicts();
+    const writable = JSON.stringify([operatorLocked(), readOnlyReason()]);
+    if (writable === op.writable) return;
+    op.writable = writable;
+    renderClusterCardAndSpokeBanner();
+    updateMutationControlsForMode();
+    queueApprovals();
+  }
+
+  /** The device chooses its name, so it must not change the text around it. */
+  function plainLine(text) {
+    return visible(String(text || '')).replace(/\s+/g, ' ').trim() || 'Unnamed device';
+  }
+
+  const inGroups = fingerprint => String(fingerprint || '').replace(/(.{4})(?=.)/g, '$1 ');
+
+  function operatorButton(label, className, run) {
+    const button = makeEl('button', className, label);
+    button.type = 'button';
+    button.addEventListener('click', run);
+    return button;
+  }
+
+  /** What needs attention. A poll without a change must not take the focus from a button. */
+  function drawOperatorBanners() {
+    const root = byId('operatorBanners'), s = op.status;
+    if (!root) return;
+    const problem = passkeyProblem();
+    // Another address of this machine has another memory, so there it says nothing about the key.
+    const elsewhere = window.location.hostname !== 'localhost';
+    const known = s && (elsewhere || browserMemory(s.clusterId).roots.includes(s.rootKeySha256));
+    const request = canSign() ? s.pendingPasskeyRequest : null;
+    const key = JSON.stringify(s && [s.enrolled, s.rootKeySha256, s.pendingSignedReset, s.ipv6LoopbackOccupied, s.ipv6LoopbackProblem,
+      s.olderHubWarning, problem, known, Boolean(op.auth), op.devices.some(usableKey), request && request.requestId,
+      op.deciding, op.decideError]);
+    if (root.__key === key) return;
+    root.__key = key;
+    root.replaceChildren();
+    if (!s) return;
+    const banner = (className, ...content) => {
+      const box = makeEl('div', 'operator-banner ' + className);
+      box.setAttribute('role', 'alert');
+      box.append(...content);
+      root.appendChild(box);
+      return box;
+    };
+    const code = text => makeEl('code', 'fingerprint', inGroups(text));
+
+    if (s.ipv6LoopbackOccupied) banner('danger', makeEl('span', null, problem));
+    if (s.olderHubWarning) banner('', makeEl('span', null, s.olderHubWarning));
+    if (s.enrolled && s.pendingSignedReset) {
+      banner('', makeEl('span', null, 'The Creator key was replaced. This machine waits for the new key. Nothing can be changed here until it arrives.'));
+    } else if (s.enrolled && !op.auth) {
+      const text = makeEl('span');
+      if (elsewhere) {
+        text.append('Changes are locked at this address. ');
+      } else if (known) {
+        text.append('Changes are locked: this browser has no active passkey for the Creator key ', code(s.rootFingerprint16), '. ');
+      } else {
+        text.append(makeEl('strong', null, 'This browser does not know the Creator key of this cluster. '), 'Changes are locked. The key is ',
+          code(s.rootFingerprint16), ' from “' + plainLine(s.rootDeviceName) + '”, set up '
+            + (s.enrolledAt ? new Date(s.enrolledAt).toLocaleString() : 'at an unknown time')
+            + '. If you did not set it up, do not pair: somebody else then controls this cluster. ');
+      }
+      const row = makeEl('div', 'row-wrap');
+      if (elsewhere && !s.ipv6LoopbackOccupied) {
+        const link = makeEl('a', null, 'Open the console on localhost');
+        link.href = 'http://localhost:' + window.location.port + '/';
+        text.append(problem);
+        row.append(link);
+      } else if (!problem) {
+        row.append(operatorButton('Pair this browser…', '', () => openPasskeyDialog('pair')));
+        if (op.devices.some(usableKey)) row.append(operatorButton('Use a passkey I have…', 'ghost', () => openPasskeyDialog('use')));
+      } else if (!s.ipv6LoopbackOccupied) {
+        text.append(problem);
+      }
+      banner(known ? '' : 'danger', text, row);
+    }
+    if (request) {
+      const text = makeEl('span');
+      text.append('“' + plainLine(request.deviceName) + '” wants to add a passkey. Fingerprint: ', code(request.fingerprint16),
+        '. Compare it with the other screen.');
+      const row = makeEl('div', 'row-wrap');
+      row.append(operatorButton('They match', '', () => decideBrowser(request, true)),
+        operatorButton('Deny', 'danger-btn', () => decideBrowser(request, false)));
+      for (const button of row.childNodes) button.disabled = op.deciding;
+      const box = banner('', text, row);
+      if (op.decideError && op.decideError.requestId === request.requestId) box.appendChild(makeEl('span', 'task-warn', op.decideError.text));
+      // Somebody who writes and presses Enter must not answer this.
+      box.addEventListener('keydown', e => { if (e.key === 'Enter') e.preventDefault(); });
+    }
+  }
+
+  const keyClaim = k => ({ keyId: k.keyId, keyType: k.keyType, level: k.level, publicKeySpki: k.publicKeySpki,
+    credentialId: k.credentialId, rpId: k.rpId });
+
+  /** The page checks itself that the fingerprint and the transcript belong to the key it signs. */
+  async function checkBrowserRequest(r) {
+    const auth = TigerTeamOperatorAuth;
+    const keyId = await auth.sha256Hex(auth.b64uDecode(r.key.publicKeySpki));
+    const transcript = await auth.sha256Hex(auth.passkeyRequestInput({ clusterId: op.status.clusterId, ...r }));
+    if (r.key.keyId !== keyId || r.fingerprint16 !== keyId.slice(0, 16) || r.transcriptHex !== transcript || r.key.level !== 'APPROVE')
+      throw new Error('The request does not fit its fingerprint. Deny it.');
+  }
+
+  async function decideBrowser(request, allow) {
+    if (op.deciding) return;
+    op.deciding = true;
+    op.decideError = null;
+    drawOperatorBanners();
+    try {
+      if (allow) {
+        await checkBrowserRequest(request);
+        await signed('POST', OPERATOR_API + 'pair/confirm', 'pairDevice', { fields: { pairId: request.requestId,
+          transcript: request.transcriptHex, deviceId: request.deviceId, deviceName: request.deviceName, keys: [keyClaim(request.key)] } });
+      } else {
+        await signed('POST', OPERATOR_API + 'pair/cancel', 'pairCancel', { fields: { pairId: request.requestId } });
+      }
+    } catch (err) {
+      op.decideError = { requestId: request.requestId, text: err.message };
+    } finally {
+      op.deciding = false;
+      drawOperatorBanners();
+      refreshOperator();
+    }
+  }
+
+  /** Without a session the button is hidden: the next change then asks for the passkey. */
+  function drawSession() {
+    const button = byId('sessionBtn');
+    if (!button) return;
+    const until = op.auth ? op.auth.sessionEndsAtMs() : null;
+    button.style.display = until ? 'inline-flex' : 'none';
+    const text = until ? Math.max(1, Math.ceil((until - Date.now()) / 60000)) + ' min · Lock' : '';
+    if (button.textContent !== text) button.textContent = text;
+  }
+
+  // ── Operator: badges (TT-12de §3.1) ──
+
+  const NOT_VERIFIED = {
+    unknown_key: 'This machine does not have the key that signed it.',
+    untrusted_key: 'The key that signed it does not come from the Creator key.',
+    revoked_key: 'The key that signed it had been revoked.',
+    insufficient_level: 'It needed a touch of the passkey, and was signed without one.',
+    bad_signature: 'The signature is wrong.',
+    content_mismatch: 'The signature belongs to another content.'
+  };
+
+  /** Only the server's check decides. A session looks different, because a program in the browser can use it too. */
+  function operatorMark(ev) {
+    if (!ev || ev.actorId !== 'operator') return null;
+    const d = ev.details || {};
+    const mark = (className, text, title) => {
+      const badge = makeEl('span', 'badge ' + className, text);
+      badge.title = title;
+      return badge;
+    };
+    if (ev.housekeeping !== true && d.operatorVerified === true) {
+      const where = d.operatorDevice ? ' on “' + plainLine(d.operatorDevice) + '”' : '';
+      return d.operatorLevel === 'APPROVE' && ['passkey', 'ios'].includes(d.operatorAuthMethod)
+        ? mark('CREATOR', '✓ CREATOR · TOUCH', 'Confirmed with a touch for exactly this' + where + '.')
+        : mark('CREATOR-SESSION', '✓ CREATOR · SESSION', 'Signed in an open session' + where + ', without a touch for this.');
+    }
+    const reason = NOT_VERIFIED[d.operatorVerification];
+    if (reason) return mark('NOT-VERIFIED', 'NOT VERIFIED', reason);
+    // The server does some things in the operator's name, also with a Creator key. So this is no warning.
+    return mark('OPERATOR', 'OPERATOR', 'Not signed.');
+  }
+
+  /** In a line of the history only what differs from the usual. */
+  function appendOperatorMark(row, ev) {
+    const badge = operatorMark(ev);
+    if (badge && !badge.classList.contains('OPERATOR')) row.appendChild(badge);
+  }
+
+  /** The same comparison as OperatorNames.collisionKey. */
+  const nameKey = text => String(text || '').normalize('NFKC').replace(/[\p{Cf}\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180f\u3164\ufe00-\ufe0f\uffa0]/gu, '')
+    .toLowerCase().normalize('NFKC').replace(/\s+/gu, ' ').trim();
+
+  function renderNameConflicts() {
+    const name = op.status && op.status.currentName;
+    const mine = [name && name.name, name && name.alias].map(nameKey).filter(Boolean);
+    const same = [...new Set([...staticMembersById.keys(), ...liveAgentsById.keys()])].filter(id => {
+      const m = liveAgentsById.get(id) || staticMembersById.get(id) || {};
+      return mine.includes(nameKey(id)) || mine.includes(nameKey(m.displayName));
+    });
+    setBannerText('nameConflictBanner', same.length ? 'An agent has your name in this channel: ' + same.join(', ')
+      + '. Here, this name means the agent and not you. Only the badge shows that something is from you.' : null);
+  }
+
+  // ── Operator: dialog with key, name, devices, phone and notifications ──
+
+  function openOperatorDialog() {
+    const name = op.status && op.status.currentName;
+    byId('operatorName').value = (name && name.name) || '';
+    byId('operatorAlias').value = (name && name.alias) || '';
+    showInlineError('operatorNameErr', null);
+    showInlineError('operatorDeviceErr', null);
+    drawOperatorDialog();
+    drawNotifySettings();
+    if (!byId('operatorDialog').open) byId('operatorDialog').showModal();
+    refreshOperator();
+  }
+
+  function closePhonePairing() {
+    if (phoneView) phoneView.close();
+  }
+
+  function show(id, visibleNow, display = 'block') {
+    byId(id).style.display = visibleNow ? display : 'none';
+  }
+
+  function drawOperatorDialog() {
+    if (!byId('operatorDialog')) return;
+    const s = op.status, problem = passkeyProblem();
+    let text;
+    if (!s) text = 'This server has no passkeys yet. It needs TigerTeam 0.8.0 or later.';
+    else if (s.enrolled) text = 'Creator key ' + inGroups(s.rootFingerprint16) + ' from “' + plainLine(s.rootDeviceName) + '”. '
+      + (op.key ? 'This browser signs as “' + plainLine(op.key.deviceName) + '”.' : 'This browser cannot sign.');
+    else text = 'No passkey is set up. Every program of your user on this computer can write as the operator.'
+      + (s.hub ? '' : ' Set it up on the Hub, ' + machineName(s.activeHubNodeId) + '.');
+    if (s && problem) text += ' ' + problem;
+    byId('operatorKeyText').textContent = text;
+    show('enrollOpenBtn', s && !s.enrolled && s.hub, 'inline-block');
+    show('browserPairOpenBtn', operatorLocked() && !op.auth, 'inline-block');
+    show('keyUseOpenBtn', operatorLocked() && !op.auth && op.devices.some(usableKey), 'inline-block');
+    show('resetOpenBtn', canSign() && s.hub, 'inline-block');
+    for (const id of ['enrollOpenBtn', 'browserPairOpenBtn', 'keyUseOpenBtn']) byId(id).disabled = Boolean(problem);
+    show('operatorNamePart', operatorLocked(), 'flex');
+    show('operatorDevicesPart', operatorLocked(), 'flex');
+    byId('operatorNameSave').disabled = !canSign() || op.nameBusy;
+    byId('phonePairBtn').disabled = !canSign() || !globalThis.TigerTeamPairing;
+    drawDevices();
+  }
+
+  /** One row for each device, because a phone has two keys. */
+  function devicesOf(keys) {
+    const devices = new Map();
+    for (const k of keys) {
+      const d = devices.get(k.deviceId) || { id: k.deviceId, name: k.deviceName, phone: false, root: false, mine: false,
+        createdMs: Infinity, lastUsedMs: 0, revokedMs: 0, active: false };
+      devices.set(k.deviceId, d);
+      d.phone = d.phone || k.keyType === 'ios_se_p256';
+      d.mine = d.mine || Boolean(op.key && op.key.keyId === k.keyId);
+      d.createdMs = Math.min(d.createdMs, Number(k.createdMs) || Infinity);
+      d.lastUsedMs = Math.max(d.lastUsedMs, Number(k.lastUsedMs) || 0);
+      d.revokedMs = Math.max(d.revokedMs, Number(k.revokedMs) || 0);
+      d.active = d.active || !k.revokedMs;
+      d.root = d.root || Boolean(k.isRoot && !k.revokedMs);
+    }
+    return [...devices.values()].sort((a, b) => Number(b.active) - Number(a.active) || a.createdMs - b.createdMs);
+  }
+
+  function drawDevices() {
+    const list = byId('deviceList'), devices = devicesOf(op.devices);
+    const key = JSON.stringify([devices, canSign(), op.deviceBusy]);
+    if (list.__key === key) return;
+    list.__key = key;
+    const time = ms => ms && Number.isFinite(ms) ? new Date(ms).toLocaleString() : 'never';
+    const row = d => {
+      const card = makeEl('div', 'card'), top = makeEl('div', 'row');
+      const left = makeEl('div', 'row-wrap');
+      left.append(makeEl('strong', null, plainLine(d.name)), makeEl('span', 'muted', d.phone ? 'iPhone' : 'Browser passkey'));
+      if (d.root) left.append(makeEl('span', 'pill', 'Creator key'));
+      if (d.mine) left.append(makeEl('span', 'pill ok', 'This browser'));
+      top.append(left);
+      if (d.active && !d.root) {
+        const revoke = operatorButton('Revoke', 'danger-btn', () => revokeDevice(d));
+        revoke.disabled = !canSign() || op.deviceBusy;
+        top.append(revoke);
+      }
+      card.append(top, makeEl('div', 'muted', 'Paired ' + time(d.createdMs) + ' · Last used ' + time(d.lastUsedMs)
+        + (d.active ? '' : ' · Revoked ' + time(d.revokedMs))));
+      return card;
+    };
+    const revoked = devices.filter(d => !d.active);
+    list.replaceChildren(...devices.filter(d => d.active).map(row));
+    if (revoked.length) {
+      const old = makeEl('details');
+      old.append(makeEl('summary', 'muted', 'Revoked (' + revoked.length + ')'), ...revoked.map(row));
+      list.appendChild(old);
+    }
+  }
+
+  async function revokeDevice(d) {
+    if (op.deviceBusy) return;
+    const ok = await requestConfirmModal('Revoke “' + plainLine(d.name) + '”?', 'It can no longer sign anything. To use it again, pair it again.'
+      + (d.mine ? ' This is the browser you use now, so it is locked afterwards.' : ''), 'Revoke');
+    if (!ok || op.deviceBusy) return;
+    op.deviceBusy = true;
+    showInlineError('operatorDeviceErr', null);
+    drawDevices();
+    try {
+      await signed('POST', OPERATOR_API + 'devices/revoke', 'revokeDevice',
+        { fields: { deviceId: d.id, reason: 'Revoked by operator via web console' } });
+    } catch (err) {
+      showInlineError('operatorDeviceErr', 'The device was not revoked. ' + err.message);
+    } finally {
+      op.deviceBusy = false;
+      drawDevices();
+      await refreshOperator();
+    }
+  }
+
+  async function saveOperatorName() {
+    if (!canSign() || op.nameBusy) return;
+    const name = byId('operatorName').value.trim(), alias = byId('operatorAlias').value.trim().toLowerCase();
+    const current = op.status.currentName;
+    op.nameBusy = true;
+    showInlineError('operatorNameErr', null);
+    drawOperatorDialog();
+    try {
+      await signed('POST', OPERATOR_API + 'name', 'setOperatorName',
+        { fields: { gen: ((current && Number(current.gen)) || 0) + 1, name, alias } });
+      byId('operatorAlias').value = alias;
+    } catch (err) {
+      const taken = Array.isArray(err.payload && err.payload.conflicts) ? err.payload.conflicts : [];
+      showInlineError('operatorNameErr', 'The name was not saved. ' + err.message
+        + taken.map(c => ' ' + c.agentId + (c.displayName ? ' (' + c.displayName + ')' : '') + ' in #' + c.channel + '.').join(''));
+    } finally {
+      op.nameBusy = false;
+      await refreshOperator();
+      drawOperatorDialog();
+    }
+  }
+
+  function startPhonePairing() {
+    if (!canSign() || !globalThis.TigerTeamPairing) return;
+    if (!phoneView) phoneView = TigerTeamPairing.create(byId('phonePairing'), {
+      async startPairing() {
+        // The first touch opens the session that asks for the state every second, the second one starts the pairing.
+        await op.auth.openSession();
+        return signed('POST', OPERATOR_API + 'pair/start', 'pairStart', {});
+      },
+      async getStatus(pairId) {
+        const path = OPERATOR_API + 'pair/' + encodeURIComponent(pairId);
+        if (!canSign()) throw new Error(passkeyProblem() || LOCKED_TOOLTIP);
+        const { claims, proof } = await op.auth.sign('read', { fields: { method: 'GET', path }, touch: false });
+        return api(path, { headers: { 'X-TigerTeam-Operator-Claims': claims,
+          'X-TigerTeam-Operator-Proof': TigerTeamOperatorAuth.b64u(JSON.stringify(proof)) } });
+      },
+      async confirmPairing(pairId, device) {
+        const { transcript, deviceId, deviceName, keys } = device;
+        await signed('POST', OPERATOR_API + 'pair/confirm', 'pairDevice',
+          { fields: { pairId, transcript, deviceId, deviceName, keys: keys.map(keyClaim) } });
+        refreshOperator();
+      },
+      cancelPairing: pairId => signed('POST', OPERATOR_API + 'pair/cancel', 'pairCancel', { fields: { pairId } })
+    });
+    phoneView.start();
+  }
+
+  // ── Operator: dialog that creates or chooses a passkey ──
+
+  const PASSKEY_DIALOG = {
+    enroll: {
+      title: 'Set up your passkey', run: enrollKey, button: 'Confirm and set up',
+      text: 'With a passkey, only you can give orders as the operator. Without it, every program of your user on this computer can. '
+        + 'Every machine of the cluster needs TigerTeam 0.8.0 or later first.',
+      check: 'Your computer asks you once more. Continue there only if it shows this fingerprint:',
+      done: 'Your passkey is set up. Add a second one on another computer or browser, so that a lost device does not lock you out: '
+        + 'open the console there and choose “Pair this browser”. Under “Operator” you can also set your name.'
+    },
+    reset: {
+      title: 'Replace the Creator key', run: replaceKey, button: 'Replace the key',
+      text: 'A new passkey becomes the Creator key. All devices are revoked, this browser gets the new passkey, and you have to pair the others again.',
+      check: 'The browser asks twice: first for the new passkey, then for the present one. The new Creator key is:',
+      done: 'The Creator key is replaced. Pair your other devices again.'
+    },
+    pair: {
+      title: 'Pair this browser', run: requestPairing, button: 'Send the request',
+      text: 'This browser gets its own passkey. You then confirm it in a console that already has one.',
+      check: 'The other console shows a fingerprint. Confirm there only if it is this one:',
+      done: 'This browser is paired.'
+    },
+    use: {
+      title: 'Use a passkey you have', run: choosePasskey, button: 'Use it',
+      text: 'For a passkey that is already paired, for example on a security key, or if this browser has forgotten which one is yours.',
+      done: 'This browser uses your passkey now.'
+    }
+  };
+
+  function thisDeviceName() {
+    const agent = String(navigator.userAgent || '');
+    const first = pairs => (pairs.find(([mark]) => agent.includes(mark)) || ['', ''])[1];
+    const browser = first([['Edg/', 'Edge'], ['Firefox/', 'Firefox'], ['Chrome/', 'Chrome'], ['Safari/', 'Safari']]);
+    const system = first([['Windows', 'Windows'], ['Mac OS', 'Mac'], ['Linux', 'Linux']]);
+    return [browser || 'Browser', system].filter(Boolean).join(' on ');
+  }
+
+  function openPasskeyDialog(mode) {
+    // step: START, CHECK with the new key, WAITING for the other console, DONE
+    passkeyFlow = { mode, step: 'START', key: null, deviceId: '', deviceName: '', busy: false, note: '', error: '', blockers: [], endsAt: 0 };
+    byId('passkeyDevice').value = thisDeviceName();
+    byId('passkeyReason').value = '';
+    const machine = k => plainLine(k.deviceName) + ' · ' + k.keyId.slice(0, 16);
+    byId('passkeyChoice').replaceChildren(...op.devices.filter(usableKey).map(k => {
+      const option = makeEl('option', null, machine(k));
+      option.value = k.keyId;
+      return option;
+    }));
+    const first = op.devices.find(usableKey);
+    byId('passkeyChoice').value = first ? first.keyId : '';
+    drawPasskeyDialog();
+    if (!byId('passkeyDialog').open) byId('passkeyDialog').showModal();
+  }
+
+  function closePasskeyDialog() {
+    passkeyFlow = null;
+    byId('passkeyBlockers').__key = '';
+    if (byId('passkeyDialog').open) byId('passkeyDialog').close();
+  }
+
+  function drawPasskeyDialog() {
+    const flow = passkeyFlow;
+    if (!flow) return;
+    const texts = PASSKEY_DIALOG[flow.mode], start = flow.step === 'START';
+    const older = flow.mode === 'enroll' && start && Array.isArray(clusterStatus.voters) ? clusterStatus.voters.filter(v => v.older) : [];
+    byId('passkeyTitle').textContent = texts.title;
+    byId('passkeyText').textContent = flow.step === 'DONE' ? texts.done : start ? texts.text : texts.check;
+    show('passkeyDeviceLine', start && flow.mode !== 'use');
+    show('passkeyReasonLine', start && flow.mode === 'reset');
+    show('passkeyChoiceLine', start && flow.mode === 'use');
+    show('passkeyFingerprint', Boolean(flow.key) && flow.step !== 'DONE');
+    byId('passkeyFingerprint').textContent = flow.key ? inGroups(flow.key.keyId.slice(0, 16)) : '';
+    const left = Math.max(0, Math.ceil((flow.endsAt - Date.now()) / 1000));
+    const note = flow.step === 'WAITING' ? 'Waiting for the other console. Time left: ' + Math.floor(left / 60) + ':' + String(left % 60).padStart(2, '0')
+      : flow.note || (older.length ? 'These machines still have an older version: ' + older.map(v => machineName(v.nodeId)).join(', ') + '.' : '');
+    byId('passkeyNote').textContent = note;
+    showInlineError('passkeyErr', flow.error);
+    const blockers = byId('passkeyBlockers'), key = JSON.stringify(flow.blockers);
+    if (blockers.__key !== key) {
+      blockers.__key = key;
+      blockers.replaceChildren(...flow.blockers.map(b => {
+        const card = makeEl('div', 'card');
+        card.append(makeEl('strong', null, machineName(b.nodeId)), makeEl('div', 'muted',
+          (b.serverVersion ? 'TigerTeam ' + b.serverVersion : 'Unknown version') + (b.online ? ' · online' : ' · offline'
+            + (b.lastContactAt ? ', last contact ' + new Date(b.lastContactAt).toLocaleString() : ''))), makeEl('div', null, b.remediation || ''));
+        return card;
+      }));
+    }
+    const next = byId('passkeyNextBtn');
+    next.disabled = flow.busy;
+    next.textContent = flow.step === 'DONE' ? 'Close' : flow.mode === 'use' || flow.step === 'CHECK' ? texts.button : 'Create passkey';
+    show('passkeyNextBtn', flow.step !== 'WAITING', 'inline-block');
+    show('passkeyCancelBtn', flow.step !== 'DONE', 'inline-block');
+  }
+
+  async function passkeyStep() {
+    const flow = passkeyFlow;
+    if (!flow || flow.busy || flow.step === 'WAITING') return;
+    if (flow.step === 'DONE') {
+      closePasskeyDialog();
+      return;
+    }
+    Object.assign(flow, { busy: true, error: '', blockers: [], note: 'Answer the question of your browser.' });
+    drawPasskeyDialog();
+    try {
+      const problem = passkeyProblem();
+      if (problem) throw new Error(problem);
+      if (flow.step === 'START' && flow.mode !== 'use') await createKey(flow);
+      else await PASSKEY_DIALOG[flow.mode].run(flow);
+    } catch (err) {
+      flow.error = err.message || 'It did not work.';
+      if (Array.isArray(err.blockers)) flow.blockers = err.blockers;
+    } finally {
+      Object.assign(flow, { busy: false, note: '' });
+      drawPasskeyDialog();
+      drawOperator();
+    }
+  }
+
+  /** After each question of the browser: Cancel can have been clicked in the meantime. */
+  function goOn(flow, note = '') {
+    if (passkeyFlow !== flow) throw new Error('Cancelled.');
+    flow.note = note;
+    drawPasskeyDialog();
+  }
+
+  async function createKey(flow) {
+    flow.deviceName = byId('passkeyDevice').value.trim();
+    if (!flow.deviceName) throw new Error('Enter a name for this device.');
+    if (flow.mode === 'reset') flow.reason = byId('passkeyReason').value.trim();
+    const name = op.status.currentName;
+    flow.key = await TigerTeamOperatorAuth.createPasskey({
+      name: (name && name.name) || '',
+      // A reset ends all present passkeys, so the new one can be in the same place as the old one.
+      known: flow.mode === 'reset' ? [] : op.devices.filter(usableKey).map(k => k.credentialId)
+    });
+    flow.deviceId = 'browser-' + crypto.randomUUID();
+    flow.step = 'CHECK';
+  }
+
+  const post = (path, body) => api(path, { method: 'POST', body: JSON.stringify(body) });
+
+  /** Signs with the new key itself, which nobody knows yet. */
+  async function signRoot(flow, fields) {
+    const { clusterId, currentName } = op.status;
+    const auth = TigerTeamOperatorAuth.create({ clusterId, key: flow.key, nameId: (currentName && currentName.nameId) || '' });
+    try {
+      return await auth.sign('enrollRoot', { fields: { deviceId: flow.deviceId, deviceName: flow.deviceName, ...fields, key: keyClaim(flow.key) } });
+    } finally {
+      auth.close();
+    }
+  }
+
+  async function enrollKey(flow) {
+    // Also after a recovery with the operating system the numbers go on.
+    const { keys } = await api(OPERATOR_API + 'devices');
+    const rootGeneration = 1 + Math.max(0, ...keys.filter(k => k.isRoot).map(k => Number(k.rootGeneration) || 0));
+    const { clusterId } = op.status;
+    const request = await signRoot(flow, { rootGeneration, previousRootKeyId: '' });
+    goOn(flow, 'Now your computer asks you. Continue there only if it shows the fingerprint above.');
+    await post(OPERATOR_API + 'enroll', request);
+    await finishKey(flow, clusterId);
+  }
+
+  async function replaceKey(flow) {
+    const { clusterId, rootGeneration, rootKeySha256 } = op.status;
+    if (!canSign()) throw new Error(LOCKED_TOOLTIP);
+    const enrollRoot = await signRoot(flow, { rootGeneration: rootGeneration + 1, previousRootKeyId: rootKeySha256 });
+    goOn(flow, 'Now confirm with your present passkey.');
+    const resetOperator = await op.auth.sign('resetOperator',
+      { fields: { generation: rootGeneration, nextRootKeyId: flow.key.keyId, reason: flow.reason } });
+    goOn(flow);
+    await post(OPERATOR_API + 'reset', { enrollRoot, resetOperator });
+    await finishKey(flow, clusterId);
+  }
+
+  async function finishKey(flow, clusterId) {
+    rememberKey(clusterId, flow.key.keyId, flow.key.keyId);
+    flow.step = 'DONE';
+    await refreshOperator();
+  }
+
+  async function requestPairing(flow) {
+    const { clusterId } = op.status, key = keyClaim(flow.key);
+    const request = { requestId: crypto.randomUUID(), deviceId: flow.deviceId, deviceName: flow.deviceName, key };
+    const auth = TigerTeamOperatorAuth;
+    const possessionProof = await auth.signWithPasskey(flow.key, auth.passkeyRequestInput({ clusterId, ...request }));
+    goOn(flow);
+    await post(OPERATOR_API + 'passkey/request', { ...request, possessionProof });
+    // As soon as the list of devices has the key, the page takes it, also after this dialog is closed.
+    rememberKey(clusterId, key.keyId, '');
+    Object.assign(flow, { step: 'WAITING', requestId: request.requestId, endsAt: Date.now() + PASSKEY_REQUEST_MS });
+    waitForPairing(flow);
+  }
+
+  async function waitForPairing(flow) {
+    let gone = 0;
+    while (passkeyFlow === flow && flow.step === 'WAITING') {
+      if (await refreshOperator()) {
+        const open = op.status && op.status.pendingPasskeyRequest;
+        gone = open && open.requestId === flow.requestId ? 0 : gone + 1;
+      }
+      if (op.key && op.key.keyId === flow.key.keyId) flow.step = 'DONE';
+      else if (Date.now() >= flow.endsAt) Object.assign(flow, { step: 'CHECK', error: 'Nobody confirmed it in time. Send the request again.' });
+      // A Spoke gets the new key a little later, and it cannot always ask the Hub. So one look is not enough.
+      else if (gone >= 3) Object.assign(flow, { step: 'CHECK', error: 'The request has ended. It was denied, or the Hub has changed.' });
+      if (passkeyFlow === flow) drawPasskeyDialog();
+      if (flow.step === 'WAITING') await new Promise(resolve => setTimeout(resolve, 2000));
+    }
+  }
+
+  async function choosePasskey(flow) {
+    const key = op.devices.find(k => k.keyId === byId('passkeyChoice').value && usableKey(k));
+    if (!key) throw new Error('Choose a passkey.');
+    const { clusterId, currentName, rootKeySha256 } = op.status;
+    const auth = TigerTeamOperatorAuth.create({ clusterId, key, nameId: (currentName && currentName.nameId) || '' });
+    try {
+      await auth.openSession();
+    } catch (err) {
+      auth.close();
+      throw err;
+    }
+    useKey(clusterId, key, auth);
+    rememberKey(clusterId, key.keyId, rootKeySha256);
+    flow.step = 'DONE';
+  }
+
+  // ── Notifications of this browser (TT-12de §2.7) ──
+
+  const NOTIFY_SETTINGS = 'tigerteam.notify.settings';
+  const NOTIFY_UNREAD = 'tigerteam.notify.unread';
+  const PAGE_TITLE = 'TigerTeam MCP — Live Operator Console';
+  // seen: the last seq of each channel that this page has passed on. history names the database it belongs to.
+  const notify = { positions: undefined, history: '', seen: new Map(), queue: Promise.resolve() };
+
+  function savedJson(key) {
+    try {
+      return JSON.parse(localStorage.getItem(key));
+    } catch (_e) {
+      return null;
+    }
+  }
+
+  const notifySettings = () => globalThis.TigerTeamNotifications ? TigerTeamNotifications.settings(savedJson(NOTIFY_SETTINGS))
+    : { messages: 'off', approvals: true, repliesToMe: false, enabledAt: '' };
+
+  function notifyPositions() {
+    if (notify.positions === undefined)
+      notify.positions = globalThis.TigerTeamNotifications && globalThis.Notification ? TigerTeamNotifications.positions() : null;
+    return notify.positions;
+  }
+
+  const notifyHistory = () => ({ storageInstanceId: (op.status && op.status.storageInstanceId) || '', historyResets: pageResets });
+
+  /** Events wait for each other: a later one that is faster would make the earlier one look handled. */
+  function inNotifyQueue(work) {
+    notify.queue = notify.queue.then(work).catch(() => {});
+    return notify.queue;
+  }
+
+  /** The point from which on a channel is new. Known channels keep theirs. */
+  function startNotifications() {
+    if (notifySettings().messages === 'off' || !notifyPositions()) return;
+    inNotifyQueue(async () => {
+      const history = notifyHistory(), id = JSON.stringify(history);
+      if (!history.storageInstanceId || history.historyResets === null) return;
+      if (notify.history !== id) {
+        notify.history = id;
+        notify.seen.clear();
+      }
+      for (const ch of channelsCache) {
+        const last = Number(ch.lastEventSeq) || 0;
+        if (!notify.seen.has(ch.name) && await notifyPositions().start(history, ch.name, last)) notify.seen.set(ch.name, last);
+      }
+    });
+  }
+
+  function notifyAbout(ev) {
+    if (notifySettings().messages === 'off' || !notifyPositions()) return;
+    inNotifyQueue(() => handleNotifications(ev.channel, [ev]));
+  }
+
+  async function handleNotifications(channel, events) {
+    const history = notifyHistory(), settings = notifySettings();
+    if (!events.length || notify.history !== JSON.stringify(history)) return;
+    // A channel that did not exist when the page was loaded.
+    if (!notify.seen.has(channel) && !await notifyPositions().start(history, channel, events[0].seq - 1)) return;
+    const hits = await notifyPositions().handle(history, channel, events, settings, settings.repliesToMe ? sendersOf : undefined);
+    notify.seen.set(channel, Math.max(notify.seen.get(channel) || 0, ...events.map(e => e.seq)));
+    showNotifications(hits);
+  }
+
+  /** What arrived while the connection was down. It runs before the live events that wait behind it. */
+  function catchUpNotifications() {
+    if (notifySettings().messages === 'off' || !notifyPositions()) return;
+    inNotifyQueue(async () => {
+      for (const [channel, seen] of [...notify.seen]) {
+        const events = [];
+        for (let after = seen, page = 0; page < 5; page++) {
+          const data = await api('/api/channels/' + encodeURIComponent(channel) + '/events?afterSeq=' + after + '&limit=200').catch(() => null);
+          if (!data || !Array.isArray(data.events) || data.historyResets !== undefined && data.historyResets !== pageResets) break;
+          events.push(...data.events);
+          if (!data.hasMore || !(Number(data.lastSeq) > after)) break;
+          after = Number(data.lastSeq);
+        }
+        await handleNotifications(channel, events);
+      }
+    });
+  }
+
+  async function sendersOf(ev) {
+    const { root, parent } = TigerTeamNotifications.thread(ev);
+    const actor = async seq => {
+      const known = ev.channel === currentChannel && eventsBySeq.get(seq);
+      if (known) return known.actorId;
+      const data = await api('/api/channels/' + encodeURIComponent(ev.channel) + '/events?afterSeq=' + (seq - 1) + '&limit=1');
+      const found = (data.events || []).find(e => e.seq === seq);
+      return found ? found.actorId : null;
+    };
+    const first = await actor(root);
+    return { root: first, parent: parent === root ? first : await actor(parent) };
+  }
+
+  function showNotifications(hits) {
+    if (!hits.length) return;
+    if (document.hidden || typeof document.hasFocus === 'function' && !document.hasFocus()) {
+      saveUnread(unreadCount() + hits.length);
+      drawPageTitle();
+    }
+    if (Notification.permission !== 'granted') return;
+    for (const n of TigerTeamNotifications.present(hits)) {
+      const shown = new Notification(n.sender ? n.sender + ' in #' + n.channel : 'TigerTeam', { body: n.text, tag: n.tag });
+      shown.onclick = () => {
+        shown.close();
+        window.focus();
+        if (n.event) openNotified(n.event);
+      };
+    }
+  }
+
+  async function openNotified(ev) {
+    if (ev.channel !== currentChannel) await selectChannel(ev.channel, false);
+    if (ev.channel !== currentChannel) return;
+    if (approvalOf(ev)) reviewApproval(approvalOf(ev).approvalId);
+    else openThreadDrawer(eventThreadSeq(ev) || ev.seq, { defaultKind: 'COMMENT' });
+  }
+
+  // All tabs share the number, because only one of them gets the event.
+  const unreadCount = () => Math.max(0, Number(savedJson(NOTIFY_UNREAD)) || 0);
+
+  function saveUnread(count) {
+    try {
+      localStorage.setItem(NOTIFY_UNREAD, String(count));
+    } catch (_e) {
+      // Then the title has no number.
+    }
+  }
+
+  function drawPageTitle() {
+    const count = notifySettings().messages === 'off' ? 0 : unreadCount();
+    document.title = (count ? '(' + count + ') ' : '') + PAGE_TITLE;
+  }
+
+  function clearUnread() {
+    if (document.hidden) return;
+    if (unreadCount()) saveUnread(0);
+    drawPageTitle();
+  }
+
+  function drawNotifySettings() {
+    const settings = notifySettings(), possible = Boolean(notifyPositions()), on = settings.messages !== 'off';
+    byId('notifyMessages').value = settings.messages;
+    byId('notifyApprovals').checked = settings.approvals;
+    byId('notifyReplies').checked = settings.repliesToMe;
+    byId('notifyMessages').disabled = !possible;
+    byId('notifyApprovals').disabled = !possible || !on;
+    byId('notifyReplies').disabled = !possible || settings.messages !== 'addressed';
+    showInlineError('notifyErr', !possible ? 'This browser cannot show notifications here.'
+      : on && Notification.permission !== 'granted' ? 'The browser does not allow notifications of this page. Allow them in the settings of the browser. '
+        + 'Until then only the title of the tab shows new messages.' : null);
+  }
+
+  /** The browser asks for permission only here, when the operator turns notifications on. */
+  async function saveNotifySettings() {
+    const before = notifySettings(), messages = byId('notifyMessages').value;
+    const turnedOn = before.messages === 'off' && messages !== 'off';
+    try {
+      localStorage.setItem(NOTIFY_SETTINGS, JSON.stringify({ messages, approvals: byId('notifyApprovals').checked,
+        repliesToMe: byId('notifyReplies').checked, enabledAt: turnedOn ? new Date().toISOString() : before.enabledAt }));
+    } catch (_e) {
+      // drawNotifySettings shows what is in force.
+    }
+    if (turnedOn) {
+      saveUnread(0);
+      startNotifications();
+      if (Notification.permission === 'default') await Notification.requestPermission();
+    }
+    drawPageTitle();
+    drawNotifySettings();
+  }
+
+  function bindOperator() {
+    const click = (id, run) => byId(id).addEventListener('click', run);
+    click('operatorBtn', openOperatorDialog);
+    click('sessionBtn', () => {
+      if (op.auth) op.auth.endSession();
+      drawSession();
+    });
+    click('operatorCloseBtn', () => {
+      closePhonePairing();
+      byId('operatorDialog').close();
+    });
+    byId('operatorDialog').addEventListener('close', closePhonePairing);
+    click('enrollOpenBtn', () => openPasskeyDialog('enroll'));
+    click('browserPairOpenBtn', () => openPasskeyDialog('pair'));
+    click('keyUseOpenBtn', () => openPasskeyDialog('use'));
+    click('resetOpenBtn', () => openPasskeyDialog('reset'));
+    click('passkeyNextBtn', passkeyStep);
+    click('passkeyCancelBtn', closePasskeyDialog);
+    byId('passkeyDialog').addEventListener('close', closePasskeyDialog);
+    click('operatorNameSave', saveOperatorName);
+    click('phonePairBtn', startPhonePairing);
+    for (const id of ['notifyMessages', 'notifyApprovals', 'notifyReplies']) byId(id).addEventListener('change', saveNotifySettings);
+  }
+
+  /** Only for the real page: what the operator does keeps the session open. */
+  function watchOperator() {
+    const active = () => { if (op.auth) op.auth.active(); };
+    for (const type of ['pointerdown', 'keydown']) document.addEventListener(type, active, true);
+    window.addEventListener('focus', clearUnread);
+    window.addEventListener('storage', e => {
+      if (e.key === NOTIFY_UNREAD || e.key === NOTIFY_SETTINGS) drawPageTitle();
+      if (e.key === THIS_BROWSER) refreshOperator();
+    });
+    document.addEventListener('visibilitychange', () => {
+      clearUnread();
+      if (!document.hidden) refreshOperator();
+    });
+    setInterval(() => {
+      drawSession();
+      if (passkeyFlow && passkeyFlow.step === 'WAITING') drawPasskeyDialog();
+    }, 1000);
+    drawPageTitle();
+    refreshOperator();
   }
 
   // ── Sanitized URL & DOM-Only O(N) Markdown Renderer (D5-4, B-6, X-7) ──
@@ -2324,6 +3391,7 @@
     sseOpen = true;
     const sGen = ++currentSseGen;
     setConnectionIndicator('SSE Live', 'live');
+    catchUpNotifications();
     if (snapshotLoaded && currentChannel) {
       const selGen = currentSelectionGen;
       reservedStale = true;
@@ -2350,6 +3418,8 @@
 
   function handleLiveEvent(ev) {
     if (!ev || typeof ev.seq !== 'number') return;
+    if (ev.details && ev.details.kind === 'OPERATOR') refreshOperator();
+    notifyAbout(ev);
     if (ev.channel !== currentChannel) {
       bumpBackgroundChannelSummary(ev);
       renderChannelList();
@@ -2609,6 +3679,7 @@
     if (rawKind === 'SUGGESTION') return { cls: 'kind-SUGGESTION', label: '💡 SUGGESTION' };
     if (rawKind === 'ADVICE') return { cls: 'kind-ADVICE', label: '🧭 ADVICE' };
     if (rawKind === 'PERMISSION_REQUEST') return { cls: 'kind-PERMISSION_REQUEST', label: '🔐 PERMISSION REQUEST' };
+    if (rawKind === 'OPERATOR') return { cls: 'kind-DECISION', label: 'CREATOR KEY' };
     if (rawKind === 'CARRIED_OVER') return { cls: 'kind-CHAT', label: 'OLD MESSAGE' };
     if (rawKind === 'CARRY_OVER_SUMMARY') return { cls: 'kind-DIRECTIVE', label: 'CARRIED OVER' };
     if (rawKind === 'CARRY_OVER_TASKS') return { cls: 'kind-DIRECTIVE', label: 'TASKS CARRIED OVER' };
@@ -2639,10 +3710,15 @@
     }
 
     const hdr = makeEl('div', 'msg-header');
-    hdr.appendChild(makeEl('span', 'actor-name', ev.actorId || 'unknown'));
+    const mark = operatorMark(ev);
+    const signedName = mark && ev.details && ev.details.operatorVerified === true && ev.details.operatorName;
+    if (signedName) hdr.appendChild(makeEl('span', 'actor-name', plainLine(signedName)));
+    hdr.appendChild(makeEl('span', signedName ? 'muted' : 'actor-name', ev.actorId || 'unknown'));
 
-    if (ev.actorId === 'operator') {
-      hdr.appendChild(makeEl('span', 'badge OPERATOR', 'OPERATOR'));
+    if (mark) {
+      hdr.appendChild(mark);
+      if (ev.details && ev.details.operatorVerified === true && ev.details.operatorDevice)
+        hdr.appendChild(makeEl('span', 'muted', plainLine(ev.details.operatorDevice)));
     } else if (memberInfo && memberInfo.role) {
       hdr.appendChild(makeEl('span', 'badge ' + memberInfo.role, memberInfo.role));
     }
@@ -2683,7 +3759,7 @@
     }
 
     const actions = makeEl('div', 'msg-actions');
-    const spoke = isSpokeMode();
+    const locked = readOnlyReason();
     const canMutateCh = canMutateActiveChannel();
 
     if (rawKind === 'PERMISSION_REQUEST' && approvalOf(ev)) {
@@ -2692,13 +3768,13 @@
       const approveBtn = makeEl('button', 'primary', 'Reply: approve');
       approveBtn.type = 'button';
       approveBtn.disabled = !canMutateCh;
-      if (spoke) approveBtn.title = SPOKE_READONLY_TOOLTIP;
+      if (locked) approveBtn.title = locked;
       approveBtn.addEventListener('click', () => clickPermissionAction(ev, true));
 
       const denyBtn = makeEl('button', 'danger-btn', 'Reply: deny');
       denyBtn.type = 'button';
       denyBtn.disabled = !canMutateCh;
-      if (spoke) denyBtn.title = SPOKE_READONLY_TOOLTIP;
+      if (locked) denyBtn.title = locked;
       denyBtn.addEventListener('click', () => clickPermissionAction(ev, false));
 
       actions.append(approveBtn, denyBtn);
@@ -2746,6 +3822,7 @@
     const row = makeEl('div', 'sys-divider');
     row.appendChild(makeEl('span', 'seq-tag', formatSeqLabel(ev.channelSeq, ev.seq)));
     row.appendChild(makeEl('span', null, ev.summary || ev.type));
+    appendOperatorMark(row, ev);
     if (ev.createdAt) {
       const ts = makeEl('span', 'muted rel-ts', formatRelativeAge(ev.createdAt));
       ts.dataset.ts = ev.createdAt;
@@ -2759,6 +3836,7 @@
     row.appendChild(makeEl('span', 'seq-tag', formatSeqLabel(ev.channelSeq, ev.seq) + ' · '));
     const docName = (ev.details && ev.details.document) || (knownDocNames.has(ev.targetId) ? ev.targetId : null);
     row.appendChild(document.createTextNode((ev.summary || ev.type) + ' '));
+    appendOperatorMark(row, ev);
     if (isTaskEvent(ev) && ev.details.taskId)row.appendChild(taskRef(ev.details.taskId,'Open task'));
     if (docName && knownDocNames.has(docName)) {
       row.appendChild(createDocChip(docName, docName));
@@ -3157,15 +4235,9 @@
     threadInFlightRawBody = rawBody;
     updateMutationControlsForMode();
     try {
-      const ev = await api('/api/channels/' + encodeURIComponent(chName) + '/messages', {
-        method: 'POST',
-        body: JSON.stringify({
-          kind,
-          body,
-          replyToSeq: targetSeq,
-          broadcast
-        })
-      });
+      const ev = await mutate('POST', '/api/channels/' + encodeURIComponent(chName) + '/messages',
+        { kind, body, replyToSeq: targetSeq, broadcast }, 'postMessage',
+        { channel: chName, fields: { kind, subject: '', replyToSeq: targetSeq, broadcast, mentions: [] }, payload: { body } });
       if (swGen === channelSwitchGen && currentChannel === chName) {
         if (snapshotLoaded) {
           mergeEventIntoChannelState(ev);
@@ -3206,6 +4278,7 @@
         pageResets = data.historyResets;
         lowerSavedReadCursors(data);
       }
+      startNotifications();
       renderClusterCardAndSpokeBanner();
       renderChannelList();
       updateMutationControlsForMode();
@@ -3267,7 +4340,7 @@
     byId('machines').style.display = voters.length > 1 ? 'block' : 'none';
     byId('machinesSummary').textContent = 'Machines (' + voters.length + ')';
     // Every poll comes here. Rows that stay the same keep the keyboard focus.
-    const key = JSON.stringify([voters, isSpokeMode(), forgetting]);
+    const key = JSON.stringify([voters, readOnlyReason(), forgetting]);
     if (list.__key === key) return;
     list.__key = key;
     list.replaceChildren(...voters.map(v => {
@@ -3276,8 +4349,8 @@
       if (v.online || v.hub || v.change === 'REMOVE') return row;
       const button = makeEl('button', 'danger-btn', 'Forget this machine');
       button.type = 'button';
-      button.disabled = isSpokeMode() || forgetting !== null;
-      button.title = isSpokeMode() ? SPOKE_READONLY_TOOLTIP : '';
+      button.title = readOnlyReason();
+      button.disabled = Boolean(button.title) || forgetting !== null;
       button.style.marginLeft = '6px';
       button.addEventListener('click', () => forgetMachine(v));
       row.appendChild(button);
@@ -3286,17 +4359,18 @@
   }
 
   async function forgetMachine(voter) {
-    if (isSpokeMode() || forgetting !== null) return;
+    if (readOnlyReason() || forgetting !== null) return;
     const name = machineName(voter.nodeId);
     const ok = await requestConfirmModal('Forget ' + name + '?',
       'Do this if ' + name + ' does not come back. The other machines then no longer need its vote. '
         + 'If it does come back, it joins again by itself.', 'Forget this machine');
-    if (!ok || isSpokeMode() || forgetting !== null) return;
+    if (!ok || readOnlyReason() || forgetting !== null) return;
     forgetting = voter.storageInstanceId;
     showInlineError('machinesErr', null);
     renderMachines();
     try {
-      await api('/api/machines/' + encodeURIComponent(voter.storageInstanceId) + '/forget', { method: 'POST', body: '{}' });
+      await mutate('POST', '/api/machines/' + encodeURIComponent(voter.storageInstanceId) + '/forget', {},
+        'forgetMachine', { fields: { storageInstanceId: voter.storageInstanceId } });
       await loadChannels();
     } catch (err) {
       showInlineError('machinesErr', 'Could not forget ' + name + ' \u2014 '
@@ -3316,7 +4390,7 @@
     showInlineError('savedCopiesErr', null);
     renderSavedCopies();
     try {
-      await api('/api/history-copies/retry', { method: 'POST', body: JSON.stringify({ file }) });
+      await mutate('POST', '/api/history-copies/retry', { file }, 'retryCarryOver', { fields: { file } });
       await loadChannels();
     } catch (err) {
       showInlineError('savedCopiesErr', 'Could not start again \u2014 '
@@ -3407,8 +4481,11 @@
         const msg = document.createElement('div');
         const hubId = clusterStatus.activeHubNodeId || 'remote-hub';
         const hubUrl = clusterStatus.activeHubUrl || '';
-        msg.appendChild(document.createTextNode('Read-only SPOKE attached to Hub ' + hubId + '. '));
-        if (isLoopbackHttpUrl(hubUrl)) {
+        msg.appendChild(document.createTextNode(canSign() ? 'SPOKE attached to Hub ' + hubId + '. The Hub carries out what you sign here.'
+          : 'Read-only SPOKE attached to Hub ' + hubId + '. '));
+        if (operatorLocked()) {
+          // The banner about the passkey says what to do.
+        } else if (isLoopbackHttpUrl(hubUrl)) {
           msg.appendChild(document.createTextNode('Open active Hub console: '));
           const a = makeEl('a', null, hubUrl);
           a.href = hubUrl;
@@ -3621,7 +4698,7 @@
     const placeholder = list.querySelector('.empty-members');
     if (placeholder) placeholder.remove();
 
-    const spoke = isSpokeMode();
+    const locked = readOnlyReason();
     for (const agentId of allIds) {
       const live = agentsHubPaused ? null : liveAgentsById.get(agentId);
       const base = live || staticMembersById.get(agentId);
@@ -3636,6 +4713,8 @@
 
       refs.approvalBadge.style.display = openApprovals.some(a => a.requesterId === agentId) ? 'inline-block' : 'none';
       const role = base.role === 'COORDINATOR' ? 'COORDINATOR' : 'COLLABORATOR';
+      const displayName = base.displayName && base.displayName !== agentId ? String(base.displayName) : '';
+      if (refs.displayNameEl.textContent !== displayName) refs.displayNameEl.textContent = displayName;
       if (refs.roleBadge.textContent !== role) {
         refs.roleBadge.textContent = role;
         refs.roleBadge.className = 'badge ' + role;
@@ -3706,13 +4785,14 @@
       if (live && !removable) clearRemovalError(agentId);
       refs.removeBtn.style.display = removable ? 'inline-block' : 'none';
       refs.removeBtn.disabled = !removable || !canMutateCh || !live || refs.removing;
-      refs.removeBtn.title = spoke ? SPOKE_READONLY_TOOLTIP : !live ? 'Waiting for the live roster'
+      refs.removeBtn.title = locked ? locked : !live ? 'Waiting for the live roster'
         : 'Remove this offline collaborator and release their locks. Documents are kept, and the name stays reserved.';
-      refs.makeCoordBtn.title = spoke ? SPOKE_READONLY_TOOLTIP : 'Promote to channel COORDINATOR';
-      refs.resetBtn.title = spoke ? SPOKE_READONLY_TOOLTIP
-        : 'Reset stored reconnectToken for offline agent. The next session starts without its document permissions.';
+      refs.makeCoordBtn.title = locked || 'Promote to channel COORDINATOR';
+      refs.resetBtn.title = locked
+        || 'Reset stored reconnectToken for offline agent. The next session starts without its document permissions.';
     }
     if(work.bound)syncMemberTasks();
+    renderNameConflicts();
   }
 
   async function refreshReservedMembers() {
@@ -3745,8 +4825,8 @@
       const button = makeEl('button', 'danger-btn', 'Release');
       button.type = 'button';
       button.disabled = !canMutateActiveChannel() || reservedBusy;
-      button.title = isSpokeMode() ? SPOKE_READONLY_TOOLTIP
-        : 'Free this name for a new session.';
+      button.title = readOnlyReason()
+        || 'Free this name for a new session.';
       button.addEventListener('click', () => releaseReservedMember(r));
       top.append(name, button);
       const removed = 'Removed ' + day(r.removedAt) + ' by ' + r.removedBy + (r.reason ? ' (' + r.reason + ')' : '');
@@ -3768,11 +4848,10 @@
     showInlineError('reservedErr', null);
     renderReservedMembers();
     try {
-      await api('/api/channels/' + encodeURIComponent(currentChannel) + '/members/'
-        + encodeURIComponent(reserved.agentId) + '/release', {
-        method: 'POST',
-        body: JSON.stringify({ reason: 'Released by operator via web console', expectedAgentGuid: reserved.agentGuid })
-      });
+      const release = { reason: 'Released by operator via web console', expectedAgentGuid: reserved.agentGuid };
+      await mutate('POST', '/api/channels/' + encodeURIComponent(currentChannel) + '/members/'
+        + encodeURIComponent(reserved.agentId) + '/release', release, 'releaseName',
+        { channel: currentChannel, fields: { agentId: reserved.agentId, ...release } });
     } catch (err) {
       if (selGen === currentSelectionGen) {
         showInlineError('reservedErr', 'Could not release ' + reserved.agentId + ' \u2014 '
@@ -3791,13 +4870,14 @@
     const top = makeEl('div', 'row-wrap');
     const left = makeEl('div', 'row-wrap');
     const nameEl = makeEl('strong', null, agentId);
+    const displayNameEl = makeEl('span', 'muted');
     const roleBadge = makeEl('span', 'badge COLLABORATOR', 'COLLABORATOR');
     const presenceBadge = makeEl('span', 'badge ONLINE', 'ONLINE');
     const listeningBadge = makeEl('span', 'badge ONLINE', 'Listening');
     listeningBadge.style.display = 'none';
     const approvalBadge = makeEl('span', 'badge kind-PERMISSION_REQUEST', 'Awaiting approval');
     approvalBadge.style.display = 'none';
-    left.append(nameEl, roleBadge, presenceBadge, listeningBadge, approvalBadge);
+    left.append(nameEl, displayNameEl, roleBadge, presenceBadge, listeningBadge, approvalBadge);
 
     const actions = makeEl('div', 'row-wrap');
     const mentionBtn = makeEl('button', 'ghost', '@');
@@ -3848,7 +4928,7 @@
 
     const workLine=makeEl('div','member-task');
     root.append(top, metaLine, statusLine, activityLine, filesLine, workLine, detailsEl);
-    return { workLine, root, nameEl, roleBadge, presenceBadge, listeningBadge, approvalBadge, metaLine, statusLine, activityLine, filesLine,
+    return { workLine, root, nameEl, displayNameEl, roleBadge, presenceBadge, listeningBadge, approvalBadge, metaLine, statusLine, activityLine, filesLine,
       resetBtn, makeCoordBtn, removeBtn, removing: false, detailsEl, guidText, guidCopyBtn, detailCells, guid: '', copyAttempt: 0, copyTimer: null };
   }
 
@@ -4283,7 +5363,7 @@
     if (saveBtn) {
       const allowed = canSaveActiveDoc();
       saveBtn.disabled = !allowed;
-      saveBtn.title = isSpokeMode() ? SPOKE_READONLY_TOOLTIP
+      saveBtn.title = readOnlyReason() ? readOnlyReason()
         : (viewingHistoricalVersion !== null ? 'Switch back to latest revision to edit' : '');
     }
     if (!banner) return;
@@ -4335,15 +5415,14 @@
     docSaveInFlight = true;
     updateDraftControls();
     try {
-      const savedSummary = await api('/api/channels/' + encodeURIComponent(savedChannel) + '/docs', {
-        method: 'PUT',
-        body: JSON.stringify({
-          name: savedDoc,
-          content: sentContent,
-          expectedVersion: expectedVer,
-          summary: sentSummary || 'Edited via Operator Console'
-        })
-      });
+      const savedSummary = await mutate('PUT', '/api/channels/' + encodeURIComponent(savedChannel) + '/docs', {
+        name: savedDoc,
+        content: sentContent,
+        expectedVersion: expectedVer,
+        summary: sentSummary || 'Edited via Operator Console'
+      }, 'writeDocument', { channel: savedChannel, payload: { content: sentContent },
+        fields: { docName: savedDoc, expectedVersion: expectedVer, summary: sentSummary.trim() || 'Edited via Operator Console',
+          coordinatorAccess: '', collaboratorAccess: '' } });
       if (swGen !== channelSwitchGen
         || currentChannel !== savedChannel
         || currentDoc !== savedDoc
@@ -4450,9 +5529,10 @@
       openApprovals = Array.isArray(listing.open) ? listing.open : [];
       approvalsAnchorMs = Date.now() - (Date.parse(listing.serverTime || '') || Date.now());
       approvalPolicy = answer.policy || null;
-      canDecideApprovals = answer.canDecide === true && listing.approvalsAvailable === true;
+      canDecideApprovals = listing.approvalsAvailable === true && (operatorLocked() ? canSign() : answer.canDecide === true);
       setBannerText('approvalsNote', listing.note || (listing.approvalsAvailable && !canDecideApprovals
-        ? 'Decide on the console of the Hub, or set TIGERTEAM_OPERATOR_TOKEN on both nodes to decide here.' : null));
+        ? operatorLocked() ? readOnlyReason()
+          : 'Decide on the console of the Hub, or set TIGERTEAM_OPERATOR_TOKEN on both nodes to decide here.' : null));
     } catch (err) {
       if (seq !== approvalsLoadSeq || channel !== currentChannel) return;
       canDecideApprovals = false;
@@ -4497,6 +5577,7 @@
       if (!openApprovals.length) list.appendChild(makeEl('div', 'muted', 'Nobody waits for a decision.'));
     }
     drawPolicy();
+    drawApprovalButtons();
     reconcileMemberCardsDom();
   }
 
@@ -4532,7 +5613,8 @@
     if (remove.length && approvalPolicy.suspended && !await requestConfirmModal('Confirm the policy too?',
       'Removing the entry also confirms the policy, so the coordinator may allow tool calls again.', 'Remove and confirm')) return;
     try {
-      await api(approvalUrl(channel, '/approval-policy'), { method: 'PUT', body: JSON.stringify({ mode, remove, revision }) });
+      await mutate('PUT', approvalUrl(channel, '/approval-policy'), { mode, remove, revision }, 'setApprovalPolicy',
+        { channel, fields: { mode, remove, revision } });
     } catch (err) {
       if (channel === currentChannel) showInlineError('policyErr', err.message);
     }
@@ -4547,7 +5629,8 @@
 
   // Shows the complete record. Allowing sends the fingerprint of exactly what is shown here.
   async function reviewApproval(id) {
-    const mine = reviewing = { id, channel: currentChannel, record: null, busy: false };
+    // current is false from the start of a read until it has worked. Only then can the buttons decide.
+    const mine = reviewing = { id, channel: currentChannel, record: null, hubEpoch: 0, current: false, busy: false, refusal: '' };
     byId('approvalTitle').textContent = 'Request';
     byId('approvalMeta').textContent = 'Loading…';
     byId('approvalAction').textContent = '';
@@ -4555,25 +5638,42 @@
     byId('approvalReason').value = '';
     byId('approvalAdd').checked = false;
     showInlineError('approvalErr', null);
-    drawApprovalButtons();
     if (!byId('approvalDialog').open) byId('approvalDialog').showModal();
+    await readApproval(mine, false);
+  }
+
+  /**
+   * Reads the request, and before it which Hub is active. If the Hub changes later, it refuses the
+   * decision, because the operator has not seen what the new Hub knows. The first time, the regular
+   * look at the Hub is new enough.
+   */
+  async function readApproval(mine, again) {
+    Object.assign(mine, { current: false, busy: true });
+    drawApprovalButtons();
+    let problem = '';
     try {
-      const record = await api(approvalUrl(mine.channel, '/approvals/' + encodeURIComponent(id)));
-      if (reviewing !== mine) return;
-      mine.record = record;
+      if (again && !await refreshOperator()) throw new Error('The state of the Hub is not known.');
+      const hubEpoch = activeHubEpoch();
+      const record = await api(approvalUrl(mine.channel, '/approvals/' + encodeURIComponent(mine.id)));
+      Object.assign(mine, { record, hubEpoch, current: true });
     } catch (err) {
-      if (reviewing !== mine) return;
-      byId('approvalMeta').textContent = '';
-      showInlineError('approvalErr', err.message);
-      return;
+      problem = 'The request could not be read: ' + err.message;
     }
+    mine.busy = false;
+    if (reviewing !== mine) return;
+    if (mine.current) drawApproval(mine);
+    else if (!mine.record) byId('approvalMeta').textContent = '';
+    showInlineError('approvalErr', [mine.refusal, problem].filter(Boolean).join(' · ') || null);
+    drawApprovalButtons();
+  }
+
+  function drawApproval(mine) {
     const r = mine.record, action = r.type === 'ACTION';
     byId('approvalTitle').textContent = action ? r.requesterId + ' wants to use ' + r.tool : r.requesterId + ' asks';
     byId('approvalMeta').textContent = (action ? r.harness + ' in ' + r.cwd + ' · ' : 'Nothing enforces the answer · ')
       + r.state + (r.reason ? ' · The agent says: ' + r.reason : '');
     byId('approvalAction').textContent = visible(action ? readableAction(r.action) : r.action);
     byId('approvalFingerprint').textContent = action ? 'Fingerprint: ' + r.fingerprint : '';
-    drawApprovalButtons();
   }
 
   // Characters that cannot be seen, or that turn the direction of the text, would hide what runs.
@@ -4593,17 +5693,20 @@
     return json;
   }
 
+  const canDecideNow = () => Boolean(reviewing && reviewing.current && reviewing.record.state === 'PENDING'
+    && canDecideApprovals && !reviewing.busy);
+
   function drawApprovalButtons() {
     const r = reviewing && reviewing.record;
-    const ready = Boolean(r && r.state === 'PENDING' && canDecideApprovals && !reviewing.busy);
-    byId('approvalAllowBtn').disabled = byId('approvalDenyBtn').disabled = !ready;
+    byId('approvalAllowBtn').disabled = byId('approvalDenyBtn').disabled = !canDecideNow();
+    byId('approvalReadBtn').hidden = !reviewing || reviewing.current || reviewing.busy;
     byId('approvalAllowBtn').textContent = r && r.type === 'QUESTION' ? 'Allow' : 'Allow once';
     byId('approvalAddLine').hidden = !(r && r.type === 'ACTION');
   }
 
   async function decideApproval(decision) {
     const mine = reviewing;
-    if (!mine || !mine.record || mine.busy) return;
+    if (!canDecideNow()) return;
     mine.busy = true;
     drawApprovalButtons();
     showInlineError('approvalErr', null);
@@ -4613,13 +5716,20 @@
       body.addToCoordinatorList = byId('approvalAdd').checked;
     }
     try {
-      await api(approvalUrl(mine.channel, '/approvals/' + encodeURIComponent(mine.id) + '/resolve'),
-        { method: 'POST', body: JSON.stringify(body) });
+      const fields = { approvalId: mine.id, decision, expectedFingerprint: mine.record.fingerprint || '', reason: body.reason,
+        addToCoordinatorList: body.addToCoordinatorList === true };
+      // Only for this Hub: the next one may not know that the call was allowed already. The plain request has no such field.
+      if (decision === 'ALLOW') fields.hubEpoch = mine.hubEpoch;
+      await mutate('POST', approvalUrl(mine.channel, '/approvals/' + encodeURIComponent(mine.id) + '/resolve'), body,
+        'resolveApproval', { channel: mine.channel, fields });
       if (reviewing === mine) closeApproval();
     } catch (err) {
       mine.busy = false;
+      mine.refusal = err.message;
       if (reviewing === mine) {
         showInlineError('approvalErr', err.message);
+        // The next click has to be about the request as it is now, and for the Hub that is active now.
+        if (err.status === 409) await readApproval(mine, true);
         drawApprovalButtons();
       }
     }
@@ -4740,7 +5850,6 @@
     const empty = list.querySelector('.empty-locks');
     if (empty) empty.remove();
 
-    const spoke = isSpokeMode();
     for (const l of locks) {
       let refs = lockCards.get(l.lockKey);
       if (!refs) {
@@ -4761,7 +5870,7 @@
       }
       const canMutateCh = canMutateActiveChannel();
       refs.forceBtn.disabled = !canMutateCh;
-      refs.forceBtn.title = spoke ? SPOKE_READONLY_TOOLTIP : 'Force-release lock with recorded reason';
+      refs.forceBtn.title = readOnlyReason() || 'Force-release lock with recorded reason';
     }
   }
 
@@ -4815,8 +5924,15 @@
     }
   }
 
+  /** The server's own text, but signed, because it must not add anything to a signed request. */
+  function defaultPlan(channel) {
+    return '# ' + channel + ' — Master Coordination Plan\n\n- **Channel:** `' + channel + '`\n'
+      + '- **Owner Role:** `COORDINATOR` (write authority moves automatically when the coordinator changes)\n\n'
+      + '## Goals & Milestones\n\n_Owned and maintained by the active channel coordinator._\n';
+  }
+
   function openNewChannelModal() {
-    if (isSpokeMode()) return;
+    if (readOnlyReason()) return;
     const dlg = byId('newChannelDialog');
     if (!dlg) return;
     byId('newChNameInput').value = '';
@@ -4837,10 +5953,10 @@
     }
     showInlineError('newChErr', null);
     try {
-      const created = await api('/api/channels', {
-        method: 'POST',
-        body: JSON.stringify({ channel: name, description, initialPlan: initialPlan || undefined })
-      });
+      const signedName = name.toLowerCase();
+      const created = await mutate('POST', '/api/channels', { channel: name, description, initialPlan: initialPlan || undefined },
+        'createChannel', { channel: signedName, fields: { description },
+          payload: { initialPlan: initialPlan.trim() ? initialPlan : defaultPlan(signedName) } });
       byId('newChannelDialog').close();
       await loadChannels();
       await selectChannel(created.name || name.toLowerCase(), false);
@@ -4873,10 +5989,8 @@
     const chName = currentChannel;
     const lockKey = pendingForceReleaseKey;
     try {
-      await api('/api/channels/' + encodeURIComponent(chName) + '/locks/force-release', {
-        method: 'POST',
-        body: JSON.stringify({ lockKey, reason })
-      });
+      await mutate('POST', '/api/channels/' + encodeURIComponent(chName) + '/locks/force-release', { lockKey, reason },
+        'forceReleaseLock', { channel: chName, fields: { lockKey, reason } });
       if (selGen === currentSelectionGen && currentChannel === chName) {
         byId('forceReleaseDialog').close();
         pendingForceReleaseKey = null;
@@ -4895,10 +6009,9 @@
     const selGen = currentSelectionGen;
     const chName = currentChannel;
     try {
-      await api('/api/channels/' + encodeURIComponent(chName) + '/coordinator', {
-        method: 'POST',
-        body: JSON.stringify({ agentId, reason: 'Assigned by operator via web console' })
-      });
+      const change = { agentId, reason: 'Assigned by operator via web console' };
+      await mutate('POST', '/api/channels/' + encodeURIComponent(chName) + '/coordinator', change, 'setCoordinator',
+        { channel: chName, fields: change });
       if (selGen === currentSelectionGen && currentChannel === chName) {
         if (byId('coordHeaderPill')) byId('coordHeaderPill').textContent = 'Coordinator: ' + agentId;
         triggerImmediateRosterRefresh();
@@ -4922,10 +6035,9 @@
     button.disabled = true;
     clearRemovalError();
     try {
-      const ev = await api('/api/channels/' + encodeURIComponent(channel) + '/members/' + encodeURIComponent(agentId) + '/remove', {
-        method: 'POST',
-        body: JSON.stringify({ reason: 'Removed by operator via web console', expectedAgentGuid: guid })
-      });
+      const removal = { reason: 'Removed by operator via web console', expectedAgentGuid: guid };
+      const ev = await mutate('POST', '/api/channels/' + encodeURIComponent(channel) + '/members/' + encodeURIComponent(agentId) + '/remove',
+        removal, 'removeMember', { channel, fields: { agentId, ...removal } });
       if (selGen === currentSelectionGen && currentChannel === channel) {
         // A POST response can overtake earlier events for other agents. Only SSE advances its cursor.
         if (memberCards.get(agentId) === refs && refs.guid === guid && ev.type === 'MEMBER_LEFT'
@@ -4952,10 +6064,9 @@
     const selGen = currentSelectionGen;
     const chName = currentChannel;
     try {
-      await api('/api/channels/' + encodeURIComponent(chName) + '/members/' + encodeURIComponent(agentId) + '/reset-session', {
-        method: 'POST',
-        body: JSON.stringify({ reason: 'Reset by operator via web console' })
-      });
+      const reset = { reason: 'Reset by operator via web console' };
+      await mutate('POST', '/api/channels/' + encodeURIComponent(chName) + '/members/' + encodeURIComponent(agentId) + '/reset-session',
+        reset, 'resetSession', { channel: chName, fields: { agentId, ...reset } });
       if (selGen === currentSelectionGen && currentChannel === chName) {
         retireMemberSession(agentId, false);
         triggerImmediateRosterRefresh();
@@ -4986,14 +6097,9 @@
     mainSendInFlight = true;
     updateMutationControlsForMode();
     try {
-      const ev = await api('/api/channels/' + encodeURIComponent(chName) + '/messages', {
-        method: 'POST',
-        body: JSON.stringify({
-          kind: kindVal,
-          subject: rawSubj,
-          body
-        })
-      });
+      const ev = await mutate('POST', '/api/channels/' + encodeURIComponent(chName) + '/messages',
+        { kind: kindVal, subject: rawSubj, body }, 'postMessage', { channel: chName, payload: { body },
+          fields: { kind: kindVal, subject: rawSubj.trim(), replyToSeq: 0, broadcast: false, mentions: [] } });
       if (swGen === channelSwitchGen && currentChannel === chName) {
         const unchangedDraft = draftGen === mainDraftGen
           && (!bodyEl || bodyEl.value === rawBody)
@@ -5076,7 +6182,9 @@ const taskRows = () => work.data?.tasks || [];
 const findTask = id => taskRows().find(t=>t.taskId===id);
 const attention = t => Boolean(t.flags?.length || t.status==='FAILED' || t.status==='PROPOSED'
     || t.result?.verdict==='CHANGES_REQUESTED' || t.blockedBy==='AGENT');
-const taskWrite = () => !!(canMutateActiveChannel() && work.data && !work.data.readOnly && !work.data.spoke
+// A Spoke's own copy is read-only, but a signed change goes to the Hub.
+const taskReplica = d => d.spoke ? !canSign() : d.readOnly;
+const taskWrite = () => !!(canMutateActiveChannel() && work.data && !taskReplica(work.data)
     && !work.data.legacyHub && work.data.tasksState==='ESTABLISHED' && !work.error);
 const taskMember = id => (work.data?.members || []).find(m=>m.agentId===id);
 const taskApi = () => '/api/channels/'+encodeURIComponent(currentChannel)+'/tasks';
@@ -5344,10 +6452,12 @@ function taskModeBanners() {
     const d=work.data;
     if(work.error)taskBanner(work.error+' · ', 'task-warn').appendChild(taskButton('Retry',()=>refreshTasks()));
     if(!d)return;
-    if(isSpokeMode()||d.spoke){
-        const note=taskBanner('Read-only replica. ');
+    if(operatorLocked()?!canSign():isSpokeMode()||d.spoke){
+        const note=taskBanner(operatorLocked()?readOnlyReason():'Read-only replica. ');
         const url=d.hubUrl || clusterStatus?.activeHubUrl;
-        if(isLoopbackHttpUrl(url)){
+        if(operatorLocked()){
+            // The reason above says what to do.
+        }else if(isLoopbackHttpUrl(url)){
             const a=makeEl('a',null,"Open the active Hub's console to change tasks");
             a.href=new URL(url).origin+'/';
             note.appendChild(a);
@@ -5754,7 +6864,7 @@ function taskSaveState() {
     const check=!byId('taskAckLine').hidden && !byId('taskAck').checked;
     const button=byId('taskSave');
     d.disabled=!!(work.saving||d.pending||d.invalid||d.blocked||check||
-        (d.op==='USE_HUB_TASKS' ? !canMutateActiveChannel()||work.data?.spoke : !taskWrite()));
+        (d.op==='USE_HUB_TASKS' ? !canMutateActiveChannel()||(work.data?.spoke&&!canSign()) : !taskWrite()));
     // Disabling a focused button blurs it in Edge. Guard the handler during background checks.
     button.disabled=d.disabled && document.activeElement!==button;
     button.setAttribute('aria-disabled',String(d.disabled));
@@ -5778,7 +6888,7 @@ function queuePreview(delay) {
                 refreshTasks();
                 return;
             }
-            d.blocked=Boolean(preview.contradiction || (preview.missingPin && d.op==='TRANSFER') || preview.readOnly);
+            d.blocked=Boolean(preview.contradiction || (preview.missingPin && d.op==='TRANSFER') || taskReplica(preview));
             byId('taskPreview').textContent=taskMatches(preview);
         }catch(e){if(current()){byId('taskPreview').textContent=e.message;d.blocked=true;}}
         finally {if(current()){d.pending=false;taskSaveState();}}
@@ -5911,6 +7021,20 @@ function saveTaskDialog() {
 function taskRequestId() {
     return globalThis.crypto?.randomUUID?.() || 'console-'+Date.now()+'-'+Math.random().toString(36).slice(2);
 }
+// The same change as claims. They name every field, so an unchanged one needs a value of its own.
+function signedTask(path,a) {
+    const {taskHistoryId,expectedRevision}=a, taskId=path.split('/')[1];
+    const channel=currentChannel, reason=a.reason||'';
+    const payload=a.description===undefined?undefined:{description:a.description};
+    if(!path)return ['task.create',{channel,payload,fields:{name:a.name,kind:a.kind,subject:a.subject||{},assignee:a.assignee||'',
+        requirements:a.requirements||{},dependsOn:a.dependsOn||[],sourceEventSeq:0,taskHistoryId}}];
+    if(path==='/use-hub')return ['task.useHub',{channel,fields:{taskHistoryId,expectedRevision,selected:work.selected}}];
+    if(path==='/reorder')return ['task.reorder',{channel,fields:{taskHistoryId,assignee:a.assignee,seen:a.seen,wanted:a.wanted}}];
+    const task={taskId,expectedRevision,taskHistoryId,assignee:a.assignee??null,requirements:a.requirements??null,reason};
+    if(path.endsWith('/transfer'))return ['task.transfer',{channel,fields:{...task,assignee:a.assignee||'',position:a.position}}];
+    return ['task.update',{channel,payload,fields:{...task,operation:a.action,name:a.name||'',...payload?{}:{descriptionSha256:''},
+        kind:a.kind||'',subject:a.subject||{},dependsOn:a.dependsOn??null,sourceEventSeq:0,selected:work.selected}}];
+}
 async function commitTasks(path,a,d=null) {
     if(work.saving||(!taskWrite()&&d?.op!=='USE_HUB_TASKS'))return;
     const generation=work.generation, ticket=++work.seq;
@@ -5920,11 +7044,13 @@ async function commitTasks(path,a,d=null) {
     byId('taskFeedback').textContent='';
     const valid=()=>ticket===work.seq && generation===work.generation && (!d||work.draft===d);
     try{
-        const result=await api(taskApi()+path,{method:'POST',body:JSON.stringify({...a,selected:work.selected,requestId:a.requestId||taskRequestId()})});
+        const [action,options]=signedTask(path,a);
+        const result=await mutate('POST',taskApi()+path,{...a,selected:work.selected,requestId:a.requestId||taskRequestId()},action,options);
         if(!valid())return;
         work.saving=false;
         if(d)closeTaskDialog();
-        if(result.replayed||!acceptTasks(result))work.queued=true;
+        // Not every signed request can name the task whose details the answer should have.
+        if(result.replayed||!acceptTasks(result)||operatorLocked())work.queued=true;
     }catch(err){
         if(!valid())return;
         if(err.status===409){
@@ -5934,6 +7060,7 @@ async function commitTasks(path,a,d=null) {
             if(d){
                 if(oldHistory===d.history)syncTaskDialog(true);
                 if(!applied){d.invalid=true;byId('taskConflict').textContent=err.message;}
+                else if(!byId('taskConflict').textContent)byId('taskConflict').textContent=err.payload?.reason||err.message;
             }else byId('taskFeedback').textContent=err.payload?.reason||err.message;
         }else byId(d?'taskConflict':'taskFeedback').textContent=err.message;
         if(d && work.draft===d)byId('taskConflict').focus();
@@ -6048,41 +7175,40 @@ function bindTasks(){
 
   function updateMutationControlsForMode() {
     if(work.bound){taskSaveState();drawTasks();}
-    const spoke = isSpokeMode();
+    const locked = readOnlyReason();
     const canMutateCh = canMutateActiveChannel();
     const newChBtn = byId('newChannelBtn');
     if (newChBtn) {
-      newChBtn.disabled = spoke;
-      newChBtn.title = spoke ? SPOKE_READONLY_TOOLTIP : '';
+      newChBtn.disabled = Boolean(locked);
+      newChBtn.title = locked;
     }
     const assignBtn = byId('assignCoordBtn');
     if (assignBtn) {
       assignBtn.disabled = !canMutateCh;
-      assignBtn.title = spoke ? SPOKE_READONLY_TOOLTIP : '';
+      assignBtn.title = locked;
     }
     const mainSend = byId('sendMsgBtn');
     if (mainSend) {
       mainSend.disabled = !canMutateCh || mainSendInFlight;
-      mainSend.title = spoke ? SPOKE_READONLY_TOOLTIP : '';
+      mainSend.title = locked;
     }
     const threadSend = byId('sendThreadMsgBtn');
     if (threadSend) {
       threadSend.disabled = !canMutateCh || threadSendInFlight;
-      threadSend.title = spoke ? SPOKE_READONLY_TOOLTIP : '';
+      threadSend.title = locked;
     }
     for (const id of ['msgBody', 'msgSubject', 'msgKind', 'threadMsgBody', 'threadBroadcastChk', 'preassignInput']) {
       const el = byId(id);
       if (el) {
         el.disabled = !canMutateCh;
-        if (spoke) el.title = SPOKE_READONLY_TOOLTIP;
-        else el.title = '';
+        el.title = locked;
       }
     }
     reconcileMemberCardsDom();
     renderReservedMembers();
     for (const refs of lockCards.values()) {
       refs.forceBtn.disabled = !canMutateCh;
-      refs.forceBtn.title = spoke ? SPOKE_READONLY_TOOLTIP : 'Force-release lock with recorded reason';
+      refs.forceBtn.title = readOnlyReason() || 'Force-release lock with recorded reason';
     }
     updateDraftControls();
   }
@@ -6112,6 +7238,7 @@ function bindTasks(){
     byId('policySaveBtn')?.addEventListener('click', () => savePolicy(byId('policyMode').value, []));
     byId('approvalCloseBtn')?.addEventListener('click', closeApproval);
     byId('approvalDialog')?.addEventListener('close', () => { reviewing = null; });
+    byId('approvalReadBtn')?.addEventListener('click', () => { if (reviewing && !reviewing.busy) readApproval(reviewing, true); });
     byId('approvalDenyBtn')?.addEventListener('click', () => decideApproval('DENY'));
     byId('approvalAllowBtn')?.addEventListener('click', () => decideApproval('ALLOW'));
 
@@ -6232,6 +7359,8 @@ function bindTasks(){
   function boot() {
     bindUiEvents();
     bindTasks();
+    bindOperator();
+    watchOperator();
     if(window.matchMedia?.('(max-width: 720px)').matches){
         drawerCollapsed=true;
         byId('gridBody').classList.add('drawer-collapsed','sidebar-hidden');
@@ -6270,6 +7399,10 @@ function bindTasks(){
         tasks:{work,activateDrawerTab,bindTasks,taskMode,refreshTasks,acceptTasks,showTask,drawTasks,moveTask,openTaskDialog,closeTaskDialog,
             syncTaskDialog,taskSaveState,saveTaskDialog,queuePreview,commitTasks,taskWatching,taskMatches,taskFlags,
             taskDocument,taskRef,taskRow,taskFiltered,queueMatches,isTaskEvent,prominentTask},
+      operator: { op, refreshOperator, bindOperator, mutate, canSign, readOnlyReason, operatorMark, renderMessageCard, openOperatorDialog,
+        openPasskeyDialog, passkeyStep, passkeyFlow: () => passkeyFlow, decideBrowser, revokeDevice, saveOperatorName, startPhonePairing,
+        savePolicy, submitNewChannelModal, removeOfflineAgent, releaseReservedMember, forgetMachine, retryCarryOver, refreshReservedMembers,
+        notify, notifyAbout, startNotifications, catchUpNotifications, saveNotifySettings, clearUnread, drawPageTitle, defaultPlan },
       renderMarkdown,
       renderCachedEventMarkdown,
       renderActiveDocPreview,
