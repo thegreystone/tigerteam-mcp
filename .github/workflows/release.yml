@@ -4,9 +4,11 @@ on:
   push:
     tags:
       - 'v*'
+  # A trial run: builds, signs, notarizes and tests the version in pom.xml, but releases nothing.
+  workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   MAVEN_OPTS: >-
@@ -48,6 +50,7 @@ jobs:
             ${{ runner.os }}-maven-
 
       - name: Set version from tag
+        if: github.event_name == 'push'
         run: mvn -B -ntp versions:set -DnewVersion="${GITHUB_REF_NAME#v}" -DgenerateBackupPoms=false
 
       - name: Build uber-jar
@@ -113,14 +116,16 @@ jobs:
             ${{ runner.os }}-${{ runner.arch }}-maven-
             ${{ runner.os }}-maven-
 
-      - name: Set version from tag (Unix)
-        if: runner.os != 'Windows'
-        run: mvn -B -ntp versions:set -DnewVersion="${GITHUB_REF_NAME#v}" -DgenerateBackupPoms=false
-
-      - name: Set version from tag (Windows)
-        if: runner.os == 'Windows'
+      - name: Set version
         shell: bash
-        run: mvn -B -ntp versions:set -DnewVersion="${GITHUB_REF_NAME#v}" -DgenerateBackupPoms=false
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+            mvn -B -ntp versions:set -DnewVersion="$VERSION" -DgenerateBackupPoms=false
+          else
+            VERSION="$(mvn -B -ntp help:evaluate -Dexpression=project.version -q -DforceStdout)"
+          fi
+          echo "RELEASE_VERSION=$VERSION" >> "$GITHUB_ENV"
 
       - name: Build native image
         run: mvn -B -ntp package -Dnative -DskipTests
@@ -154,7 +159,7 @@ jobs:
         env:
           MACOS_SIGNING_IDENTITY: ${{ secrets.MACOS_SIGNING_IDENTITY }}
         run: |
-          VERSION="${GITHUB_REF_NAME#v}"
+          VERSION="$RELEASE_VERSION"
           codesign --force --timestamp --options runtime \
             --entitlements scripts/macos-entitlements.plist \
             --sign "$MACOS_SIGNING_IDENTITY" \
@@ -164,20 +169,20 @@ jobs:
       - name: Sanity test native binary (Unix)
         if: runner.os != 'Windows'
         run: |
-          VERSION="${GITHUB_REF_NAME#v}"
+          VERSION="$RELEASE_VERSION"
           mvn -B -ntp test-compile failsafe:integration-test failsafe:verify -Dit.test=NativeImageSanityIT -Dnative.image.path=target/tigerteam-mcp-server-${VERSION}-runner
 
       - name: Sanity test native binary (Windows)
         if: runner.os == 'Windows'
         shell: bash
         run: |
-          VERSION="${GITHUB_REF_NAME#v}"
+          VERSION="$RELEASE_VERSION"
           mvn -B -ntp test-compile failsafe:integration-test failsafe:verify -Dit.test=NativeImageSanityIT -Dnative.image.path=target/tigerteam-mcp-server-${VERSION}-runner.exe
 
       - name: Rename binary (Unix)
         if: runner.os != 'Windows'
         run: |
-          VERSION="${GITHUB_REF_NAME#v}"
+          VERSION="$RELEASE_VERSION"
           mv target/tigerteam-mcp-server-${VERSION}-runner \
              target/tigerteam-mcp-server-${VERSION}-${{ matrix.suffix }}
 
@@ -185,7 +190,7 @@ jobs:
         if: runner.os == 'Windows'
         shell: bash
         run: |
-          VERSION="${GITHUB_REF_NAME#v}"
+          VERSION="$RELEASE_VERSION"
           mv target/tigerteam-mcp-server-${VERSION}-runner.exe \
              target/tigerteam-mcp-server-${VERSION}-${{ matrix.suffix }}.exe
 
@@ -196,7 +201,7 @@ jobs:
           NOTARIZATION_PASSWORD: ${{ secrets.NOTARIZATION_PASSWORD }}
           NOTARIZATION_TEAM_ID: ${{ secrets.NOTARIZATION_TEAM_ID }}
         run: |
-          VERSION="${GITHUB_REF_NAME#v}"
+          VERSION="$RELEASE_VERSION"
           BINARY="target/tigerteam-mcp-server-${VERSION}-${{ matrix.suffix }}"
           ZIP="$RUNNER_TEMP/notarize.zip"
           ditto -c -k "$BINARY" "$ZIP"
@@ -215,7 +220,7 @@ jobs:
         if: matrix.mcpb_platform != ''
         shell: bash
         run: |
-          VERSION="${GITHUB_REF_NAME#v}"
+          VERSION="$RELEASE_VERSION"
           bash mcpb/pack.sh "$VERSION" "${{ matrix.suffix }}" "${{ matrix.mcpb_platform }}" \
             "target/tigerteam-mcp-server-${VERSION}-${{ matrix.suffix }}${{ matrix.exe }}" \
             "target/tigerteam-mcp-server-${VERSION}-${{ matrix.suffix }}.mcpb"
@@ -231,8 +236,11 @@ jobs:
 
   # ── Create GitHub release with all artifacts ─────────────────────────
   release:
+    if: github.event_name == 'push'
     needs: [ uber-jar, native ]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v7
 

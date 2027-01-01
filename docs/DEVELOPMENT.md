@@ -60,6 +60,8 @@ Pushing a `v<version>` tag triggers [`.github/workflows/release.yml`](../.github
 | `NOTARIZATION_PASSWORD` | App-specific password for that Apple ID |
 | `NOTARIZATION_TEAM_ID` | 10-character Apple Team ID |
 
+To test a release without a tag, start the same workflow by hand: `gh workflow run release.yml --ref main`. It builds the version in `pom.xml`, signs and notarizes the macOS binary with these secrets, runs `NativeImageSanityIT` on every platform, and attaches the files to the workflow run. It creates no GitHub Release.
+
 ## Signing the Windows Binary (Certum SimplySign)
 
 Windows code signing uses a Certum certificate through **SimplySign Desktop**, which requires interactive mobile OTP approval and therefore runs locally after the GitHub Release is published (or locally against a local native build):
