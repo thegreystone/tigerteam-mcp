@@ -423,8 +423,8 @@ class OperatorKeyReplicationTest {
 
 	@Test
 	void theSupportLevelAnnouncesPairedKeysAndOlderCandidatesAreNotTrusted() {
-		assertEquals(6, ClusterMerge.SUPPORT);
-		assertEquals(ClusterMerge.PAIRED_OPERATOR_KEYS, ClusterMerge.SUPPORT);
+		assertEquals(6, ClusterMerge.PAIRED_OPERATOR_KEYS);
+		assertTrue(TigerTeamClusterService.checksOperatorRequests(ClusterMerge.SUPPORT));
 		// #3688 #1: 0.7.0 announces 5, and a store before rounds announces nothing.
 		assertTrue(TigerTeamClusterService.checksOperatorRequests(6));
 		assertTrue(!TigerTeamClusterService.checksOperatorRequests(5));

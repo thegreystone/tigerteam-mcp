@@ -65,6 +65,9 @@ abstract class ClusterTestNodes {
 	/** Runs before each request that gets through, with "from>to/path". */
 	volatile java.util.function.Consumer<String> sending = request -> {
 	};
+	/** Runs for each request that does not get through. */
+	volatile java.util.function.Consumer<String> failing = request -> {
+	};
 	/** The reconnect token of "writer", the coordinator. */
 	String token;
 	/** No node works alone unless a test asks for it. */
@@ -111,10 +114,15 @@ abstract class ClusterTestNodes {
 		final AtomicReference<Runnable> loseReply = new AtomicReference<>();
 		/** Null acts like a version before this one. */
 		Integer support = ClusterMerge.SUPPORT;
+		/** Whether its stream offers votes, see {@link ReverseVotes}. */
+		boolean reverseVotes = true;
 		TigerTeamConfig config;
 		TigerTeamStore store;
 		TigerTeamEventHub events;
 		TigerTeamClusterService cluster;
+		/** Runs once when a vote for a round reads the highest epoch on its own. */
+		final AtomicReference<Runnable> readingEpoch = new AtomicReference<>();
+		private final Set<io.vertx.core.http.HttpServerResponse> streams = ConcurrentHashMap.newKeySet();
 		private final AtomicReference<Map.Entry<String, Runnable>> inside = new AtomicReference<>();
 		/** The last heartbeat of each store that arrived here. */
 		final Map<String, TigerTeamModel.NodeHeartbeatRequest> beats = new java.util.concurrent.ConcurrentHashMap<>();
@@ -141,7 +149,7 @@ abstract class ClusterTestNodes {
 		}
 
 		void open() {
-			config = config(dir);
+			config = configFor(id, dir);
 			store = new TigerTeamStore() {
 				@Override
 				public String storageInstanceId() {
@@ -153,6 +161,17 @@ abstract class ClusterTestNodes {
 				public PersistedReplicaState readPersistedReplicaState() {
 					used();
 					return super.readPersistedReplicaState();
+				}
+
+				@Override
+				public long currentPersistedEpoch() {
+					var next = readingEpoch.get();
+					if (next != null
+							&& StackWalker.getInstance()
+									.walk(calls -> calls.anyMatch(call -> call.getMethodName().equals("mergeVote")))
+							&& readingEpoch.compareAndSet(next, null))
+						next.run();
+					return super.currentPersistedEpoch();
 				}
 
 				@Override
@@ -210,7 +229,12 @@ abstract class ClusterTestNodes {
 			cluster.workerInstructions = "";
 			cluster.setLinkForTest(this::linked);
 			cluster.setReconcileSupportForTest(support);
+			cluster.setReverseVotesForTest(reverseVotes);
 			var fresh = Router.router(vertx);
+			fresh.get("/api/cluster/stream").order(-1).handler(ctx -> {
+				streams.add(ctx.response());
+				ctx.next();
+			});
 			fresh.post("/api/cluster/rpc").order(-1).handler(ctx -> {
 				ctx.addHeadersEndHandler(done -> {
 					var lost = loseReply.getAndSet(null);
@@ -229,12 +253,21 @@ abstract class ClusterTestNodes {
 			cluster.onHttpServerStart(null);
 		}
 
+		/** The Spokes open new ones. */
+		void closeStreams() {
+			for (var stream : streams)
+				if (streams.remove(stream) && !stream.closed())
+					stream.end();
+		}
+
 		boolean linked(String target) {
 			for (Node to : nodes) {
 				if (target.startsWith(to.url + "/")) {
 					String link = id + ">" + to.id, request = link + target.substring(to.url.length());
-					if (cut.contains(link) || cut.contains(request.replaceFirst("\\?.*", "")))
+					if (cut.contains(link) || cut.contains(request.replaceFirst("\\?.*", ""))) {
+						failing.accept(request);
 						return false;
+					}
 					sending.accept(request);
 					return true;
 				}
@@ -317,6 +350,11 @@ abstract class ClusterTestNodes {
 				return (int) files.filter(p -> p.toString().endsWith(".db")).count();
 			}
 		}
+	}
+
+	/** The settings of one node, for tests that need others. */
+	TigerTeamConfig configFor(int id, Path dir) {
+		return config(dir);
 	}
 
 	/** The operator token of the nodes that open from now on. */

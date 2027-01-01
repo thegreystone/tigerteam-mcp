@@ -14,7 +14,7 @@
 | `TIGERTEAM_HOST` | `-Dquarkus.http.host` / `--host=...` | `127.0.0.1` | Bind address for the local HTTP server (`/mcp`, Operator Web Console `/`, and loopback cluster routes). |
 | `TIGERTEAM_PORT` | `-Dquarkus.http.port` / `--port=...` | `8089` *(auto `0` if busy)* | Local HTTP port for Streamable HTTP MCP (`/mcp`) and the localhost Operator Web Console (`/`). |
 | `TIGERTEAM_AUTH_TOKEN` | `-Dtigerteam.auth-token` / `--auth-token=...` | *(unset — local only)* | Shared cluster secret. Setting this automatically enables mDNS discovery and starts a dedicated **TLS 1.3 (`https://`)** LAN cluster listener, authenticated via mutual certificate-bound HMAC-SHA256. It listens on loopback, RFC 1918, Tailscale and IPv6 unique local addresses, never on a public one; see `TIGERTEAM_LAN_BIND`. |
-| `TIGERTEAM_LAN_PORT` | `-Dtigerteam.lan-port` / `--lan-port=...` | *unset* | The TLS listener tries TCP `18089` and falls back to an ephemeral port on conflict. Explicit `0` stays on an ephemeral port. A fixed port must be available or startup fails. Before a multi-store election, only an unset-port fallback listener tries to take over `18089` and keeps the old address available for two lease periods. |
+| `TIGERTEAM_LAN_PORT` | `-Dtigerteam.lan-port` / `--lan-port=...` | *unset* | The TLS listener uses TCP `18089`. All processes of one data directory share this port: one has it, and the others take over when it ends. Only if an older version, another store or another program has the port, the listener uses a random one and moves to `18089` once that is free. The old address then works for two more lease periods. `notice` in `getClusterStatus` says if another program has the port. A port that is set here works the same way, except that startup fails if anything other than a current process of the same data directory has it. Explicit `0` always uses a random port. See [Firewalls](#d-firewalls). |
 | `TIGERTEAM_LAN_ADVERTISE_HOST` | `-Dtigerteam.lan-advertise-host` | *(auto RFC 1918 / link-local)* | Optional explicit host or IPv4 address advertised in `localLanTlsUrl` and `cluster_voters` (e.g. a Tailscale `100.64.x.y` or overlay IP when a machine has no RFC 1918 / link-local LAN interface). Without it, a wired interface comes before Wi-Fi, and the address follows interfaces that come and go within about five seconds. |
 | `TIGERTEAM_LAN_BIND` | `-Dtigerteam.lan-bind` | *(unset — LAN and Tailscale only)* | Addresses for the TLS listener, as IP literals separated by commas, or `0.0.0.0`, `::` or `*` for every address. All three serve IPv6 as well as IPv4 where IPv6 is on, because Java binds an IPv6 socket for them; `::` and `*` fall back to `0.0.0.0` where it is off. To keep the listener off an address, list the addresses instead. Unset binds `127.0.0.1` first (it decides whether this process owns the port), then each local address in `10/8`, `172.16/12`, `192.168/16`, `100.64/10` (Tailscale), `fc00::/7` and `::1`, each on its own socket. Public and link-local addresses are left out. A `TIGERTEAM_LAN_ADVERTISE_HOST` that is an address of this machine is bound too, with a warning if it is public. Addresses that appear later are bound within about five seconds. Even with `0.0.0.0`, `/api/operator/*` answers only private, Tailscale, link-local and named addresses. |
 | `TIGERTEAM_OPERATOR_TLS` | `-Dtigerteam.operator-tls` | `auto` | The TLS listener for phones when `TIGERTEAM_AUTH_TOKEN` is unset. `auto` starts it once an operator has enrolled (from 0.8.0 with TT-12c; until then it stays off), `on` always, `off` never. Without a token it serves only `/api/operator/*`, on `TIGERTEAM_LAN_PORT` or `18089`, and never moves to another port: while the port is busy, it waits. |
@@ -71,6 +71,41 @@ Set an identical `TIGERTEAM_AUTH_TOKEN=<strong-random-secret>` in the MCP server
 ### C. Cross-Subnet / Tailscale / Firewall-Friendly Fixed Port
 When multicast UDP is not routed across subnets (e.g. Tailscale or a cloud VM), pick an initial Hub machine with `TIGERTEAM_AUTH_TOKEN=<secret>`, `TIGERTEAM_LAN_PORT=8443`, and `TIGERTEAM_LAN_ADVERTISE_HOST=<this-node-tailscale-ip>`, and set `TIGERTEAM_AUTH_TOKEN=<secret>`, `TIGERTEAM_HUB_URL=https://<hub-tailscale-ip>:8443`, and `TIGERTEAM_LAN_ADVERTISE_HOST=<this-node-tailscale-ip>` on remote machines so quorum voting and automatic failover reach peers over their overlay IPs.
 
+### D. Firewalls
+
+Only machines in a cluster (`TIGERTEAM_AUTH_TOKEN`) need this. A single machine needs no open port.
+
+- **Open TCP `18089` for incoming connections** on at least two machines, better on all of them. Allow the whole local
+  network or Tailscale range, not only the address of the current Hub. Otherwise the next Hub is blocked.
+- **UDP `5353`** is only for finding each other (mDNS). Where it is blocked, set `TIGERTEAM_HUB_URL`.
+- **No other port** is needed once all processes on a machine run `0.8.0` or later, unless another program uses `18089`.
+  `notice` says so in that case. If you set `TIGERTEAM_LAN_PORT`, open that port instead.
+
+With UFW on Linux, use your own network instead of `192.168.1.0/24`:
+
+```
+sudo ufw allow from 192.168.1.0/24 to any port 18089 proto tcp
+```
+
+**What a machine without an open port can do:**
+
+| | |
+|---|---|
+| Follow a Hub, read, write and work on tasks | Yes |
+| Count for the majority of a running Hub | Yes |
+| Vote when two Hubs join | Yes, if its Hub has a majority and both run `0.8.0` or later |
+| Vote when there is no Hub | No, the candidate has to connect to it |
+| Become Hub for other machines | No |
+
+So if the Hub stops, a majority of the voters has to be able to connect to each other. With three machines, two open ones
+are enough as long as both are running.
+
+**Is it open?** `voters` in `getClusterStatus` shows `inboundFromHub` for each machine: `OPEN`, `BLOCKED` or `UNKNOWN`.
+`notice` names blocked machines about a minute after the Hub starts or the machine joins. This is the view of the current
+Hub only, so it can look different after a change of the Hub. Two other machines that cannot reach each other stay
+unnoticed. A failed connection does not have to be the firewall: a wrong address, the route or a VPN can be the reason
+too.
+
 ## 3. Replication diagnostics
 
 Spokes sharing the Hub's database read it directly. For each remote data directory, one Spoke
@@ -119,8 +154,8 @@ a quiet period the checkpoint worker also tries to truncate an oversized log. Le
 and `-shm` files in place. Replicas update Markdown mirrors after committing a snapshot and check
 existing files for changes on subsequent imports.
 
-`notice` in `getClusterStatus` and in the Console says why this machine works alone or why it does not, and why two
-Hubs that see each other have not joined yet. `historyCopies` lists the saved histories on this machine, the newest
+`notice` in `getClusterStatus` and in the Console says why this machine works alone or why it does not, why two
+Hubs that see each other have not joined yet, and which voters the Hub cannot connect to ([Firewalls](#d-firewalls)). `historyCopies` lists the saved histories on this machine, the newest
 first. `carryOver` says whether their messages, documents and tasks have reached the history that continues: `WAITING`,
 `RUNNING`, `TASKS_WAITING`, `DONE`, or `FAILED` with `carryOverReason`. With `TASKS_WAITING`, everything else is there,
 and the tasks follow once the Hub can change tasks (`tasksState: ESTABLISHED`) and runs a version that takes them. The

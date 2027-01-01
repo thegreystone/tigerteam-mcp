@@ -29,6 +29,7 @@
 package se.hirt.mcp.tigerteam;
 
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -74,14 +75,17 @@ final class ClusterMerge {
 	 * takes over the messages and documents of a history that gave way, see {@link CarryOver}. 4:
 	 * and its tasks, see {@link CarriedTasks}. 5: it reports its machine key and operator addresses
 	 * in heartbeats, see {@link MachineIdentityKey}. 6: it replicates the operator's paired keys
-	 * and checks signed operator requests, see {@link OperatorKeys}. Any value is enough for a
-	 * round.
+	 * and checks signed operator requests, see {@link OperatorKeys}. 7: all processes of the store
+	 * share one LAN port, see {@link LanPort}, and a voter that its Hub cannot call votes over its
+	 * stream, see {@link ReverseVotes}. Any value is enough for a round.
 	 */
-	static final int SUPPORT = ClusterMerge.PAIRED_OPERATOR_KEYS;
+	static final int SUPPORT = ClusterMerge.SINGLE_PORT;
 	/** See {@link #SUPPORT}. */
 	static final int OPERATOR_KEYS = 5;
 	/** See {@link #SUPPORT}. */
 	static final int PAIRED_OPERATOR_KEYS = 6;
+	/** See {@link #SUPPORT}. */
+	static final int SINGLE_PORT = 7;
 	static final String PATH = "/api/cluster/reconcile";
 	static final String EXCHANGE = "EXCHANGE", PREPARE = "PREPARE", YIELD = "YIELD", GRANT = "GRANT", HINT = "HINT";
 	/**
@@ -91,6 +95,11 @@ final class ClusterMerge {
 	static final String LOOK = "LOOK";
 	/** What a store holds, for one that cannot reach it. With NEEDED, it also asks for a Hub. */
 	static final String CONTACT = "CONTACT", NEEDED = "NEEDED";
+	/**
+	 * A process without a LAN listener asks the one on its machine that has the port for a Hub,
+	 * because only that one can become Hub. The only step that a store accepts from itself.
+	 */
+	static final String LOCAL_NEEDED = "LOCAL_NEEDED";
 	/** A Spoke saved changes of its own and asks its Hub to tell the channels. */
 	static final String SAVED = "SAVED";
 	/** A voter that follows a Hub outside the round. It belongs to neither side. */
@@ -100,6 +109,14 @@ final class ClusterMerge {
 			UNREADABLE = "the database cannot be read at the moment", TOO_LONG = "the vote took too long",
 			OTHER_VOTERS = "the voters changed during the vote";
 	private static final long ROUND_NANOS = TimeUnit.SECONDS.toNanos(5);
+	/**
+	 * One budget for the whole round: how many milliseconds before its end each step has to be
+	 * over, so that the later ones still have time. No step starts with less than
+	 * {@link #LEAST_MS}.
+	 */
+	private static final long PREPARE_ENDS_MS = 2400, VOTES_END_MS = 1900, LOOK_ENDS_MS = 500, LEAST_MS = 300;
+	/** For one try to reach a store that has to confirm something. */
+	private static final long TRY_MS = 700;
 	private static final long PROOF_NANOS = TimeUnit.MILLISECONDS.toNanos(6500);
 	private static final long FIRST_PAUSE_MS = 2000, LONGEST_PAUSE_MS = 60000;
 	/** An advert is not signed. So it can only raise the epoch a little, and not often. */
@@ -123,6 +140,25 @@ final class ClusterMerge {
 	record Near(ClusterVoter voter, HubHealth health) {
 	}
 
+	/**
+	 * The stores that answer now.
+	 *
+	 * @param reverse
+	 *            the voters that this Hub cannot call, but that answer over their stream. They are
+	 *            kept apart, because the other side could not call them either
+	 * @param floor
+	 *            the highest epoch in any answer, also in one over a stream that is not used
+	 */
+	private record Look(List<Near> near, Map<String, Near> reverse, long floor) {
+		private Look(List<Near> near, Map<String, Near> reverse) {
+			this(near, reverse, Math.max(highest(near), highest(reverse.values())));
+		}
+
+		private static long highest(Collection<Near> stores) {
+			return stores.stream().mapToLong(store -> ClusterMerge.floor(store.health())).max().orElse(0);
+		}
+	}
+
 	private record Pause(long untilNanos, long nextMs) {
 	}
 
@@ -133,20 +169,32 @@ final class ClusterMerge {
 		/** Where the other side answers. Null if only the other side can call. */
 		private final String otherUrl;
 		private final List<Near> near;
+		private final Map<String, Near> reverse;
+		/**
+		 * The voters when the round began. Every check and the start of the epoch use this copy.
+		 */
+		private final TigerTeamStore.Electorate electorate;
 		// An older version cannot agree, so its vote does not count.
 		private final boolean older;
 		private final long since = System.nanoTime();
 		// The leader may take longer than the others wait. Its own checks end the round then.
 		private volatile boolean voting;
 
-		private Leading(MergePermission round, HistorySide mine, HistorySide other, String otherUrl, List<Near> near,
-				boolean older) {
+		private Leading(MergePermission round, HistorySide mine, HistorySide other, String otherUrl, Look look,
+				TigerTeamStore.Electorate electorate, boolean older) {
+			this.electorate = electorate;
 			this.older = older;
 			this.otherUrl = otherUrl;
 			this.round = round;
 			this.mine = mine;
 			this.other = other;
-			this.near = near;
+			this.near = look.near();
+			this.reverse = mine.majority() ? look.reverse() : Map.of();
+		}
+
+		/** Milliseconds for a step that has to be over so long before the end of the round. */
+		private long left(long before, long most) {
+			return Math.min(most, TimeUnit.NANOSECONDS.toMillis(since + ROUND_NANOS - System.nanoTime()) - before);
 		}
 
 		private boolean live() {
@@ -283,11 +331,14 @@ final class ClusterMerge {
 	 *            the history to count changes against, or null
 	 */
 	HistorySide side(HistorySide other, List<Near> near) {
+		return side(other, new Look(near, Map.of()));
+	}
+
+	private HistorySide side(HistorySide other, Look look) {
+		var near = look.near();
 		boolean serving = node.serving();
 		var local = store.localHistory(other == null ? null : tail(other), serving);
-		long floor = local.floor();
-		for (var store : near)
-			floor = Math.max(floor, floor(store.health()));
+		long floor = Math.max(local.floor(), look.floor());
 		return new HistorySide(store.storageInstanceId(), node.nodeId(), node.advertisedClusterUrl(),
 				serving ? ClusterMode.HUB : ClusterMode.SPOKE, local.epoch(), floor, local.tail().terms(),
 				local.tail().seq(), local.tail().progress(), local.tail().taskRevision(), local.canLead(),
@@ -296,6 +347,32 @@ final class ClusterMerge {
 
 	private static long floor(HubHealth health) {
 		return health.reconcile() == null ? health.epoch() : Math.max(health.epoch(), health.reconcile().floor());
+	}
+
+	/**
+	 * Asks every store directly, and at the same time those voters over their stream that can
+	 * answer there. Who answers both ways is asked directly in the whole round.
+	 */
+	private Look look(String except) {
+		var voters = node.reverseVoters(except);
+		if (voters.isEmpty())
+			return new Look(node.near(except), Map.of());
+		long until = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(TRY_MS);
+		try (var asked = node.reverseVotes().ask(ReverseVotes.HEALTH, UUID.randomUUID().toString(), null, null,
+				voters.keySet(), until)) {
+			var near = node.near(except);
+			Map<String, Near> reverse = new LinkedHashMap<>();
+			asked.await(until).forEach((id, reply) -> {
+				var health = reply.health();
+				reverse.put(id, new Near(new ClusterVoter(id, health.nodeId(), voters.get(id).clusterUrl(), null,
+						health.reconcile() == null ? null : health.reconcile().version()), health));
+			});
+			// A store that answers both ways may have a higher epoch in the later answer.
+			long floor = new Look(near, reverse).floor();
+			for (var store : near)
+				reverse.remove(store.voter().storageInstanceId());
+			return new Look(near, reverse, floor);
+		}
 	}
 
 	// ── Meeting another history ────────────────────────────────────────────
@@ -352,9 +429,9 @@ final class ClusterMerge {
 		// It may have found a Hub while we asked.
 		if (peer.mode() != ClusterMode.HUB || !id.equals(peer.storageId()))
 			return null;
-		var near = node.near(id);
-		var mine = side(peer, near);
-		return continues(mine, peer) ? lead(url, mine, peer, near) : follow(url, mine, peer, near);
+		var look = look(id);
+		var mine = side(peer, look);
+		return continues(mine, peer) ? lead(url, mine, peer, look) : follow(url, mine, peer, look.near());
 	}
 
 	/** Lets a store that cannot reach this one know what it would miss without it. */
@@ -370,13 +447,19 @@ final class ClusterMerge {
 		return new ReconcileRequest(store.clusterId(), step, side, round, vote, null);
 	}
 
-	private String lead(String url, HistorySide mine, HistorySide peer, List<Near> near) {
-		var round = reserve(mine, peer, url, near, false);
+	private String lead(String url, HistorySide mine, HistorySide peer, Look look) {
+		var electorate = store.electorate();
+		// Before the other side holds changes back for nothing.
+		String hopeless = hopeless(mine, peer, look, electorate);
+		if (hopeless != null)
+			return hopeless;
+		var round = reserve(mine, peer, url, look, electorate, false);
 		if (round == null)
 			return BUSY;
 		round.voting = true;
 		try {
-			var consent = node.reconcile(url, request(PREPARE, mine, round.round, !mine.majority()), 4000);
+			var consent = node.reconcileWithin(url, request(PREPARE, mine, round.round, !mine.majority()),
+					round.left(PREPARE_ENDS_MS, 4000));
 			if (!consent.ok())
 				return consent.reason();
 			return vote(round, consent.side() == null ? peer : consent.side());
@@ -394,7 +477,13 @@ final class ClusterMerge {
 		String problem = accept(accepted, plan.side(), List.of(url, plan.side().url()), !plan.side().majority());
 		if (problem != null)
 			return problem;
-		var start = node.reconcile(url, request(GRANT, side(peer, near), plan.round(), !plan.side().majority()), 4000);
+		var grant = request(GRANT, side(peer, near), plan.round(), !plan.side().majority());
+		long left = Math.min(4000, TimeUnit.NANOSECONDS.toMillis(accepted.left()));
+		if (left < LEAST_MS) {
+			release(accepted);
+			return TOO_LONG;
+		}
+		var start = node.reconcileWithin(url, grant, left);
 		if (NO_ROUND.equals(start.reason()))
 			release(accepted);
 		// Without an answer the round may still have started. The health answers of the other side tell.
@@ -402,14 +491,15 @@ final class ClusterMerge {
 	}
 
 	private synchronized Leading reserve(
-		HistorySide mine, HistorySide peer, String url, List<Near> near, boolean older) {
+		HistorySide mine, HistorySide peer, String url, Look look, TigerTeamStore.Electorate electorate,
+		boolean older) {
 		var current = leading;
 		if (current != null && current.live() || following != null)
 			return null;
 		long target = Math.addExact(Math.max(laterEpoch, Math.max(mine.floor(), peer.floor())), 1);
 		return leading = new Leading(
 				new MergePermission(UUID.randomUUID().toString(), store.storageInstanceId(), target), mine, peer, url,
-				near, older);
+				look, electorate, older);
 	}
 
 	private synchronized void finish(Leading round) {
@@ -418,6 +508,50 @@ final class ClusterMerge {
 	}
 
 	// ── The winner's vote ──────────────────────────────────────────────────
+
+	/**
+	 * Whether a side with a majority cannot get enough votes, by the same rule that counts them
+	 * later. Its majority comes from heartbeats, but it has to reach the voters itself. The side
+	 * that gives way does not count, even if it is a voter.
+	 *
+	 * @return which voters are missing, or null if the round can begin
+	 */
+	private String hopeless(HistorySide mine, HistorySide other, Look look, TigerTeamStore.Electorate electorate) {
+		if (!mine.majority())
+			return null;
+		Set<String> possible = new LinkedHashSet<>(List.of(mine.storageId()));
+		for (var n : look.near())
+			possible.add(n.voter().storageInstanceId());
+		possible.addAll(look.reverse().keySet());
+		possible.remove(other.storageId());
+		var known = electorate.voters();
+		if (known.isEmpty())
+			return "Hub " + mine.nodeId() + " does not know the voters";
+		if (ClusterVoters.Sets.of(known).majority(possible))
+			return null;
+		var missing = known.stream().filter(
+				v -> !possible.contains(v.storageInstanceId()) && !v.storageInstanceId().equals(other.storageId()))
+				.toList();
+		if (missing.isEmpty())
+			return "Hub " + mine.nodeId() + " has no majority without the vote of " + other.nodeId();
+		// A voter that is a Hub itself does answer, but it has no vote to give.
+		Set<String> hubs = new LinkedHashSet<>();
+		for (HubHealth health : node.healths(
+				missing.stream().map(ClusterVoter::clusterUrl).filter(url -> url != null && !url.isBlank()).toList()))
+			if (health.mode() == ClusterMode.HUB)
+				hubs.add(health.storageInstanceId());
+		List<String> silent = new ArrayList<>(), serving = new ArrayList<>();
+		for (var v : missing) {
+			if (hubs.contains(v.storageInstanceId()))
+				serving.add(v.nodeId() + " is a Hub itself and cannot vote.");
+			else
+				silent.add(v.nodeId() + " does not answer Hub " + mine.nodeId()
+						+ (v.clusterUrl() == null || v.clusterUrl().isBlank() ? "" : " at " + v.clusterUrl())
+						+ ". Check its firewall and address.");
+		}
+		silent.addAll(serving);
+		return String.join(" ", silent);
+	}
 
 	private String later(long epoch) {
 		laterEpoch = Math.max(laterEpoch, epoch);
@@ -430,8 +564,7 @@ final class ClusterMerge {
 		String own = mine.storageId();
 		boolean alone = !mine.majority();
 		Map<String, ClusterVoter> asked = new LinkedHashMap<>();
-		var electorate = store.electorate();
-		var known = electorate.voters();
+		var known = lead.electorate.voters();
 		var voters = ClusterVoters.Sets.of(known);
 		Set<String> members = new LinkedHashSet<>();
 		for (var v : known)
@@ -448,6 +581,12 @@ final class ClusterMerge {
 		}
 		asked.remove(own);
 		asked.remove(other.storageId());
+		// Over their stream. Empty without a majority, see Leading.
+		Map<String, ClusterVoter> reverse = new LinkedHashMap<>();
+		lead.reverse.forEach((id, n) -> {
+			if (members.contains(id) && !asked.containsKey(id) && !id.equals(own) && !id.equals(other.storageId()))
+				reverse.put(id, n.voter());
+		});
 		List<String> participants = null;
 		if (alone) {
 			participants = new ArrayList<>(asked.keySet());
@@ -458,6 +597,11 @@ final class ClusterMerge {
 
 		if (other.floor() > round.targetEpoch())
 			return later(other.floor());
+		String hopeless = hopeless(mine, other, new Look(lead.near, lead.reverse), lead.electorate);
+		if (hopeless != null)
+			return hopeless;
+		if (lead.left(VOTES_END_MS, 3000) < LEAST_MS)
+			return TOO_LONG;
 		if (!node.reserveEpoch(round.targetEpoch()))
 			return "this store has a vote for another epoch";
 		boolean done = false;
@@ -476,30 +620,49 @@ final class ClusterMerge {
 			Map<String, String> refused = new LinkedHashMap<>();
 			for (var v : asked.values())
 				refused.put(v.storageInstanceId(), v.nodeId() + " did not answer");
-			for (VoteResponse reply : node.votes(List.copyOf(asked.values()), ballot)) {
+			for (var v : reverse.values())
+				refused.put(v.storageInstanceId(), v.nodeId() + " did not answer");
+			long millis = lead.left(VOTES_END_MS, 3000);
+			if (millis < LEAST_MS)
+				return TOO_LONG;
+			long until = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(millis);
+			List<VoteResponse> replies;
+			try (var open = node.reverseVotes().ask(ReverseVotes.VOTE, null, round, ballot, reverse.keySet(), until)) {
+				replies = new ArrayList<>(node.votes(List.copyOf(asked.values()), ballot, millis));
+				open.await(until).values().forEach(reply -> replies.add(reply.vote()));
+			}
+			boolean late = System.nanoTime() - until >= 0;
+			for (VoteResponse reply : replies) {
 				String id = reply.voterStorageId();
+				var voter = asked.containsKey(id) ? asked.get(id) : reverse.get(id);
+				if (voter == null)
+					continue;
 				// Also from a refusal. A majority without that store must not start a lower epoch.
 				if (reply.term() > round.targetEpoch())
 					return later(reply.term());
 				if (reply.granted() && reply.term() == round.targetEpoch()) {
 					granted.add(id);
 					refused.remove(id);
-					boolean replaced = asked.get(id).reconcile() != null
-							&& other.nodeId().equals(reply.activeHubNodeId());
+					boolean replaced = voter.reconcile() != null && other.nodeId().equals(reply.activeHubNodeId());
 					tasks.put(id, replaced ? null : reply.taskState());
 				} else if (alone && (OTHER_HUB.equals(reply.denyReason())
 						|| lead.older && "LIVE_HUB".equals(reply.denyReason())))
 					refused.remove(id);
 				else
-					refused.put(id, asked.get(id).nodeId() + " refused (" + reply.denyReason() + ")");
+					refused.put(id, voter.nodeId() + " refused (" + reply.denyReason() + ")");
 			}
 			if (System.nanoTime() - lead.since > ROUND_NANOS)
 				return TOO_LONG;
 			if (alone ? !refused.isEmpty() : members.isEmpty() || !voters.majority(granted))
-				return "not enough votes, " + String.join(", ", refused.values());
+				return (late ? TOO_LONG : "not enough votes") + ", " + String.join(", ", refused.values());
 
 			List<HubHealth> healths = new ArrayList<>();
-			String changed = lookAgain(lead, other, asked, granted, members, healths);
+			Map<String, String> unconfirmed = new LinkedHashMap<>();
+			reverse.forEach((id, voter) -> {
+				if (granted.contains(id))
+					unconfirmed.put(id, voter.nodeId() + " did not confirm its vote");
+			});
+			String changed = lookAgain(lead, other, asked, granted, members, healths, unconfirmed);
 			if (changed != null)
 				return changed;
 			for (HubHealth health : healths) {
@@ -509,9 +672,14 @@ final class ClusterMerge {
 				if (health.taskState() != null)
 					tasks.computeIfPresent(health.storageInstanceId(), (id, before) -> health.taskState());
 			}
+			// Such a vote does not count, but what else is known from its store does.
+			if (granted.removeAll(unconfirmed.keySet()) && !voters.majority(granted)) {
+				refused.putAll(unconfirmed);
+				return "not enough votes, " + String.join(", ", refused.values());
+			}
 			// The other side holds changes back since its consent, and that came after this round began.
-			String problem = node.commitRound(round.targetEpoch(), electorate.generation(), lead.since + ROUND_NANOS,
-					granted, tasks, alone ? granted.size() : 0, () -> committed = round);
+			String problem = node.commitRound(round.targetEpoch(), lead.electorate.generation(),
+					lead.since + ROUND_NANOS, granted, tasks, alone ? granted.size() : 0, () -> committed = round);
 			if (problem != null)
 				return problem;
 			done = true;
@@ -524,6 +692,9 @@ final class ClusterMerge {
 				told.add(new ClusterVoter(other.storageId(), other.nodeId(),
 						lead.otherUrl == null ? other.url() : lead.otherUrl, null, lead.older ? null : SUPPORT));
 			node.announce(told, round.targetEpoch());
+			// They get the same announcement with their next request.
+			if (!reverse.isEmpty())
+				node.reverseVotes().wake(reverse.keySet());
 			settled();
 			return null;
 		} finally {
@@ -549,11 +720,15 @@ final class ClusterMerge {
 	 * needs every store in reach of either side. If one of them went away or another one came, it
 	 * has to begin again.
 	 *
+	 * @param unconfirmed
+	 *            the votes that came over a stream. Those that still count are removed
 	 * @return the reason to end the round, or null
 	 */
 	private String lookAgain(
 		Leading lead, HistorySide other, Map<String, ClusterVoter> asked, Set<String> granted, Set<String> members,
-		List<HubHealth> healths) {
+		List<HubHealth> healths, Map<String, String> unconfirmed) {
+		if (lead.left(LOOK_ENDS_MS, TRY_MS) < LEAST_MS)
+			return TOO_LONG;
 		boolean alone = !lead.mine.majority();
 		// Both sides look at the same time, because the round has to end soon.
 		var theirs = alone && !lead.older ? node.later(() -> askOther(lead, other, asked.keySet())) : null;
@@ -568,17 +743,36 @@ final class ClusterMerge {
 			urls.put(other.storageId(), lead.otherUrl);
 			names.put(other.storageId(), other.nodeId());
 		}
-		// One lost answer must not cost the round.
-		for (int i = 0; i < 2 && !urls.isEmpty(); i++) {
-			for (HubHealth health : node.healths(List.copyOf(urls.values()))) {
-				if (urls.remove(health.storageInstanceId()) != null)
-					healths.add(health);
+		long until = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(lead.left(LOOK_ENDS_MS, 2 * TRY_MS));
+		try (var open = node.reverseVotes().ask(ReverseVotes.CONFIRM, null, lead.round, null, unconfirmed.keySet(),
+				until)) {
+			// One lost answer must not cost the round.
+			for (int i = 0; i < 2 && !(urls.isEmpty() && open.answered()); i++) {
+				long millis = lead.left(LOOK_ENDS_MS, TRY_MS),
+						tryEnds = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(millis);
+				if (millis < LEAST_MS)
+					break;
+				if (i > 0)
+					open.wakeAgain();
+				for (HubHealth health : node.healths(List.copyOf(urls.values()), millis)) {
+					if (urls.remove(health.storageInstanceId()) != null)
+						healths.add(health);
+				}
+				open.await(tryEnds);
 			}
+			open.await(System.nanoTime()).forEach((id, reply) -> {
+				healths.add(reply.health());
+				// Its vote is saved, so it has at least this epoch.
+				if (floor(reply.health()) >= lead.round.targetEpoch())
+					unconfirmed.remove(id);
+			});
 		}
 		if (!alone)
 			return null;
 		if (!urls.isEmpty())
 			return names.get(urls.keySet().iterator().next()) + " does not answer any more";
+		if (lead.left(LOOK_ENDS_MS, TRY_MS) < LEAST_MS)
+			return TOO_LONG;
 		for (var store : node.near(other.storageId())) {
 			if (votes(lead, members, store) && !asked.containsKey(store.voter().storageInstanceId()))
 				return store.voter().nodeId() + " has just appeared";
@@ -601,8 +795,14 @@ final class ClusterMerge {
 		}
 		ReconcileReply now = null;
 		// One lost answer must not cost the round.
-		for (int i = 0; i < 2 && (now == null || !now.ok()); i++)
-			now = node.reconcile(url, request(LOOK, lead.mine, lead.round, false), 1500);
+		for (int i = 0; i < 2 && (now == null || !now.ok()); i++) {
+			long millis = lead.left(LOOK_ENDS_MS, 1500);
+			if (millis < LEAST_MS)
+				break;
+			now = node.reconcileWithin(url, request(LOOK, lead.mine, lead.round, false), millis);
+		}
+		if (now == null)
+			return TOO_LONG;
 		if (!now.ok() || now.side() == null)
 			return other.nodeId() + " did not confirm its consent (" + now.reason() + ")";
 		if (now.side().floor() > lead.round.targetEpoch())
@@ -675,8 +875,9 @@ final class ClusterMerge {
 	}
 
 	private String goAbove(String url, HistorySide other) {
-		var near = node.near(other.storageId());
-		var round = reserve(side(null, near), other, url, near, true);
+		var look = look(other.storageId());
+		var electorate = store.electorate();
+		var round = reserve(side(null, look), other, url, look, electorate, true);
 		if (round == null)
 			return BUSY;
 		round.voting = true;
@@ -808,6 +1009,14 @@ final class ClusterMerge {
 	// ── Requests from others ───────────────────────────────────────────────
 
 	ReconcileReply handle(ReconcileRequest req) {
+		return handle(req, false);
+	}
+
+	/**
+	 * @param thisMachine
+	 *            whether the request came over the LAN listener from a loopback address
+	 */
+	ReconcileReply handle(ReconcileRequest req, boolean thisMachine) {
 		if (node.reconcileSupport() == null)
 			return refuse("UNSUPPORTED");
 		if (req == null || req.step() == null || !store.clusterId().equals(req.clusterId()))
@@ -827,6 +1036,9 @@ final class ClusterMerge {
 			return new ReconcileReply(true, null, null, null);
 		}
 		var peer = req.side();
+		if (req.step().equals(LOCAL_NEEDED))
+			return thisMachine && peer != null && store.storageInstanceId().equals(peer.storageId()) ? node.neededHere()
+					: refuse("BAD_REQUEST");
 		if (peer == null || peer.storageId() == null || peer.nodeId() == null || peer.url() == null
 				|| peer.storageId().equals(store.storageInstanceId()))
 			return refuse("BAD_REQUEST");
@@ -874,11 +1086,18 @@ final class ClusterMerge {
 
 	private ReconcileReply yielded(HistorySide peer) {
 		var back = node.healthAsync(peer.url(), 700);
-		var near = node.near(peer.storageId());
-		var mine = side(peer, near);
+		var look = look(peer.storageId());
+		var mine = side(peer, look);
 		if (!continues(mine, peer))
 			return refuse("HISTORY_CHANGED");
-		var round = reserve(mine, peer, serves(back.join(), peer) ? peer.url() : null, near, false);
+		var electorate = store.electorate();
+		String hopeless = hopeless(mine, peer, look, electorate);
+		if (hopeless != null) {
+			// The other side shows the reason from this answer. This side began nothing, so it notes it here.
+			notice = "Not joined with Hub " + peer.nodeId() + " yet: " + hopeless;
+			return refuse(hopeless);
+		}
+		var round = reserve(mine, peer, serves(back.join(), peer) ? peer.url() : null, look, electorate, false);
 		return round == null ? refuse(BUSY) : new ReconcileReply(true, null, mine, round.round);
 	}
 

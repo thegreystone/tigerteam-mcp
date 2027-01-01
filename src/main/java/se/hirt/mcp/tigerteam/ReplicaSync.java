@@ -113,6 +113,11 @@ final class ReplicaSync implements AutoCloseable {
 		return leader;
 	}
 
+	/** Whether this process copies rows from a Hub right now. */
+	synchronized boolean importing() {
+		return running || download != null;
+	}
+
 	// Only the HTTP exchange and decoding are cancellable. The queue worker owns
 	// installation and checks the term again before touching the database.
 	<T> T download(Leader expected, Callable<T> request) throws Exception {

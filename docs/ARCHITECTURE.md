@@ -55,16 +55,18 @@ Before Quarkus starts, `TigerTeamMain` inspects how the process was launched and
    - `OperatorWebConsole` executes strictly in-JVM against the active Hub's `TigerTeamStore` (never forwarding `"operator"` over `/api/cluster/rpc`) and enforces direct loopback IP checks, DNS-rebinding `Host` checks, and `Content-Type: application/json` + `Origin` / `Sec-Fetch-Site` CSRF checks (plus optional `TIGERTEAM_OPERATOR_TOKEN`).
 2. **Token-gated Auto-TLS 1.3 LAN mode (`TIGERTEAM_AUTH_TOKEN` set):**
    - The Operator Web Console and `/mcp` **remain on `127.0.0.1`** — `TIGERTEAM_AUTH_TOKEN` never grants operator privileges, and `/api/cluster/rpc` unconditionally rejects `actorId` / `creatorId` / `viewerId` = `"operator"` with HTTP `403`.
-   - A dedicated Vert.x **TLS 1.3** server starts on `127.0.0.1` and on each LAN, Tailscale and IPv6 unique local address, never on a public one unless `TIGERTEAM_LAN_BIND` says so (default TCP `18089`, with an ephemeral fallback). Before it binds, it connects to `127.0.0.1:<port>`: on macOS a second listener on `127.0.0.1` can share the port with an older process on `0.0.0.0` without an error, so a process that answers there means the port is taken using an in-memory ephemeral EC P-256 (`secp256r1`) X.509v3 certificate generated via pure JCA, mounting **only** `/api/cluster/*`.
+   - A dedicated Vert.x **TLS 1.3** server starts on `127.0.0.1` and on each LAN, Tailscale and IPv6 unique local address, never on a public one unless `TIGERTEAM_LAN_BIND` says so (TCP `18089` by default; see **One port per machine** below). Before it binds, it connects to `127.0.0.1:<port>`: on macOS a second listener on `127.0.0.1` can share the port with an older process on `0.0.0.0` without an error, so a process that answers there means the port is taken using an in-memory ephemeral EC P-256 (`secp256r1`) X.509v3 certificate generated via pure JCA, mounting **only** `/api/cluster/*`.
    - **Zero-secret-leak mutual proof (`GET /api/cluster/hello`) + `TrustManager` certificate pinning:** Spokes first probe `/api/cluster/hello` using a separate challenge-only client that sends zero secrets — only a random `X-TigerTeam-Nonce`. The Hub returns `HMAC-SHA256(TIGERTEAM_AUTH_TOKEN, "HELLO\ntls-cert-sha256:<certHash>\n<clientNonce>")`. Once verified against the peer's leaf certificate, that SHA-256 binding is pinned in `TlsPinRegistry` and enforced directly inside `X509ExtendedTrustManager.checkServerTrusted` during the TLS 1.3 handshake before any HMAC-signed HTTP headers or request bytes ever leave the client.
 3. **Discovery & election order:**
    - **Explicit `TIGERTEAM_HUB_URL` / `--hub=...`:** Direct strict probe on startup (requiring `https://` + `TIGERTEAM_AUTH_TOKEN` for non-loopback hosts and verifying `clusterId` compatibility). If an explicitly configured `TIGERTEAM_HUB_URL` cannot be reached or authenticated on startup, the process logs a clear error and terminates with a non-zero exit code rather than silently starting a separate Hub; if a Spoke later promotes during a Hub outage, periodic maintenance re-probes `TIGERTEAM_HUB_URL` when it returns.
    - **Local rendezvous file (`~/.tigerteam-mcp/hub.json`) + OS kernel `FileLock` (`~/.tigerteam-mcp/hub.lock`):** Fast `< 5 ms` same-machine loopback discovery. Simultaneous local startups contend on the OS-level `hub.lock` file lock so only one local process can elect itself `HUB` while concurrent starters wait for its `hub.json` and attach as `SPOKE`s.
    - **RFC 6762 Multicast DNS (`224.0.0.251:5353`, `_tigerteam-mcp._tcp.local.`):** Advertises the Hub's `https://<lan-ip>:<lan-port>` TLS endpoint (setting `IP_MULTICAST_IF` per bound interface) when `TIGERTEAM_AUTH_TOKEN` is set. Private addresses come first, and at equal rank a wired interface comes before Wi-Fi. Every five seconds the server compares its interfaces. It opens or closes sockets for those that changed and announces its new address in `hub.json`, health answers, adverts and the voter list. A Spoke accepts another address of the same Hub in the same epoch once the old one no longer answers.
    - **Voter discovery.** Each LAN node also announces `_tigerteam-voter._tcp.local.`. At discovery and before a campaign, a Spoke checks hints against known voter stores using signed health, matching the cluster, store and advertised node. Remote loopback hints are discarded. Discovery cannot add a voter. Full cold-boot discovery requires upgraded peers and working multicast.
-   - **Port changes.** If the port setting is unset and the default was busy, the fallback listener tries to bind `18089` before a campaign. Explicit zero stays ephemeral. If successful, it publishes the new port and URL together before pre-vote and serves both addresses for two lease periods. Snapshot imports compare voter identities and URLs even if the event sequence is unchanged.
+   - **One port per machine (`LanPort`).** All processes of one data directory share TCP `18089`. The operating system decides: whoever binds the port has it. A process that finds it busy asks the holder for signed health over `127.0.0.1`. If the same store answers there and runs `0.8.0` or later, the process opens no LAN listener. It asks again every five seconds and takes the port once it is free, so a restart or a crash of the holder needs no second port. It uses a random port only if an older process of the same store, another store or another program has the port, or if nobody answers for 30 seconds and six tries. In the last case it keeps waiting if the holder has already answered as the same store. A Hub on a random port stays there until it no longer serves. An explicit port that another program uses stops the startup, and explicit zero stays ephemeral.
+   - **Only the holder of the port can become Hub.** Other machines could not reach a process without a listener, so it starts no campaign. If a tool call there needs a Hub, it tells the holder (`LOCAL_NEEDED` on `/api/cluster/reconcile`, only from this machine and the same store). The holder reads the state of the shared database again before it decides. The holder also numbers its claim to the address (`lanOwner` in the heartbeat), so that the address of an older process on a random port does not replace it in the voter list.
+   - **Port changes.** A process that moves from a random port to `18089` publishes the new port and URL together before pre-vote and serves both addresses for two lease periods. Snapshot imports compare voter identities and URLs even if the event sequence is unchanged.
    - **Election.** A fresh store can bootstrap a new cluster. A verified replica must belong to the voter set and secure the local `hub.lock` before casting its ballot. In a multi-store cluster it needs proof of reachability and votes from a majority of distinct stores, counting itself. [Which machines vote](#which-machines-vote) says who belongs to the set and what applies while it changes.
-   - **Candidate order.** One process per store holds `election.lock` for the attempt. Local processes favor the listener on `18089`, then live sessions, then port `8089`. Stores with more channel coordinators have a shorter delay. Next come stores with other live sessions, then idle stores. Sorted storage IDs break ties. This changes timing only.
+   - **Candidate order.** One process per store holds `election.lock` for the attempt. In LAN mode a process without a LAN listener does not take part. The process with the shared port starts first, then one with live sessions, then the one on port `8089`. Stores with more channel coordinators have a shorter delay. Next come stores with other live sessions, then idle stores. Sorted storage IDs break ties. This changes timing only.
    - **Local history.** Failover counts live coordinator sessions across the store. At cold boot before sessions rejoin, the store recognizes coordinator owners seen in the last seven days using up to 200 local node IDs retained for 30 days. History and local session hints stay out of snapshots.
 
 ---
@@ -170,6 +172,20 @@ A higher epoch alone no longer wins.
    waiting changes go to the new Hub. It does not follow if it has agreed to a later round, has voted for a later epoch
    or cannot read its database. From its last check until it follows, it refuses every other round.
 7. The import saves a copy first if the loser had changes of its own.
+
+**Voters that the winner cannot call** (`ReverseVotes`). If the winner has a live majority, a voter behind a firewall can
+vote over the event stream that it already keeps open to its Hub. The Hub writes the comment `: ballot` into that
+stream. The voter then fetches the question and sends its answer with signed requests of its own
+(`POST /api/cluster/ballot`). Each question has a random challenge and counts for one store, one phase and one round.
+
+- `HEALTH` comes before the round. The epochs of these stores count for the next one like all others.
+- `VOTE` runs at the same time as the direct votes. Who answers a direct call is asked only that way.
+- `CONFIRM` asks each of these stores again, as in step 5. A vote that is not confirmed does not count.
+- After the commit, the Hub wakes these voters once more, and they learn of the new epoch at once.
+
+A voter offers this with `caps=reverse-vote-v1` in the signed address of its stream, from `0.8.0` on. It works only for
+joining two Hubs, not for an election without a Hub, and not for a winner without a majority. Everything stays within
+the five seconds of the round. If not enough voters can answer in either way, no round begins and `notice` names them.
 
 If anything fails, nothing has changed. The loser is still Hub and accepts changes again. The next try waits 2 seconds,
 then longer, up to 60. A stored vote raises only the epoch floor (`voted_for_epoch`), not the epoch in which a Hub
@@ -339,10 +355,24 @@ checks these conditions every second:
 It then asks every store that answers. All of them have to agree, not only a majority. The epoch rises as in any
 election. Tasks work as usual: the stores that took part are enough to confirm them.
 
-**Firewalls.** A store that cannot be reached cannot be Hub, but the other machine would not know about its changes. So a
+**Firewalls while working alone.** A store that cannot be reached cannot be Hub, but the other machine would not know about its changes. So a
 candidate reports its history to voters that it can reach and that cannot reach it (`CONTACT`). If such a store needs a
 Hub, it asks the reachable one to serve (`NEEDED`). If the hidden store has changes that nobody else has, nobody
 serves, and `notice` names the machine whose firewall has to be checked.
+
+**Who can be reached** (`Reachability`). A machine cannot find out by itself whether others can connect to it. So the Hub
+asks each voter for its health when it becomes Hub, when an address changes, and then every 60 seconds. `voters` in
+`getClusterStatus` shows the result as `inboundFromHub`:
+
+| State | Meaning |
+|---|---|
+| `OPEN` | The last check from this Hub succeeded. The Hub itself is `OPEN` while another machine follows it. |
+| `BLOCKED` | Two checks in a row failed although heartbeats arrived. |
+| `UNKNOWN` | Not checked yet, only one check failed, or the machine is offline. |
+
+`reverseVote` says whether the voter can answer over its stream at the moment. Both are the view of one Hub in one epoch.
+They stay in its memory, and a new address, a new Hub or a lost lease starts again at `UNKNOWN`. `notice` names the
+blocked machines, on the Hub and on its Spokes. `hasMajority` does not depend on any of this.
 
 Forwarded tool calls wait up to 20 seconds for a Hub. If there is none, the error ends with the reason. All times can
 be changed in the [configuration](CONFIGURATION.md#1-environment-variables--system-properties).

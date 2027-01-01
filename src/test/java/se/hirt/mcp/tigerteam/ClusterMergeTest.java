@@ -543,6 +543,182 @@ class ClusterMergeTest extends ClusterTestNodes {
 		assertEquals(1, loser.copies());
 	}
 
+	// ── Rounds that cannot succeed ─────────────────────────────────────────
+
+	/**
+	 * A Hub with a majority that cannot call its Spoke, and a lone Hub. The Spoke still sends
+	 * heartbeats, as behind a firewall.
+	 */
+	private Node[] hubThatCannotCallItsSpoke(Integer supportOfTheOther) throws Exception {
+		var n = cluster(3);
+		separate(List.of(n[0], n[1]), List.of(n[2]));
+		n[0].start();
+		n[0].serve();
+		// It does not answer over its stream either.
+		n[1].reverseVotes = false;
+		n[1].start();
+		n[0].post("one");
+		joined(n[0], n[1]);
+		await("majority", 8, () -> n[0].store.hasLiveVoterMajority(System.currentTimeMillis()));
+		n[2].support = supportOfTheOther;
+		n[2].start();
+		return n;
+	}
+
+	private static String unreachable(Node from, Node to) {
+		return to.cluster.nodeId() + " does not answer Hub " + from.cluster.nodeId() + " at " + to.url
+				+ ". Check its firewall and address.";
+	}
+
+	/**
+	 * Whether this node held back changes for a round, seen when it asked the other Hub for proof.
+	 */
+	private AtomicInteger consents(Node node, Node other) {
+		var held = new AtomicInteger();
+		sending = request -> {
+			if (request.equals(node.id + ">" + other.id + "/api/cluster/health") && node.cluster.merge().holding())
+				held.incrementAndGet();
+		};
+		return held;
+	}
+
+	/** Test 25 of TT-13. The losing Hub is a voter too, but it does not count. */
+	@Test
+	void withoutEnoughVotersInReachNoRoundBegins() throws Exception {
+		var n = hubThatCannotCallItsSpoke(ClusterMerge.SUPPORT);
+		n[2].serve();
+		long hub = n[0].store.currentPersistedEpoch(), spoke = n[1].store.currentPersistedEpoch(),
+				lone = n[2].store.currentPersistedEpoch();
+		var held = consents(n[2], n[0]);
+		cut.clear();
+		cut.add("0>1");
+		String why = unreachable(n[0], n[1]);
+		await(() -> "both sides say why: " + state(), 20,
+				() -> n[0].cluster.mergeNotice().equals("Not joined with Hub " + n[2].cluster.nodeId() + " yet: " + why)
+						&& n[2].cluster.mergeNotice()
+								.equals("Not joined with Hub " + n[0].cluster.nodeId() + " yet: " + why));
+		// Some more attempts of both sides.
+		Thread.sleep(5000);
+		assertTrue(n[0].hub() && n[2].hub(), state());
+		assertEquals(hub, n[0].store.currentPersistedEpoch(), "no epoch was reserved");
+		assertEquals(spoke, n[1].store.currentPersistedEpoch());
+		assertEquals(lone, n[2].store.currentPersistedEpoch());
+		assertEquals(0, held.get(), "the other side never held changes back");
+		n[2].post("accepted");
+
+		cut.clear();
+		joined(n[0], n[1], n[2]);
+		assertEquals("", n[0].cluster.mergeNotice());
+	}
+
+	/** Test 25 of TT-13, for a Hub that knows no rounds. */
+	@Test
+	void withoutEnoughVotersInReachAHubDoesNotGoAboveAnOlderOne() throws Exception {
+		var n = hubThatCannotCallItsSpoke(null);
+		n[2].store.allocateNextHubEpoch(40);
+		n[2].serve();
+		assertTrue(n[2].epoch() > n[0].epoch());
+		long hub = n[0].store.currentPersistedEpoch();
+		cut.clear();
+		cut.add("0>1");
+		// The Spoke would follow the higher epoch by itself.
+		separate(List.of(n[1]), List.of(n[2]));
+		await(() -> "it says why: " + state(), 20, () -> n[0].cluster.mergeNotice().contains(unreachable(n[0], n[1])));
+		assertTrue(n[0].hub() && n[2].hub(), state());
+		assertEquals(hub, n[0].store.currentPersistedEpoch(), "no epoch was reserved");
+
+		cut.clear();
+		joined(n[0], n[1], n[2]);
+	}
+
+	/** Test 26 of TT-13. */
+	@Test
+	void duringAChangeOfTheVotersBothMajoritiesMustBeInReach() throws Exception {
+		var n = cluster(4);
+		separate(List.of(n[0], n[1], n[2]), List.of(n[3]));
+		// Nodes 0 and 1 are the voters, node 2 is being added, and node 3 is no voter here.
+		sql(n[0], "DELETE FROM cluster_voters WHERE storage_instance_id='" + n[3].store.storageInstanceId() + "'",
+				"UPDATE cluster_voters SET pending_change='ADD' WHERE storage_instance_id='"
+						+ n[2].store.storageInstanceId() + "'",
+				"CREATE TRIGGER stays_pending BEFORE UPDATE OF pending_change ON cluster_voters"
+						+ " BEGIN SELECT RAISE(IGNORE); END");
+		n[0].start();
+		n[0].serve();
+		n[1].reverseVotes = false;
+		n[1].start();
+		n[2].start();
+		n[0].post("one");
+		joined(n[0], n[1], n[2]);
+		await("majority", 8, () -> n[0].store.hasLiveVoterMajority(System.currentTimeMillis()));
+		n[3].start();
+		n[3].serve();
+		assertTrue(n[0].store.listClusterVoters().stream().anyMatch(v -> ClusterVoters.ADD.equals(v.change())));
+		long epoch = n[0].store.currentPersistedEpoch();
+		var held = consents(n[3], n[0]);
+		cut.clear();
+		// Nodes 0 and 2 are two of three voters after the change, but one of two before it.
+		cut.add("0>1");
+		await(() -> "it says why: " + state(), 20, () -> n[0].cluster.mergeNotice().contains(unreachable(n[0], n[1])));
+		Thread.sleep(3000);
+		assertEquals(epoch, n[0].store.currentPersistedEpoch(), "no epoch was reserved");
+		assertEquals(0, held.get());
+		assertTrue(n[0].hub() && n[3].hub(), state());
+
+		sql(n[0], "DROP TRIGGER stays_pending");
+		cut.clear();
+		joined(n[0], n[1], n[2], n[3]);
+	}
+
+	/** Test 27 of TT-13. */
+	@Test
+	void ifTheVotersChangeAfterTheCheckNoEpochBegins() throws Exception {
+		var n = hubThatCannotCallItsSpoke(ClusterMerge.SUPPORT);
+		n[2].serve();
+		long epoch = n[0].epoch();
+		var changed = new java.util.concurrent.atomic.AtomicBoolean();
+		sending = request -> {
+			// The other side is just agreeing. So the check is over, and the vote has not begun.
+			if (request.equals("2>0/api/cluster/health") && n[2].cluster.merge().holding()
+					&& changed.compareAndSet(false, true))
+				sql(n[0], "UPDATE cluster_meta SET voter_generation=voter_generation+1");
+		};
+		cut.clear();
+		endsWithoutAChange(n[0], n[2], epoch, ClusterMerge.OTHER_VOTERS);
+		assertTrue(changed.get());
+		joined(n[0], n[1], n[2]);
+	}
+
+	/** It answers, so the notice must not blame its firewall. */
+	@Test
+	void aMissingVoterThatIsAHubItselfIsNamedAsOne() throws Exception {
+		var n = cluster(5);
+		separate(List.of(n[0], n[1], n[2]), List.of(n[3], n[4]));
+		separate(List.of(n[3]), List.of(n[4]));
+		n[0].start();
+		n[0].serve();
+		n[1].reverseVotes = false;
+		n[1].start();
+		n[2].start();
+		n[0].post("one");
+		joined(n[0], n[1], n[2]);
+		await("majority", 8, () -> n[0].store.hasLiveVoterMajority(System.currentTimeMillis()));
+		for (int i = 3; i < 5; i++) {
+			n[i].start();
+			n[i].serve();
+		}
+		long epoch = n[0].store.currentPersistedEpoch();
+		cut.clear();
+		cut.add("0>1");
+		separate(List.of(n[3]), List.of(n[4]));
+		await(() -> "it names both: " + state(), 20, () -> {
+			String notice = n[0].cluster.mergeNotice();
+			return notice.contains(unreachable(n[0], n[1])) && notice.contains(" is a Hub itself and cannot vote.");
+		});
+		assertEquals(epoch, n[0].store.currentPersistedEpoch());
+		cut.clear();
+		joined(n[0], n[1], n[2], n[3], n[4]);
+	}
+
 	/** A Hub with a Spoke and most changes, and a lone Hub. Two voters are off. */
 	private Node[] winnerWithSpokeAndLoneHub() throws Exception {
 		var n = cluster(5);
@@ -1507,7 +1683,8 @@ class ClusterMergeTest extends ClusterTestNodes {
 				.filter(v -> v.storageInstanceId().equals(voter.store.storageInstanceId())).findFirst().orElseThrow()),
 				new VoteRequest(candidate.store.clusterId(), candidate.cluster.nodeId(),
 						candidate.store.storageInstanceId(), candidate.url, round.targetEpoch(), 5, 0, false,
-						ClusterMerge.SUPPORT, new MergeBallot(round, electorate)));
+						ClusterMerge.SUPPORT, new MergeBallot(round, electorate)),
+				3000);
 		assertEquals(1, replies.size());
 		return replies.getFirst().granted() ? null : replies.getFirst().denyReason();
 	}

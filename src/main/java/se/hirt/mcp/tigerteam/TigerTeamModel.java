@@ -421,7 +421,18 @@ public final class TigerTeamModel {
 			TaskStamp taskState, @JsonInclude(JsonInclude.Include.NON_NULL) Integer reconcile,
 			@JsonInclude(JsonInclude.Include.NON_NULL) Long stateVersion,
 			@JsonInclude(JsonInclude.Include.NON_NULL) String machinePublicKey,
-			@JsonInclude(JsonInclude.Include.NON_NULL) List<String> operatorAddresses) {
+			@JsonInclude(JsonInclude.Include.NON_NULL) List<String> operatorAddresses,
+			@JsonInclude(JsonInclude.Include.NON_NULL) Long lanOwner) {
+		/** From a process that does not have the LAN port of its machine. */
+		public NodeHeartbeatRequest(String nodeId, ClusterMode mode, long epoch, String baseUrl, String os, String arch,
+				List<ChannelAgentRef> activeAgents, List<ChannelAgentRef> disconnectedAgents, String storageInstanceId,
+				String clusterUrl, String serverVersion, int protocolVersion, String clusterId, TaskStamp taskState,
+				Integer reconcile, Long stateVersion, String machinePublicKey, List<String> operatorAddresses) {
+			this(nodeId, mode, epoch, baseUrl, os, arch, activeAgents, disconnectedAgents, storageInstanceId,
+					clusterUrl, serverVersion, protocolVersion, clusterId, taskState, reconcile, stateVersion,
+					machinePublicKey, operatorAddresses, null);
+		}
+
 		/** Without the machine key, as before 0.8.0. */
 		public NodeHeartbeatRequest(String nodeId, ClusterMode mode, long epoch, String baseUrl, String os, String arch,
 				List<ChannelAgentRef> activeAgents, List<ChannelAgentRef> disconnectedAgents, String storageInstanceId,
@@ -683,6 +694,38 @@ public final class TigerTeamModel {
 	@RegisterForReflection
 	public record LeaderAnnouncement(String clusterId, String leaderNodeId, String leaderStorageId, String leaderUrl,
 			long leaderEpoch) {
+	}
+
+	/**
+	 * A question of the Hub to a store that it cannot call, see {@link ReverseVotes}.
+	 *
+	 * @param lookId
+	 *            names the look before a round, which has no epoch yet
+	 * @param storageId
+	 *            the only store that may answer
+	 */
+	@RegisterForReflection
+	@JsonInclude(JsonInclude.Include.NON_NULL)
+	public record BallotWork(String phase, String lookId, MergePermission round, String storageId, String challenge,
+			VoteRequest ballot) {
+	}
+
+	/** A Spoke asks for open questions, or answers one. */
+	@RegisterForReflection
+	@JsonInclude(JsonInclude.Include.NON_NULL)
+	public record BallotRequest(String step, String storageId, String nodeId, String phase, String lookId,
+			MergePermission round, String challenge, HubHealth health, VoteResponse vote) {
+	}
+
+	/**
+	 * @param ok
+	 *            for an answer, whether it counts
+	 * @param announcement
+	 *            of the current epoch, if a round started it
+	 */
+	@RegisterForReflection
+	@JsonInclude(JsonInclude.Include.NON_NULL)
+	public record BallotReply(boolean ok, List<BallotWork> work, LeaderAnnouncement announcement) {
 	}
 
 	@RegisterForReflection
@@ -1227,13 +1270,33 @@ public final class TigerTeamModel {
 	 *            whether this is the store of the Hub
 	 * @param older
 	 *            whether it runs a version that cannot confirm changes of this list
+	 * @param inboundFromHub
+	 *            whether this Hub can connect to it, see {@link Reachability}. Null from an older
+	 *            Hub
+	 * @param reverseVote
+	 *            whether it can vote over its stream when two Hubs join, see {@link ReverseVotes}.
+	 *            Null for the Hub itself
 	 */
 	@RegisterForReflection
 	public record VoterInfo(String storageInstanceId, String nodeId, String clusterUrl, boolean online,
 			@JsonInclude(JsonInclude.Include.NON_NULL) String lastContactAt,
 			@JsonInclude(JsonInclude.Include.NON_NULL) String change, boolean hub, boolean older,
 			@JsonInclude(JsonInclude.Include.NON_EMPTY) String machineKeySha256,
-			@JsonInclude(JsonInclude.Include.NON_EMPTY) List<String> operatorAddresses) {
+			@JsonInclude(JsonInclude.Include.NON_EMPTY) List<String> operatorAddresses,
+			@JsonInclude(JsonInclude.Include.NON_NULL) String inboundFromHub,
+			@JsonInclude(JsonInclude.Include.NON_NULL) Boolean reverseVote) {
+		public VoterInfo(String storageInstanceId, String nodeId, String clusterUrl, boolean online,
+				String lastContactAt, String change, boolean hub, boolean older, String machineKeySha256,
+				List<String> operatorAddresses) {
+			this(storageInstanceId, nodeId, clusterUrl, online, lastContactAt, change, hub, older, machineKeySha256,
+					operatorAddresses, null, null);
+		}
+
+		VoterInfo reachable(String inboundFromHub, Boolean reverseVote) {
+			return new VoterInfo(storageInstanceId, nodeId, clusterUrl, online, lastContactAt, change, hub, older,
+					machineKeySha256, operatorAddresses, inboundFromHub, reverseVote);
+		}
+
 		public VoterInfo(String storageInstanceId, String nodeId, String clusterUrl, boolean online,
 				String lastContactAt, String change, boolean hub, boolean older) {
 			this(storageInstanceId, nodeId, clusterUrl, online, lastContactAt, change, hub, older, null, null);

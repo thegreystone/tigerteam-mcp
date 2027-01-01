@@ -135,7 +135,7 @@ public class TigerTeamTools {
 		return "tigerteam-mcp-server " + applicationVersion;
 	}
 
-	@Tool(description = "Returns this node's cluster status (HUB or SPOKE), active Hub URL/epoch, live node heartbeat leases, and LAN peers discovered via mDNS (_tigerteam-mcp._tcp.local.). 'notice' says why this node works without a majority or has no Hub, 'historyCopies' lists saved copies of replaced histories, 'historyResets' counts replacements of local events, and 'storageInstanceId' names the database that this count belongs to.", annotations = @Tool.Annotations(readOnlyHint = true, destructiveHint = false, idempotentHint = true))
+	@Tool(description = "Returns this node's cluster status (HUB or SPOKE), active Hub URL/epoch, live node heartbeat leases, and LAN peers discovered via mDNS (_tigerteam-mcp._tcp.local.). 'notice' says why this node works without a majority or has no Hub, 'voters' lists the machines that elect the Hub: 'inboundFromHub' says whether the current Hub can connect to each one (OPEN, BLOCKED or UNKNOWN), and 'reverseVote' whether it can vote over its own connection when two Hubs join. 'historyCopies' lists saved copies of replaced histories, 'historyResets' counts replacements of local events, and 'storageInstanceId' names the database that this count belongs to.", annotations = @Tool.Annotations(readOnlyHint = true, destructiveHint = false, idempotentHint = true))
 	public String getClusterStatus(McpConnection connection) {
 		eventHub.recordGlobalToolCall(connection, null);
 		try {

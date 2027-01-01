@@ -108,7 +108,6 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
-import static org.junit.jupiter.api.Assumptions.assumeFalse;
 
 @QuarkusTest
 class TigerTeamMdnsAndFailoverTest {
@@ -245,12 +244,13 @@ class TigerTeamMdnsAndFailoverTest {
 	@Test
 	void unsetPortFallsBackAndTakesOverBeforeVotingWhileExplicitBusyPortFails() throws Exception {
 		Path root = voterTestRoot();
-		int port = TigerTeamClusterService.DEFAULT_LAN_PORT;
-		// The test needs the real default port. A TigerTeam server running on this machine holds it.
-		assumeFalse(TigerTeamClusterService.answersOnLoopback(port),
-				"another process already listens on 127.0.0.1:" + port);
-		try (ServerSocket busy = new ServerSocket()) {
-			busy.bind(new InetSocketAddress("127.0.0.1", port));
+		// Another program, not a silent one: that gets time to recover, see LanPortTest.
+		var busy = vertx.createHttpServer().requestHandler(request -> request.response().end("hello"));
+		busy.listen(0, "127.0.0.1").toCompletionStage().toCompletableFuture().get(5, TimeUnit.SECONDS);
+		int port = busy.actualPort();
+		// A TigerTeam server running on this machine can hold the real default port.
+		TigerTeamClusterService.defaultLanPort = port;
+		try {
 			assertThrows(IllegalStateException.class,
 					() -> startLanNode(root.resolve("explicit"), null, Optional.of(port)));
 			Path dir = root.resolve("fallback");
@@ -266,7 +266,7 @@ class TigerTeamMdnsAndFailoverTest {
 				assertNotNull(held);
 				String former = fallback.nodeCluster.localLanTlsUrl();
 				assertFalse(former.endsWith(":" + port));
-				busy.close();
+				busy.close().toCompletionStage().toCompletableFuture().get(5, TimeUnit.SECONDS);
 				// A co-located campaign owns election.lock. No port switch or ballot is allowed yet.
 				fallback.nodeCluster.triggerFailoverElection();
 				assertEquals(former, fallback.nodeCluster.localLanTlsUrl());
@@ -292,9 +292,12 @@ class TigerTeamMdnsAndFailoverTest {
 					});
 				}
 			}
-		}
-		try (var preferred = startLanNode(root.resolve("preferred"), null, Optional.empty())) {
-			assertTrue(preferred.nodeCluster.localLanTlsUrl().endsWith(":" + port));
+			try (var preferred = startLanNode(root.resolve("preferred"), null, Optional.empty())) {
+				assertTrue(preferred.nodeCluster.localLanTlsUrl().endsWith(":" + port));
+			}
+		} finally {
+			TigerTeamClusterService.defaultLanPort = TigerTeamClusterService.DEFAULT_LAN_PORT;
+			busy.close();
 		}
 	}
 

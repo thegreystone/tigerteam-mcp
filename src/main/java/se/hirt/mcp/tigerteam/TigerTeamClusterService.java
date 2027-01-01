@@ -64,6 +64,7 @@ import se.hirt.mcp.tigerteam.TigerTeamMdnsService.AdvertisedHub;
 import se.hirt.mcp.tigerteam.TigerTeamMdnsService.DiscoveredPeer;
 import se.hirt.mcp.tigerteam.TigerTeamModel.AccessLevel;
 import se.hirt.mcp.tigerteam.TigerTeamModel.AgentInfo;
+import se.hirt.mcp.tigerteam.TigerTeamModel.BallotRequest;
 import se.hirt.mcp.tigerteam.TigerTeamModel.ChannelAgentRef;
 import se.hirt.mcp.tigerteam.TigerTeamModel.ChannelEvent;
 import se.hirt.mcp.tigerteam.TigerTeamModel.ChannelMember;
@@ -106,6 +107,7 @@ import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.net.InetAddress;
 import java.net.URI;
+import java.net.URLEncoder;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
@@ -144,6 +146,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BooleanSupplier;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
@@ -482,6 +485,17 @@ public class TigerTeamClusterService {
 	private volatile SelfSignedTlsIdentity tlsIdentity;
 	private volatile LanListener lanTlsServer;
 	static final int DEFAULT_LAN_PORT = 18089;
+	/** Tests use another one, because a server on this machine can have the real one. */
+	static volatile int defaultLanPort = DEFAULT_LAN_PORT;
+	/** What to do about a busy port. See {@link LanPort}. */
+	private final LanPort lanPort = new LanPort();
+	private final java.util.concurrent.locks.ReentrantLock lanPortCheck = new java.util.concurrent.locks.ReentrantLock();
+	// Another process has the port, so this one has no LAN listener and cannot become Hub.
+	private volatile boolean withoutLanPort;
+	// A new store could not start its first Hub at boot, because it had no port yet.
+	private volatile boolean freshWithoutLanPort;
+	/** The number of this process as owner of the port, or null. */
+	private volatile Long lanOwner;
 	// Vert.x can share a bound port between servers in one JVM. Each cluster identity must own its listener,
 	// so the port is reserved once, for the anchor socket, and its other sockets do not reserve it again.
 	private static final Set<Integer> BOUND_LAN_PORTS = ConcurrentHashMap.newKeySet();
@@ -620,7 +634,7 @@ public class TigerTeamClusterService {
 		if (listener == null || listener.wildcard)
 			return List.of();
 		int port = listener.actualPort();
-		if (port != config.lanPort().filter(p -> p > 0).orElse(DEFAULT_LAN_PORT))
+		if (port != config.lanPort().filter(p -> p > 0).orElse(defaultLanPort))
 			return List.of();
 		return OperatorAddresses.select(listener.secondaries.keySet(), port, OperatorAddresses::virtualInterface);
 	}
@@ -847,6 +861,7 @@ public class TigerTeamClusterService {
 			Runnable close = () -> {
 				hubStreams.remove(resp);
 				versionStreams.remove(resp);
+				reverseVotes.closed(resp);
 				unsub.run();
 			};
 			resp.closeHandler(v -> close.run());
@@ -854,6 +869,8 @@ public class TigerTeamClusterService {
 			hubStreams.add(resp);
 			if ("1".equals(ctx.request().getHeader(CAPABILITY)))
 				versionStreams.add(resp);
+			if (votesInReverse())
+				reverseVotes.opened(resp, ctx.request().getParam("storage"), ctx.request().getParam("caps"));
 			if (mode != ClusterMode.HUB) {
 				close.run();
 				resp.end();
@@ -918,6 +935,7 @@ public class TigerTeamClusterService {
 							"Heartbeat epoch " + hb.epoch() + " exceeds Hub epoch " + this.epoch);
 				}
 				store.recordNodeHeartbeat(hb, System.currentTimeMillis(), store.defaultLeaseDurationMs(), tlsServer);
+				reachability.heard(hb.storageInstanceId());
 				return Map.of("ok", true, "hubNodeId", nodeId, "epoch", epoch);
 			}, false).onSuccess(res -> writeJson(ctx, 200, res)).onFailure(err -> writeError(ctx, err));
 		});
@@ -969,8 +987,17 @@ public class TigerTeamClusterService {
 				return;
 			ctx.vertx()
 					.executeBlocking(
-							() -> merge().handle(mapper.readValue(ctx.body().asString(), ReconcileRequest.class)),
+							() -> merge().handle(mapper.readValue(ctx.body().asString(), ReconcileRequest.class),
+									tlsServer && fromThisMachine(ctx)),
 							false)
+					.onSuccess(res -> writeJson(ctx, 200, res)).onFailure(err -> writeError(ctx, err));
+		});
+
+		router.post(ReverseVotes.PATH).handler(bodyHandler).handler(ctx -> {
+			if (!authorizeClusterRequest(ctx, tlsServer, true) || !requireActiveHubForClusterEndpoint(ctx))
+				return;
+			ctx.vertx()
+					.executeBlocking(() -> ballot(mapper.readValue(ctx.body().asString(), BallotRequest.class)), false)
 					.onSuccess(res -> writeJson(ctx, 200, res)).onFailure(err -> writeError(ctx, err));
 		});
 
@@ -1180,6 +1207,8 @@ public class TigerTeamClusterService {
 								+ store.dataDirPath() + ". With TIGERTEAM_CLUSTER_ENABLED=false, only one can."
 								+ " Stop the other one, or set another TIGERTEAM_DATA_DIR");
 				}
+				// The process before this one has given the port up. Nobody else can be Hub here.
+				openLanPortForOnlyProcess();
 				startOwnTermLocked(this.epoch);
 				bootstrapped.set(true);
 				sendOrRecordHeartbeat();
@@ -1231,6 +1260,7 @@ public class TigerTeamClusterService {
 		scheduleSafeFixedDelay("heartbeat", this::sendOrRecordHeartbeat, hbSec, hbSec);
 		scheduleSafeFixedDelay("spoke-health", this::checkSpokeHubHealth, 2, 2);
 		alone().restart();
+		scheduleSafeFixedDelay("reachability", () -> background(reachability::tick), 2, 2);
 		scheduleSafeFixedDelay("alone", () -> background(alone()::tick), 1, 1);
 		scheduleSafeFixedDelay("carry-over", () -> background(() -> {
 			carryOver().tick();
@@ -1347,18 +1377,18 @@ public class TigerTeamClusterService {
 		try {
 			tlsIdentity = TigerTeamTlsAndAuth.generateSelfSignedIdentity(nodeId);
 			var requested = config.lanPort();
-			int port = requested.orElse(DEFAULT_LAN_PORT);
+			int port = requested.orElse(defaultLanPort);
 			if (port < 0 || port > 65535)
 				throw new IllegalArgumentException("Invalid LAN port " + port);
-			try {
-				lanTlsServer = bindLan(port);
-			} catch (Exception e) {
-				if (requested.isPresent() || !isBindConflict(e))
-					throw e;
-				LOG.infof("LAN port %d is busy, using an ephemeral port", DEFAULT_LAN_PORT);
+			if (port == 0)
 				lanTlsServer = bindLan(0);
-			}
+			else
+				openLanPortAtStart(port, requested.isPresent());
 			detectLocalAddresses();
+			if (lanTlsServer == null) {
+				LOG.infof("Another process has LAN port %d of this machine, so this one opens none", port);
+				return;
+			}
 			LOG.infof("Encrypted TLS 1.3 LAN cluster listener active on %s, port %d (cert SHA-256=%s...)",
 					lanTlsServer.describe(), lan.port(), tlsIdentity.certSha256Hex().substring(0, 16));
 		} catch (Exception e) {
@@ -1612,33 +1642,355 @@ public class TigerTeamClusterService {
 		}
 	}
 
-	private void tryDefaultPort() {
-		if (lanTlsServer == null || lan.port() == DEFAULT_LAN_PORT || config.lanPort().isPresent())
-			return;
-		LanListener next;
+	/** The port that all processes of this store share, or 0 if each one uses its own. */
+	private int sharedLanPort() {
+		return operatorOnly || !isLanModeEnabled() ? 0 : config.lanPort().orElse(defaultLanPort);
+	}
+
+	/**
+	 * Whether another process has the LAN port, so that this one has no listener. Then it cannot
+	 * become Hub, because no other machine could reach it.
+	 */
+	boolean withoutLanPort() {
+		return withoutLanPort;
+	}
+
+	private void requireLanPort() {
+		if (withoutLanPort)
+			throw new IllegalStateException(
+					"Another process on this machine has the LAN port, so only that one can become Hub");
+	}
+
+	private boolean hasSharedLanPort() {
+		LanListener listener = lanTlsServer;
+		int port = sharedLanPort();
+		return listener != null && port > 0 && listener.actualPort() == port;
+	}
+
+	private Long numberLanPort() {
 		try {
-			next = bindLan(DEFAULT_LAN_PORT);
-		} catch (Exception e) {
-			if (!isBindConflict(e))
-				LOG.debug("Could not take over default LAN port", e);
-			return;
+			return store.claimLanPort();
+		} catch (IllegalStateException e) {
+			// The next check tries again. Until then the Hub treats this process like one of an older version.
+			LOG.warn(e.getMessage(), e);
+			return null;
 		}
-		synchronized (electionLock) {
-			if (shuttingDown.get() || mode == ClusterMode.HUB || lanTlsServer == null) {
-				closeLan(next);
+	}
+
+	private void openLanPortAtStart(int port, boolean fixed) throws Exception {
+		for (int attempt = 1;; attempt++) {
+			try {
+				lanTlsServer = bindLan(port);
+				lanOwner = numberLanPort();
+				return;
+			} catch (Exception e) {
+				if (!isBindConflict(e))
+					throw e;
+				var holder = lanPortHolder(port);
+				// It may be starting or stopping right now.
+				if (holder == LanPort.Holder.SILENT && attempt < (fixed ? 3 : 2))
+					continue;
+				if (fixed && holder != LanPort.Holder.SIBLING)
+					throw e;
+				if (lanPort.heard(holder, System.nanoTime()) == LanPort.Step.RANDOM_PORT) {
+					LOG.infof("LAN port %d is busy, using an ephemeral port", port);
+					lanTlsServer = bindLan(0);
+				} else
+					withoutLanPort = true;
 				return;
 			}
-			retiringLanServer = lanTlsServer;
-			lanTlsServer = next;
-			detectLocalAddresses();
-			advertiseVoter();
+		}
+	}
+
+	/** With {@code TIGERTEAM_CLUSTER_ENABLED=false} no other process can take over as Hub. */
+	private void openLanPortForOnlyProcess() {
+		if (!withoutLanPort)
+			return;
+		checkLanPort();
+		if (!withoutLanPort)
+			return;
+		try {
+			installLan(bindLan(0), null);
+		} catch (Exception e) {
+			throw new IllegalStateException("Failed to start TLS 1.3 LAN cluster listener", e);
+		}
+	}
+
+	/** Asks who has the port. The answer has to be signed. */
+	private LanPort.Holder lanPortHolder(int port) {
+		return CompletableFuture.supplyAsync(() -> askLanPort("https://127.0.0.1:" + port), probes())
+				// The signed request may need a hello first.
+				.completeOnTimeout(LanPort.Holder.SILENT, 1500, TimeUnit.MILLISECONDS)
+				.exceptionally(e -> LanPort.Holder.SILENT).join();
+	}
+
+	private LanPort.Holder askLanPort(String url) {
+		try {
+			var reply = sendClusterRequest(url, "GET", "/api/cluster/health", null, Duration.ofMillis(700),
+					HttpResponse.BodyHandlers.ofString(), null, 0L, Map.of());
+			if (reply.statusCode() != 200)
+				return holderFor(reply.statusCode());
+			HubHealth h;
 			try {
-				clusterScheduler.schedule(this::closeRetiringLan, 2 * store.defaultLeaseDurationMs(),
-						TimeUnit.MILLISECONDS);
-			} catch (java.util.concurrent.RejectedExecutionException stopping) {
-				closeRetiringLan();
+				h = mapper.readValue(reply.body(), HubHealth.class);
+			} catch (RuntimeException notHealth) {
+				return LanPort.Holder.OTHER;
+			}
+			if (!store.storageInstanceId().equals(h.storageInstanceId()))
+				return LanPort.Holder.OTHER;
+			return knowsSinglePort(reconcileSupport) && h.reconcile() != null
+					&& knowsSinglePort(h.reconcile().version()) ? LanPort.Holder.SIBLING : LanPort.Holder.OLDER_SIBLING;
+		} catch (InterruptedException e) {
+			Thread.currentThread().interrupt();
+			return LanPort.Holder.SILENT;
+		} catch (HelloRefusedException e) {
+			return holderFor(e.status);
+		} catch (ProtocolVersionMismatchException e) {
+			return LanPort.Holder.OLDER_SIBLING;
+		} catch (javax.net.ssl.SSLException e) {
+			// A connection that ends during the handshake says nothing about who is there.
+			return brokenConnection(e) ? LanPort.Holder.SILENT : LanPort.Holder.OTHER;
+		} catch (SecurityException e) {
+			// It does not know the token of this cluster.
+			return LanPort.Holder.OTHER;
+		} catch (IOException e) {
+			return LanPort.Holder.SILENT;
+		}
+	}
+
+	private static boolean knowsSinglePort(Integer support) {
+		return support != null && support >= ClusterMerge.SINGLE_PORT;
+	}
+
+	private static LanPort.Holder holderFor(int status) {
+		return status == HTTP_UPGRADE_REQUIRED ? LanPort.Holder.OLDER_SIBLING
+				// It has a problem or too much to do.
+				: status >= 500 || status == 429 ? LanPort.Holder.SILENT : LanPort.Holder.OTHER;
+	}
+
+	private static boolean brokenConnection(Throwable error) {
+		for (Throwable t = error; t != null; t = t.getCause())
+			if (t instanceof java.io.EOFException || t instanceof java.net.SocketException
+					|| t instanceof java.nio.channels.ClosedChannelException)
+				return true;
+		return false;
+	}
+
+	/**
+	 * Takes the LAN port of this machine if it is free, and otherwise asks who has it. Runs every
+	 * five seconds, before a campaign, and when a Hub on this machine is gone. Not under
+	 * {@link #electionLock}, because it waits for an answer.
+	 */
+	void checkLanPort() {
+		int port = sharedLanPort();
+		if (port == 0 || shuttingDown.get() || lanTlsServer == null && !withoutLanPort)
+			return;
+		// Another thread already asks.
+		if (!lanPortCheck.tryLock())
+			return;
+		try {
+			if (hasSharedLanPort()) {
+				if (lanOwner == null)
+					lanOwner = numberLanPort();
+				return;
+			}
+			// Another address would cut off the Spokes of this Hub.
+			if (mode == ClusterMode.HUB)
+				return;
+			LanListener next;
+			try {
+				next = bindLan(port);
+			} catch (Exception e) {
+				if (isBindConflict(e))
+					followLanPortHolder(port);
+				else
+					LOG.debug("Could not take over the LAN port", e);
+				return;
+			}
+			if (installLan(next, numberLanPort())) {
+				lanPort.taken();
+				LOG.infof("This process now has LAN port %d of this machine", port);
+			}
+		} finally {
+			lanPortCheck.unlock();
+		}
+	}
+
+	private void followLanPortHolder(int port) {
+		switch (lanPort.heard(lanPortHolder(port), System.nanoTime())) {
+		case NO_LISTENER -> {
+			if (lanTlsServer != null && installLan(null, null))
+				LOG.infof("Another process has LAN port %d again, so this one closes its own port", port);
+		}
+		case RANDOM_PORT -> {
+			// A fixed port is the only one the user wants.
+			if (lanTlsServer != null || config.lanPort().isPresent())
+				return;
+			try {
+				if (installLan(bindLan(0), null))
+					LOG.infof("LAN port %d is busy, using port %d", port, lan.port());
+			} catch (Exception e) {
+				LOG.warn("Cannot open a LAN listener", e);
 			}
 		}
+		case WAIT -> {
+		}
+		}
+	}
+
+	/** Replaces the listener. The previous one still answers for two leases. */
+	private boolean installLan(LanListener next, Long claim) {
+		LanListener old;
+		synchronized (electionLock) {
+			if (shuttingDown.get() || mode == ClusterMode.HUB) {
+				closeLan(next);
+				return false;
+			}
+			old = retiringLanServer;
+			retiringLanServer = lanTlsServer;
+			lanTlsServer = next;
+			withoutLanPort = next == null;
+			lanOwner = claim;
+			detectLocalAddresses();
+			advertiseVoter();
+			if (retiringLanServer != null) {
+				LanListener retiring = retiringLanServer;
+				try {
+					clusterScheduler.schedule(() -> closeRetiringLan(retiring), 2 * store.defaultLeaseDurationMs(),
+							TimeUnit.MILLISECONDS);
+				} catch (java.util.concurrent.RejectedExecutionException stopping) {
+					closeRetiringLan(retiring);
+				}
+			}
+		}
+		closeLan(old);
+		return true;
+	}
+
+	private void closeRetiringLan(LanListener expected) {
+		synchronized (electionLock) {
+			if (retiringLanServer != expected)
+				return;
+			retiringLanServer = null;
+		}
+		closeLan(expected);
+	}
+
+	// ── Without the LAN port ───────────────────────────────────────────────
+
+	private volatile long lanPortAskedNanos;
+	private volatile String lanPortAnswer = "";
+
+	/**
+	 * Asks the process with the LAN port to look for a Hub or to become one, at most once per
+	 * second.
+	 *
+	 * @return why there is no Hub yet, or an empty string
+	 */
+	String askPortHolder() {
+		synchronized (lanPort) {
+			long now = System.nanoTime();
+			if (lanPortAskedNanos != 0 && now - lanPortAskedNanos < TimeUnit.MILLISECONDS.toNanos(900))
+				return lanPortAnswer;
+			lanPortAskedNanos = now;
+		}
+		var self = new HistorySide(store.storageInstanceId(), nodeId, localBaseUrl, mode, null, null, null, null, null,
+				null, null, null, null, null, null);
+		var reply = reconcile("https://127.0.0.1:" + sharedLanPort(),
+				new ReconcileRequest(store.clusterId(), ClusterMerge.LOCAL_NEEDED, self, null, null, null), 1500);
+		String answer = reply.reason() == null ? "" : reply.reason();
+		if (reply.ok() && reply.side() != null && isRemotePeerUrl(reply.side().url())) {
+			String url = stripTrailingSlash(reply.side().url());
+			HubHealth h = health(url, 700);
+			if (h != null && h.mode() == ClusterMode.HUB && isCompatibleCluster(h.clusterId()))
+				considerHub(url, h);
+		} else if (!reply.ok())
+			answer = "The TigerTeam process with the LAN port of this machine starts no Hub: " + answer;
+		lanPortAnswer = answer;
+		return answer;
+	}
+
+	/** Another process of this store needs a Hub, but cannot become one. */
+	ReconcileReply neededHere() {
+		if (mode == ClusterMode.HUB)
+			return hubFor(nodeId, localBaseUrl);
+		if (withoutLanPort)
+			return new ReconcileReply(false, "it does not have the port any more", null, null);
+		String url = activeHubUrl;
+		HubHealth h = isRemotePeerUrl(url) ? health(url, 700) : null;
+		if (h != null && h.mode() == ClusterMode.HUB && isCompatibleCluster(h.clusterId())
+				&& !isSameClusterStaleEpoch(h))
+			return hubFor(h.nodeId(), url);
+		// The caller does not wait for a second answer of a Hub that is gone.
+		reloadReadiness(url);
+		alone().demand();
+		background(this::triggerFailoverElection);
+		if (mode == ClusterMode.HUB)
+			return hubFor(nodeId, localBaseUrl);
+		boolean ready;
+		synchronized (electionLock) {
+			ready = canPromoteLocalStoreLocked(freshWithoutLanPort);
+		}
+		return ready ? new ReconcileReply(true, alone().notice(), null, null)
+				: new ReconcileReply(false, "This store has no complete copy of the channels yet.", null, null);
+	}
+
+	private ReconcileReply hubFor(String node, String url) {
+		return new ReconcileReply(true, null, new HistorySide(store.storageInstanceId(), node, url, ClusterMode.HUB,
+				null, null, null, null, null, null, null, null, null, null, null), null);
+	}
+
+	/**
+	 * Another process of this store can have completed the copy in the shared database. This gives
+	 * the process with the port what a restart would give it, and nothing more. Not while it
+	 * follows a live Hub or copies rows itself.
+	 */
+	private void reloadReadiness() {
+		reloadReadiness(null);
+	}
+
+	/**
+	 * @param gone
+	 *            a Hub that did not answer just now, or null
+	 */
+	private void reloadReadiness(String gone) {
+		String url;
+		long term;
+		synchronized (electionLock) {
+			if (!mayReloadReadinessLocked())
+				return;
+			url = activeHubUrl;
+			term = activeHubEpoch;
+		}
+		HubHealth h = isRemotePeerUrl(url) && !url.equals(gone) && !recentlyUnreachable(url) ? health(url, 700) : null;
+		if (h != null && h.mode() == ClusterMode.HUB && isCompatibleCluster(h.clusterId())
+				&& !isSameClusterStaleEpoch(h))
+			return;
+		synchronized (electionLock) {
+			if (!mayReloadReadinessLocked() || term != activeHubEpoch || !Objects.equals(url, activeHubUrl))
+				return;
+			var persisted = store.readPersistedReplicaState();
+			if (!persisted.hasDurableVerifiedState())
+				return;
+			verifiedReplicaReady = true;
+			replicaFresh = store.replicaHead().fresh(persisted.verifiedLogEpoch());
+			verifiedLocalSeq = persisted.globalLastSeq();
+		}
+	}
+
+	private boolean mayReloadReadinessLocked() {
+		return !shuttingDown.get() && mode != ClusterMode.HUB && lanTlsServer != null && !operatorOnly
+				&& !canPromoteLocalStoreLocked(false) && !replicaSync.importing();
+	}
+
+	/** Follows a Hub that answers now. */
+	private boolean followKnownHub() {
+		prepareDiscovery(150, true);
+		HubCandidate hub = findBestReachableLocalOrVoterHub(null, null);
+		if (hub == null)
+			return false;
+		becomeSpoke(hub.health().nodeId(), hub.url(), hub.health().epoch(), hub.health().storageInstanceId());
+		return true;
 	}
 
 	private void closeRetiringLan() {
@@ -2070,19 +2422,20 @@ public class TigerTeamClusterService {
 		TigerTeamMdnsService mdns = this.mdnsService;
 		List<DiscoveredPeer> peers = mdns != null ? new ArrayList<>(mdns.discoveredPeers()) : List.of();
 		long nowMs = System.currentTimeMillis();
+		var voters = hub != null ? hub.voters()
+				: mode == ClusterMode.HUB ? reachability.view(store.voterList(nowMs)) : null;
 		// listNodes checks lease expiry at read time. Leave the write sweep to the heartbeat.
 		return new ClusterStatus(nodeId, mode, epoch, store.globalLastEventSeq(), localBaseUrl, lan.url(),
 				isLanModeEnabled(), activeHubNodeId, activeHubUrl, config.heartbeatIntervalSeconds(),
 				config.leaseTimeoutSeconds(), hub != null ? hub.nodes() : store.listNodes(nowMs), mdns != null, peers,
 				localProtocolVersion, localMinProtocolVersion,
 				mode == ClusterMode.HUB ? store.hasLiveVoterMajority(nowMs) : null, store.backupError(),
-				hub != null || mode == ClusterMode.HUB ? "HUB" : "LOCAL", replicationMetrics(), notice(nowMs),
-				store.historyCopies(),
-				hub != null ? hub.voters() : mode == ClusterMode.HUB ? store.voterList(nowMs) : null);
+				hub != null || mode == ClusterMode.HUB ? "HUB" : "LOCAL", replicationMetrics(), notice(nowMs, voters),
+				store.historyCopies(), voters);
 	}
 
 	/** What a person should know about the state of the cluster, or null. */
-	private String notice(long nowMs) {
+	private String notice(long nowMs, List<TigerTeamModel.VoterInfo> voters) {
 		List<String> texts = new ArrayList<>();
 		if (mode == ClusterMode.HUB) {
 			if (!store.hasLiveVoterMajority(nowMs)) {
@@ -2092,6 +2445,10 @@ public class TigerTeamClusterService {
 			texts.add(merge().notice());
 		} else
 			texts.add(alone().notice());
+		texts.addAll(Reachability.notices(voters));
+		int port = sharedLanPort();
+		if (port > 0)
+			texts.add(lanPort.notice(port, WorkingAlone.host(nodeId), lan.port()));
 		String text = String.join(" ", texts.stream().filter(t -> !t.isEmpty()).toList());
 		return text.isEmpty() ? null : text;
 	}
@@ -3240,15 +3597,18 @@ public class TigerTeamClusterService {
 			return;
 		if (operatorOnly && lanTlsServer == null)
 			startOperatorTlsServer();
+		checkLanPort();
 		LanListener listener = lanTlsServer;
-		if (listener == null || !(operatorOnly || isLanModeEnabled()))
+		if (listener == null && !withoutLanPort || !(operatorOnly || isLanModeEnabled()))
 			return;
-		String boundBefore = listener.describe();
-		listener.follow(lanBindPlan());
-		if (operatorOnly)
-			return;
-		if (!boundBefore.equals(listener.describe()))
-			networkChanged();
+		if (listener != null) {
+			String boundBefore = listener.describe();
+			listener.follow(lanBindPlan());
+			if (operatorOnly)
+				return;
+			if (!boundBefore.equals(listener.describe()))
+				networkChanged();
+		}
 		var mdns = mdnsService;
 		if (mdns != null) {
 			if (mdns.refreshInterfaces())
@@ -3303,6 +3663,7 @@ public class TigerTeamClusterService {
 
 	private void discoverOrElectHub(int waitWindowMs, boolean initialBoot) {
 		prepareDiscovery(waitWindowMs, false);
+		reloadReadiness();
 		SpokeTransition transition;
 		synchronized (electionLock) {
 			transition = discoverOrElectHubLocked(initialBoot, false);
@@ -3392,10 +3753,17 @@ public class TigerTeamClusterService {
 			}
 		}
 
+		if (withoutLanPort) {
+			if (initialBoot)
+				freshWithoutLanPort = freshAtBootStart;
+			// The campaign only looks for a Hub then, and asks the process with the port for one.
+			return new SpokeTransition(null, null, false, true);
+		}
+
 		// 4. Refuse promoting an unverified standby replica (both on initial boot of an interrupted or
 		// unverified replica and during runtime failover); only genuinely fresh uninitialized stores may
 		// bootstrap a brand-new standalone cluster without prior verified state.
-		if (!canPromoteLocalStoreLocked(freshAtBootStart)) {
+		if (!canPromoteLocalStoreLocked(freshAtBootStart || freshWithoutLanPort)) {
 			LOG.warnf(
 					"Hub %s (%s) is unreachable, and local store does not hold a verified replica; "
 							+ "staying in SPOKE mode rather than promoting an unverified replica.",
@@ -3770,7 +4138,8 @@ public class TigerTeamClusterService {
 		joinOfferedNanos = System.nanoTime();
 		if (mode == ClusterMode.SPOKE)
 			alone().hubAnswered(h);
-		background(() -> merge().meet(url, h));
+		// Without the port nobody could call this process during the round. The one that has it meets the Hub.
+		background(withoutLanPort ? this::askPortHolder : () -> merge().meet(url, h));
 		return true;
 	}
 
@@ -3843,12 +4212,209 @@ public class TigerTeamClusterService {
 	}
 
 	List<HubHealth> healths(List<String> urls) {
-		var calls = urls.stream().map(url -> healthAsync(url, 500)).toList();
+		return healths(urls, 500);
+	}
+
+	List<HubHealth> healths(List<String> urls, long millis) {
+		var calls = urls.stream().map(url -> healthAsync(url, millis)).toList();
 		return calls.stream().map(CompletableFuture::join).filter(Objects::nonNull).toList();
 	}
 
-	List<VoteResponse> votes(List<ClusterVoter> peers, VoteRequest ballot) {
-		return parallelBallot(peers, peer -> requestVote(peer, ballot));
+	/** The votes that arrive within this time. */
+	List<VoteResponse> votes(List<ClusterVoter> peers, VoteRequest ballot, long millis) {
+		var calls = peers.stream().map(peer -> later(() -> requestVote(peer, ballot, millis))
+				.completeOnTimeout(null, millis, TimeUnit.MILLISECONDS).exceptionally(e -> null)).toList();
+		return calls.stream().map(CompletableFuture::join).filter(Objects::nonNull).toList();
+	}
+
+	// ── The way to the voters ──────────────────────────────────────────────
+
+	private volatile Predicate<String> otherMachineForTest;
+	private final Reachability reachability = new Reachability(new Reachability.Node() {
+		@Override
+		public boolean serving() {
+			return TigerTeamClusterService.this.serving();
+		}
+
+		@Override
+		public long epoch() {
+			return epoch;
+		}
+
+		@Override
+		public List<TigerTeamModel.VoterInfo> voters() {
+			return store.voterList(System.currentTimeMillis());
+		}
+
+		@Override
+		public CompletableFuture<HubHealth> healthAsync(String url, long millis) {
+			return TigerTeamClusterService.this.healthAsync(url, millis);
+		}
+
+		@Override
+		public boolean otherMachine(String url) {
+			var forTest = otherMachineForTest;
+			if (forTest != null)
+				return forTest.test(url);
+			String host = hostOf(url);
+			return !host.isEmpty() && !host.equals(hostOf(advertisedClusterUrl()))
+					&& !TigerTeamTlsAndAuth.isLoopbackHost(host);
+		}
+
+		@Override
+		public Set<String> reverseVoters() {
+			return votersWithStream().keySet();
+		}
+	});
+
+	Reachability reachability() {
+		return reachability;
+	}
+
+	/** All test nodes have the same address. */
+	void setOtherMachineForTest(Predicate<String> other) {
+		otherMachineForTest = other;
+	}
+
+	private static String hostOf(String url) {
+		try {
+			String host = url == null ? null : URI.create(url).getHost();
+			return host == null ? "" : host.toLowerCase(Locale.ROOT);
+		} catch (IllegalArgumentException damaged) {
+			return "";
+		}
+	}
+
+	// ── Votes over the stream of the voter ─────────────────────────────────
+
+	private final ReverseVotes reverseVotes = new ReverseVotes();
+	private volatile boolean reverseVotesForTest = true;
+
+	/**
+	 * Without this, the node acts like one of the same version whose stream lacks the capability.
+	 */
+	void setReverseVotesForTest(boolean offered) {
+		reverseVotesForTest = offered;
+	}
+
+	private boolean votesInReverse() {
+		Integer support = reconcileSupport;
+		return support != null && support >= ClusterMerge.SINGLE_PORT;
+	}
+
+	ReverseVotes reverseVotes() {
+		return reverseVotes;
+	}
+
+	/**
+	 * The voters that can answer over their stream. Only a Hub with a live majority asks this way,
+	 * because the other rounds need every store in reach of both sides.
+	 */
+	Map<String, ClusterVoter> reverseVoters(String except) {
+		if (reverseVotes.stores().isEmpty() || mode != ClusterMode.HUB
+				|| !store.hasLiveVoterMajority(System.currentTimeMillis()))
+			return Map.of();
+		var found = votersWithStream();
+		found.remove(except);
+		return found;
+	}
+
+	private Map<String, ClusterVoter> votersWithStream() {
+		Map<String, ClusterVoter> found = new LinkedHashMap<>();
+		var open = votesInReverse() ? reverseVotes.stores() : Set.<String> of();
+		for (ClusterVoter v : open.isEmpty() ? List.<ClusterVoter> of() : store.listClusterVoters()) {
+			String id = v.storageInstanceId();
+			if (open.contains(id) && !id.equals(store.storageInstanceId()) && v.reconcile() != null
+					&& v.reconcile() >= ClusterMerge.SINGLE_PORT)
+				found.put(id, v);
+		}
+		return found;
+	}
+
+	private TigerTeamModel.BallotReply ballot(BallotRequest request) {
+		if (request == null || request.step() == null || request.storageId() == null)
+			throw new IllegalArgumentException("A step and a storage ID are required");
+		return switch (request.step()) {
+		case ReverseVotes.FETCH -> {
+			long term = epoch;
+			yield new TigerTeamModel.BallotReply(true, reverseVotes.workFor(request.storageId()),
+					merge().startedBy(term) == null ? null : announcement(term));
+		}
+		case ReverseVotes.REPLY ->
+			new TigerTeamModel.BallotReply(reverseVotes.accept(request, store.clusterId()), null, null);
+		default -> throw new IllegalArgumentException("Unknown step " + request.step());
+		};
+	}
+
+	/** This node as a voter that its Hub cannot call. */
+	private final ReverseVotes.Voter reverseVoter = new ReverseVotes.Voter() {
+		@Override
+		public String nodeId() {
+			return TigerTeamClusterService.this.nodeId();
+		}
+
+		@Override
+		public HubHealth health() {
+			return readLocalHealth();
+		}
+
+		@Override
+		public VoteResponse vote(VoteRequest ballot) {
+			var pending = new AtomicBoolean(true);
+			incomingVotes.incrementAndGet();
+			try {
+				return handleVoteRequest(ballot, false, -1);
+			} finally {
+				finishIncomingVote(pending);
+			}
+		}
+
+		@Override
+		public TigerTeamModel.BallotReply call(String hubUrl, BallotRequest request) {
+			try {
+				var response = sendClusterRequest(hubUrl, "POST", ReverseVotes.PATH, mapper.writeValueAsBytes(request),
+						Duration.ofMillis(1000), HttpResponse.BodyHandlers.ofString(), null, 0L,
+						Map.of("Content-Type", "application/json"));
+				if (response.statusCode() == 200)
+					return mapper.readValue(response.body(), TigerTeamModel.BallotReply.class);
+				LOG.debugf("%s at %s got HTTP %d", request.step(), hubUrl, response.statusCode());
+			} catch (InterruptedException e) {
+				Thread.currentThread().interrupt();
+			} catch (Exception e) {
+				LOG.debugf("%s at %s failed: %s", request.step(), hubUrl, e.toString());
+			}
+			return null;
+		}
+
+		@Override
+		public void announced(LeaderAnnouncement announcement) {
+			// The Hub sends it with every answer. Only a new epoch is news.
+			if (mode == ClusterMode.SPOKE && announcement.leaderEpoch() > activeHubEpoch)
+				handleLeaderAnnouncement(announcement);
+		}
+
+		@Override
+		public void background(Runnable task) {
+			TigerTeamClusterService.this.background(task);
+		}
+	};
+
+	/** The stream tells the Hub which store reads it, and that this store can vote over it. */
+	private String streamPath() {
+		return !votesInReverse() || !reverseVotesForTest ? "/api/cluster/stream"
+				: "/api/cluster/stream?storage=" + URLEncoder.encode(store.storageInstanceId(), StandardCharsets.UTF_8)
+						+ "&node=" + URLEncoder.encode(nodeId, StandardCharsets.UTF_8) + "&caps="
+						+ ReverseVotes.CAPABILITY;
+	}
+
+	/**
+	 * Like {@link #reconcile}, but it never waits longer, also if the connection has to be checked
+	 * first.
+	 */
+	ReconcileReply reconcileWithin(String url, ReconcileRequest request, long millis) {
+		return later(() -> reconcile(url, request, millis)).completeOnTimeout(
+				new ReconcileReply(false, url + " did not answer " + request.step() + " in time", null, null), millis,
+				TimeUnit.MILLISECONDS).join();
 	}
 
 	/** Never null. If the other store cannot be reached, the reason says so. */
@@ -3883,13 +4449,19 @@ public class TigerTeamClusterService {
 				if (!hint.storageInstanceId().equals(except) && isRemotePeerUrl(hint.baseUrl()))
 					calls.computeIfAbsent(stripTrailingSlash(hint.baseUrl()), url -> healthAsync(url, 700));
 		Map<String, ClusterMerge.Near> found = new LinkedHashMap<>();
+		int port = sharedLanPort();
+		String preferred = ":" + (port > 0 ? port : defaultLanPort);
 		calls.forEach((url, call) -> {
 			HubHealth h = call.join();
 			String id = h == null ? null : h.storageInstanceId();
 			if (id != null && !id.isBlank() && !id.equals(except) && !id.equals(store.storageInstanceId())
 					&& h.mode() != ClusterMode.HUB && store.clusterId().equals(h.clusterId()))
-				found.putIfAbsent(id, new ClusterMerge.Near(new ClusterVoter(id, h.nodeId(), url, null,
-						h.reconcile() == null ? null : h.reconcile().version()), h));
+				// Of several addresses, the one that a firewall most likely allows.
+				found.merge(id,
+						new ClusterMerge.Near(new ClusterVoter(id, h.nodeId(), url, null,
+								h.reconcile() == null ? null : h.reconcile().version()), h),
+						(first, other) -> !first.voter().clusterUrl().endsWith(preferred) && url.endsWith(preferred)
+								? other : first);
 		});
 		return List.copyOf(found.values());
 	}
@@ -3980,8 +4552,9 @@ public class TigerTeamClusterService {
 	 * Spoke needs the lock for it. As long as it holds the lock, it cannot import.
 	 */
 	boolean reserveEpoch(long target) {
+		reloadReadiness();
 		synchronized (electionLock) {
-			if (shuttingDown.get() || store.currentPersistedEpoch() >= target)
+			if (shuttingDown.get() || withoutLanPort || store.currentPersistedEpoch() >= target)
 				return false;
 			boolean held = holdsLocalHubFileLock(), reserved = false;
 			if (mode == ClusterMode.HUB ? !held : !canPromoteLocalStoreLocked(false) || !tryAcquireLocalHubFileLock())
@@ -4056,9 +4629,13 @@ public class TigerTeamClusterService {
 		}
 	}
 
+	private LeaderAnnouncement announcement(long term) {
+		return new LeaderAnnouncement(store.clusterId(), nodeId, store.storageInstanceId(), advertisedClusterUrl(),
+				term);
+	}
+
 	void announce(List<ClusterVoter> peers, long term) {
-		LeaderAnnouncement announcement = new LeaderAnnouncement(store.clusterId(), nodeId, store.storageInstanceId(),
-				advertisedClusterUrl(), term);
+		LeaderAnnouncement announcement = announcement(term);
 		for (ClusterVoter peer : peers)
 			background(() -> {
 				try {
@@ -4210,6 +4787,8 @@ public class TigerTeamClusterService {
 	/** Serves as Hub in a new epoch, without a vote. If that fails, nobody owns the directory. */
 	private void startOwnTermLocked(long floor) {
 		try {
+			// Before the epoch is used up.
+			requireLanPort();
 			promoteSelfToHubLocked(store.allocateNextHubEpoch(floor), Set.of(), Map.of(), 0);
 		} finally {
 			if (mode != ClusterMode.HUB)
@@ -4224,6 +4803,7 @@ public class TigerTeamClusterService {
 			throw new IllegalStateException("Refusing to promote local node " + nodeId
 					+ " with superseded candidate epoch " + newEpoch + " below current epoch " + this.epoch);
 		}
+		requireLanPort();
 		// Waiting calls continue as soon as they see the mode. By then, everything that a Hub needs is saved.
 		long seq;
 		boolean stale;
@@ -4522,6 +5102,19 @@ public class TigerTeamClusterService {
 		}
 	}
 
+	/**
+	 * A Hub adds a store to the voters when a process reports a complete copy, and takes the
+	 * address of that process. Without the LAN port, this one has only a loopback address. A Hub
+	 * before 0.8.0 would keep it as long as this process runs. The sibling with the port reports
+	 * its copy too.
+	 */
+	private boolean leavesRegistrationToSibling() {
+		if (!withoutLanPort)
+			return false;
+		String own = store.storageInstanceId();
+		return store.listClusterVoters().stream().noneMatch(v -> own.equals(v.storageInstanceId()));
+	}
+
 	private void deliverHeartbeat(
 		List<ChannelAgentRef> active, List<ChannelAgentRef> disconnected, long nowMs, long leaseMs, boolean attaching) {
 
@@ -4545,7 +5138,7 @@ public class TigerTeamClusterService {
 			NodeHeartbeatRequest hb = new NodeHeartbeatRequest(nodeId, ClusterMode.HUB, epoch, localBaseUrl,
 					PlatformInfo.localOs(), PlatformInfo.localArch(), active, disconnected, store.storageInstanceId(),
 					advertisedClusterUrl(), localServerVersion(), localProtocolVersion, head.clusterId(),
-					head.taskStamp(), reconcileSupport, null, machineKeyForHeartbeat(), operatorAddresses());
+					head.taskStamp(), reconcileSupport, null, machineKeyForHeartbeat(), operatorAddresses(), lanOwner);
 			store.recordNodeHeartbeat(hb, nowMs, leaseMs);
 			long started = System.nanoTime();
 			if (skipAfterStall(lastSweepNanos, started, config.heartbeatIntervalSeconds())) {
@@ -4575,8 +5168,9 @@ public class TigerTeamClusterService {
 				PlatformInfo.localOs(), PlatformInfo.localArch(), active, disconnected, store.storageInstanceId(),
 				advertisedClusterUrl(), localServerVersion(), localProtocolVersion,
 				verifiedReplicaReady && proof != null ? proof.clusterId() : null,
-				proof == null ? null : proof.taskStamp(), reconcileSupport, complete ? proof.version() : null,
-				machineKeyForHeartbeat(), operatorAddresses());
+				proof == null ? null : proof.taskStamp(), reconcileSupport,
+				complete && !leavesRegistrationToSibling() ? proof.version() : null, machineKeyForHeartbeat(),
+				operatorAddresses(), lanOwner);
 		try {
 			byte[] payload = mapper.writeValueAsBytes(hb);
 			long heartbeatStart = System.nanoTime();
@@ -4751,6 +5345,7 @@ public class TigerTeamClusterService {
 				lastHubUnreachableAtMs = System.currentTimeMillis();
 			}
 			prepareDiscovery(Math.min(150, config.discoveryTimeoutMs()), false);
+			reloadReadiness();
 		}
 		SpokeTransition transition = null;
 		synchronized (electionLock) {
@@ -4945,11 +5540,14 @@ public class TigerTeamClusterService {
 	}
 
 	private VoteResponse requestVote(ClusterVoter peer, VoteRequest ballot) {
+		return requestVote(peer, ballot, 1800);
+	}
+
+	private VoteResponse requestVote(ClusterVoter peer, VoteRequest ballot, long millis) {
 		try {
-			// In a round, the voter may have to ask its own Hub twice.
 			HttpResponse<String> response = sendClusterRequest(peer.clusterUrl(), "POST", "/api/cluster/vote",
-					mapper.writeValueAsBytes(ballot), Duration.ofMillis(ballot.merge() == null ? 1800 : 3000),
-					HttpResponse.BodyHandlers.ofString(), null, 0L, Map.of("Content-Type", "application/json"));
+					mapper.writeValueAsBytes(ballot), Duration.ofMillis(millis), HttpResponse.BodyHandlers.ofString(),
+					null, 0L, Map.of("Content-Type", "application/json"));
 			if (response.statusCode() == 200) {
 				VoteResponse vote = mapper.readValue(response.body(), VoteResponse.class);
 				if (peer.storageInstanceId().equals(vote.voterStorageId()))
@@ -5047,14 +5645,23 @@ public class TigerTeamClusterService {
 		if (!campaignRunning.compareAndSet(null, progress))
 			return false;
 		try {
-			if (shuttingDown.get() || mode == ClusterMode.HUB || !isPeerElectionRpcEnabled())
+			if (shuttingDown.get() || mode == ClusterMode.HUB)
+				return false;
+			if (withoutLanPort)
+				checkLanPort();
+			if (withoutLanPort) {
+				// Also without election.lock, so that the process with the port gets its turn.
+				if (!followKnownHub() && alone().needed())
+					askPortHolder();
+				return false;
+			}
+			if (!isPeerElectionRpcEnabled())
 				return false;
 			if (!alone && deferStaleCampaign())
 				return false;
 			List<ChannelAgentRef> sessions = eventHub.activeLocalSessions();
 			store.recordLocalSessions(nodeId, sessions, System.currentTimeMillis());
-			int siblingDelay = lan.port() == DEFAULT_LAN_PORT ? 0
-					: !sessions.isEmpty() ? 30 : localHttpPort == 8089 ? 60 : 90;
+			int siblingDelay = hasSharedLanPort() ? 0 : !sessions.isEmpty() ? 30 : localHttpPort == 8089 ? 60 : 90;
 			if (siblingDelay != 0)
 				Thread.sleep(siblingDelay);
 			Path path = store.dataDirPath().resolve("election.lock").toAbsolutePath().normalize();
@@ -5092,12 +5699,8 @@ public class TigerTeamClusterService {
 		if (shuttingDown.get() || mode == ClusterMode.HUB)
 			return;
 		campaignHealth.clear();
-		prepareDiscovery(150, true);
-		HubCandidate hub = findBestReachableLocalOrVoterHub(null, null);
-		if (hub != null) {
-			becomeSpoke(hub.health().nodeId(), hub.url(), hub.health().epoch(), hub.health().storageInstanceId());
+		if (followKnownHub())
 			return;
-		}
 		if (merge().running() || System.nanoTime() - joinOfferedNanos < TimeUnit.SECONDS.toNanos(3)) {
 			// A Hub is there, but this store has a history of its own. The round decides, not an election.
 			deferCampaign(activeHubEpoch, activeHubNodeId);
@@ -5105,7 +5708,10 @@ public class TigerTeamClusterService {
 		}
 		if (!alone && System.currentTimeMillis() < Math.max(nextCampaignMs, unreachableUntilMs))
 			return;
-		tryDefaultPort();
+		checkLanPort();
+		if (withoutLanPort)
+			return;
+		reloadReadiness();
 		long generation = store.voterGeneration();
 		List<ClusterVoter> voters = store.listClusterVoters();
 		String own = store.storageInstanceId();
@@ -5502,9 +6108,10 @@ public class TigerTeamClusterService {
 		synchronized (electionLock) {
 			if (shuttingDown.get() || mode == ClusterMode.HUB || !Objects.equals(leader, activeHubNodeId))
 				return voteReply(false, true, ClusterMerge.OTHER_HUB);
+			// One read for both. Another process of this store may vote in the same round between two reads, and its
+			// vote must not look like one for a later epoch.
 			var state = store.readPersistedReplicaState();
-			objection = termObjection(req, state, store.currentPersistedEpoch(),
-					state.votedForEpoch() != req.candidateEpoch());
+			objection = termObjection(req, state, state.floor(), state.votedForEpoch() != req.candidateEpoch());
 			if (objection == null && !store.tryCastPersistedVote(req.candidateEpoch(), req.candidateNodeId()))
 				objection = "VOTE_NOT_STORED";
 			if (objection != null)
@@ -6351,7 +6958,9 @@ public class TigerTeamClusterService {
 
 	private void advertiseVoter() {
 		var mdns = mdnsService;
-		if (mdns != null && lan.port() > 0 && !shuttingDown.get()) {
+		if (mdns != null && withoutLanPort)
+			mdns.setAdvertisedVoter(null);
+		else if (mdns != null && lan.port() > 0 && !shuttingDown.get()) {
 			mdns.setAdvertisedVoter(new TigerTeamMdnsService.AdvertisedVoter(nodeId, store.storageInstanceId(),
 					hostLabel, lan.port(), localProtocolVersion, localMinProtocolVersion));
 		}
@@ -6932,8 +7541,8 @@ public class TigerTeamClusterService {
 		while (!shuttingDown.get() && mode == ClusterMode.SPOKE && targetHubUrl.equals(activeHubUrl)
 				&& Thread.currentThread() == spokeSseThread) {
 			try {
-				HttpResponse<InputStream> resp = sendClusterRequest(targetHubUrl, "GET", "/api/cluster/stream", null,
-						null, HttpResponse.BodyHandlers.ofInputStream(), expectedHubId, this.activeHubEpoch,
+				HttpResponse<InputStream> resp = sendClusterRequest(targetHubUrl, "GET", streamPath(), null, null,
+						HttpResponse.BodyHandlers.ofInputStream(), expectedHubId, this.activeHubEpoch,
 						Map.of("Accept", "text/event-stream", CAPABILITY, "1"));
 				if (resp.statusCode() != 200) {
 					resp.body().close();
@@ -6960,6 +7569,8 @@ public class TigerTeamClusterService {
 									|| Thread.currentThread() != spokeSseThread) {
 								return;
 							}
+							if (line.equals(ReverseVotes.WAKE))
+								reverseVotes.woken(reverseVoter, targetHubUrl, store.storageInstanceId());
 							if (line.startsWith(": v="))
 								version = parseVersion(line.substring(4));
 							if (line.startsWith("data:")) {
@@ -6983,6 +7594,9 @@ public class TigerTeamClusterService {
 				if (Thread.currentThread() == spokeSseThread)
 					streamConnected = false;
 			}
+			if (withoutLanPort && sharedStorageWithHub)
+				// That Hub had the port.
+				checkLanPort();
 			if (!shuttingDown.get() && mode == ClusterMode.SPOKE && targetHubUrl.equals(activeHubUrl)) {
 				HubHealth h = probeHubHealthShort(targetHubUrl, Duration.ofMillis(700));
 				if (h == null || h.mode() != ClusterMode.HUB || !isCompatibleCluster(h.clusterId())) {
@@ -7645,6 +8259,16 @@ public class TigerTeamClusterService {
 		return pinnedClusterHttpClient.send(b.build(), bodyHandler);
 	}
 
+	private static final class HelloRefusedException extends IOException {
+		private static final long serialVersionUID = 1L;
+		final int status;
+
+		HelloRefusedException(String message, int status) {
+			super(message);
+			this.status = status;
+		}
+	}
+
 	private String verifyPeerHello(String baseUrl, boolean isHttps, String token, Duration timeout)
 			throws IOException, InterruptedException {
 		Duration helloTimeout = (timeout != null && timeout.compareTo(Duration.ofSeconds(3)) < 0) ? timeout
@@ -7660,7 +8284,8 @@ public class TigerTeamClusterService {
 					"Cluster peer at " + baseUrl + " requires a different protocol version (HTTP 426)");
 		}
 		if (resp.statusCode() != 200) {
-			throw new IOException("Cluster hello failed on " + baseUrl + " (HTTP " + resp.statusCode() + ")");
+			throw new HelloRefusedException("Cluster hello failed on " + baseUrl + " (HTTP " + resp.statusCode() + ")",
+					resp.statusCode());
 		}
 		final String peerBinding;
 		if (isHttps) {
@@ -7901,6 +8526,15 @@ public class TigerTeamClusterService {
 		String path = ctx.request().path();
 		String query = ctx.request().query();
 		return (query != null && !query.isEmpty()) ? (path + "?" + query) : path;
+	}
+
+	private static boolean fromThisMachine(RoutingContext ctx) {
+		SocketAddress remote = ctx.request().remoteAddress();
+		InetAddress a = remote == null ? null : NetworkAddressFilter.parseLiteral(remote.hostAddress());
+		if (a == null)
+			return false;
+		String host = NetworkAddressFilter.unwrap(a).getHostAddress();
+		return host.equals("127.0.0.1") || host.equals("0:0:0:0:0:0:0:1");
 	}
 
 	static boolean isDirectLoopbackRequest(RoutingContext ctx) {

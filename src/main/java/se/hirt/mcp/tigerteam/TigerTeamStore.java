@@ -3072,6 +3072,57 @@ public class TigerTeamStore implements AutoCloseable {
 		}
 	}
 
+	/** The number of a process that has just bound the LAN port of this machine. */
+	long claimLanPort() {
+		synchronized (writeLock) {
+			try (var tx = beginWrite(); Statement st = tx.connection.createStatement()) {
+				st.executeUpdate("UPDATE cluster_meta SET lan_owner_generation=lan_owner_generation+1 WHERE id=1");
+				long claim;
+				try (ResultSet rs = st.executeQuery("SELECT lan_owner_generation FROM cluster_meta WHERE id=1")) {
+					if (!rs.next())
+						throw new SQLException("No cluster_meta row");
+					claim = rs.getLong(1);
+				}
+				tx.finish();
+				return claim;
+			} catch (SQLException e) {
+				throw new IllegalStateException("Cannot number the owner of the LAN port", e);
+			}
+		}
+	}
+
+	/** The process that has the LAN port of a store's machine. */
+	private record LanOwner(long claim, String node, long expiresMs) {
+	}
+
+	/** Kept by the Hub only, under the writer lock. */
+	private final Map<String, LanOwner> lanOwners = new HashMap<>();
+
+	/**
+	 * Whether a heartbeat may set the addresses of its store. While the lease of a claim is live,
+	 * only its owner or a higher claim may: a sibling on a random port and a late heartbeat of the
+	 * previous owner change nothing. After that, everyone may, which covers a restored database
+	 * with a lower number.
+	 */
+	private boolean mayReportAddresses(String storage, String node, Long claim, long nowMs, long leaseEndMs) {
+		LanOwner owner = lanOwners.get(storage);
+		if (owner != null && owner.expiresMs() <= nowMs) {
+			lanOwners.remove(storage);
+			owner = null;
+		}
+		if (owner != null
+				&& (claim == null || claim < owner.claim() || claim == owner.claim() && !node.equals(owner.node())))
+			return false;
+		if (claim != null) {
+			lanOwners.put(storage, new LanOwner(claim, node, leaseEndMs));
+			var phone = operatorEndpointOwners.get(storage);
+			if (phone != null && !phone.node().equals(node))
+				// The previous owner no longer has the port, even if its lease is live.
+				operatorEndpointOwners.remove(storage);
+		}
+		return true;
+	}
+
 	/** The process of a store whose operator addresses the Hub takes, until its lease ends. */
 	private record EndpointOwner(String node, long expiresMs) {
 	}
@@ -3571,7 +3622,7 @@ public class TigerTeamStore implements AutoCloseable {
 		}
 		if (!columns.containsAll(List.of("state_version", "replica_tasks_state", "replica_tasks_epoch",
 				"replica_task_error", "replica_stale", "quiet_progress", "replica_source", "schema_version",
-				"min_reader_schema_version")))
+				"min_reader_schema_version", "lan_owner_generation")))
 			return false;
 		try (var rs = st.executeQuery(
 				"SELECT storage_instance_id, schema_version, min_reader_schema_version FROM cluster_meta WHERE id=1")) {
@@ -3997,6 +4048,8 @@ public class TigerTeamStore implements AutoCloseable {
 			ensureColumn(conn, "cluster_meta", "pending_sync_epoch", "INTEGER NOT NULL DEFAULT 0");
 			ensureColumn(conn, "cluster_meta", "isolated_writes", "INTEGER NOT NULL DEFAULT 0");
 			ensureColumn(conn, "cluster_meta", "voter_generation", "INTEGER NOT NULL DEFAULT 0");
+			// Belongs to this machine. Never export or import it.
+			ensureColumn(conn, "cluster_meta", "lan_owner_generation", "INTEGER NOT NULL DEFAULT 0");
 			ensureColumn(conn, "cluster_meta", "state_version", "INTEGER NOT NULL DEFAULT 0");
 			ensureColumn(conn, "cluster_meta", "replica_tasks_state", "TEXT NOT NULL DEFAULT 'PENDING'");
 			ensureColumn(conn, "cluster_meta", "replica_tasks_epoch", "INTEGER NOT NULL DEFAULT 0");
@@ -8842,8 +8895,12 @@ public class TigerTeamStore implements AutoCloseable {
 							? req.clusterUrl().trim() : baseUrl;
 					if (!voterStorageId.isEmpty() && !voterUrl.isEmpty()) {
 						boolean own = storageInstanceId.equals(voterStorageId);
-						if (!own || (mode == ClusterMode.HUB && nodeId.equals(localActivityNode))) {
-							String current = readVoterUrl(conn, voterStorageId, own ? null : nodeId, nowMs);
+						boolean addressed = mayReportAddresses(voterStorageId, nodeId, req.lanOwner(), nowMs,
+								expiresAt);
+						if (own ? mode == ClusterMode.HUB && nodeId.equals(localActivityNode) : addressed) {
+							// A process without the port can have registered first. It must not hold back the one with it.
+							String current = readVoterUrl(conn, voterStorageId,
+									own || req.lanOwner() != null ? null : nodeId, nowMs);
 							if (current == null && !own) {
 								// It works as a Spoke at once. It gets a vote when it has a complete copy.
 								changed = ownsVoters(conn) && ClusterVoters.complete(conn, req) && voters().admit(conn,
@@ -8858,9 +8915,9 @@ public class TigerTeamStore implements AutoCloseable {
 						// of a store, so its addresses come from whichever process holds it.
 						boolean local = own && mode == ClusterMode.HUB && nodeId.equals(localActivityNode);
 						String key = !own || local ? req.machinePublicKey() : null;
-						List<String> addresses = req.operatorAddresses() != null && mayReportOperatorAddresses(
-								voterStorageId, nodeId, req.operatorAddresses(), nowMs, expiresAt)
-										? req.operatorAddresses() : null;
+						List<String> addresses = addressed && req.operatorAddresses() != null
+								&& mayReportOperatorAddresses(voterStorageId, nodeId, req.operatorAddresses(), nowMs,
+										expiresAt) ? req.operatorAddresses() : null;
 						if (key != null || addresses != null)
 							changed |= writeVoterIdentity(conn, voterStorageId, key, addresses,
 									keyRotationAllowed || local);

@@ -186,6 +186,9 @@ final class WorkingAlone {
 		long waited = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - since);
 		if (waited < Math.min(LOSS_MS, Math.min(limits.goodbye(), limits.search())))
 			return "";
+		if (node.withoutLanPort())
+			// Only the process that has the port can become Hub. It waits and searches itself.
+			return needed() ? node.askPortHolder() : "";
 		String barrier = barrier();
 		if (barrier != null)
 			return barrier;
@@ -212,7 +215,7 @@ final class WorkingAlone {
 				? Math.min(limits.search(), limits.goodbye()) : limits.search();
 	}
 
-	private boolean needed() {
+	boolean needed() {
 		Long asked = demandAt;
 		return waitingCalls.get() > 0 || asked != null && System.nanoTime() - asked < DEMAND_NANOS
 				|| node.hasLocalSessions();
@@ -267,7 +270,7 @@ final class WorkingAlone {
 				if (found.getAsBoolean())
 					return true;
 				if (TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start) >= limits.call()
-						|| i % 20 == 0 && i >= BARRIER_CHECKS && barrier() != null)
+						|| i % 20 == 0 && i >= BARRIER_CHECKS && !node.withoutLanPort() && barrier() != null)
 					return false;
 				Thread.sleep(50);
 			}
