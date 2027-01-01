@@ -448,16 +448,11 @@
 
       <div id="mainComposer" class="composer-box">
         <div class="row-wrap">
-          <select id="msgKind" style="width:155px">
-            <option value="DIRECTIVE">DIRECTIVE</option>
-            <option value="DECISION">DECISION</option>
-            <option value="SUGGESTION">SUGGESTION</option>
-            <option value="ADVICE">ADVICE</option>
-            <option value="COMMENT">COMMENT</option>
-            <option value="CHAT">CHAT</option>
-            <option value="PROPOSAL">PROPOSAL</option>
-            <option value="BLOCKER">BLOCKER</option>
-          </select>
+          <input type="hidden" id="msgKind" value="DIRECTIVE">
+          <div id="msgKindPills" class="kind-pills" role="group" aria-label="Kind of message">
+            <button type="button" class="kind-pill active" data-kind="DIRECTIVE" aria-pressed="true" title="Directive: an instruction, do this">Directive</button>
+            <button type="button" class="kind-pill" data-kind="SUGGESTION" aria-pressed="false" title="Suggestion: consider this, you decide">&#128161; Suggestion</button>
+          </div>
           <input id="msgSubject" placeholder="Subject (optional)" style="flex:1;min-width:160px">
           <div id="mainMentionChips" class="quick-chips"></div>
         </div>
@@ -480,7 +475,7 @@
       <div id="paneTask" class="drawer-pane"><div id="taskDetails" class="drawer-scroll task-detail">Select a task to see details.</div></div>
       <div id="paneThread" class="drawer-pane">
         <div id="threadScroll" class="drawer-scroll">
-          <div id="threadEmptyHint" class="muted">Click &#8220;Reply in thread&#8221;, &#8220;Suggest / Advise&#8221;, or &#8220;View thread&#8221; on any message to collaborate in a thread.</div>
+          <div id="threadEmptyHint" class="muted">Click &#8220;Reply in thread&#8221;, &#8220;Suggest&#8221;, or &#8220;View thread&#8221; on any message to collaborate in a thread.</div>
           <div id="threadRootContainer"></div>
           <div id="threadRepliesContainer" style="display:flex;flex-direction:column;gap:8px"></div>
           <div id="threadMoreBar" style="text-align:center"></div>
@@ -491,9 +486,8 @@
             <button id="threadTargetResetBtn" class="ghost" type="button" title="Reply to thread root instead">&#10005;</button>
           </div>
           <div id="threadKindPills" class="kind-pills">
-            <button type="button" class="kind-pill" data-kind="SUGGESTION">&#128161; Suggestion</button>
-            <button type="button" class="kind-pill" data-kind="ADVICE">&#129517; Advice</button>
             <button type="button" class="kind-pill active" data-kind="COMMENT">Comment</button>
+            <button type="button" class="kind-pill" data-kind="SUGGESTION">&#128161; Suggestion</button>
             <button type="button" class="kind-pill" data-kind="DIRECTIVE">Directive</button>
             <button type="button" class="kind-pill" data-kind="DECISION">Decision</button>
           </div>
@@ -3785,7 +3779,7 @@
       replyBtn.type = 'button';
       replyBtn.addEventListener('click', () => openThreadDrawer(ev.seq, { defaultKind: 'COMMENT', clearTarget: true }));
 
-      const adviseBtn = makeEl('button', 'ghost', '💡 Suggest / Advise');
+      const adviseBtn = makeEl('button', 'ghost', '💡 Suggest');
       adviseBtn.type = 'button';
       adviseBtn.addEventListener('click', () => openThreadDrawer(ev.seq, { defaultKind: 'SUGGESTION', clearTarget: true, focusComposer: true }));
 
@@ -3871,12 +3865,34 @@
 
   // ── Thread Drawer & Direct Permission Approval Actions (TT-5a + v8) ──
 
+  // Only these kinds are offered; every other kind stays valid on the server and keeps its badge.
+  const MAIN_KINDS = ['DIRECTIVE', 'SUGGESTION'];
+  const THREAD_KINDS = ['COMMENT', 'SUGGESTION', 'DIRECTIVE', 'DECISION'];
+
+  // A kind that is no longer offered becomes a Suggestion, so a reply never gets stronger than it was.
+  function offeredKind(kind, offered) {
+    return offered.includes(kind) ? kind : 'SUGGESTION';
+  }
+
   function setThreadKindSelection(kind) {
+    kind = offeredKind(kind, THREAD_KINDS);
     threadSelectedKind = kind;
     const wrap = byId('threadKindPills');
     if (!wrap) return;
     for (const btn of wrap.querySelectorAll('.kind-pill')) {
       btn.classList.toggle('active', btn.dataset.kind === kind);
+    }
+  }
+
+  function setMainKindSelection(kind) {
+    kind = offeredKind(kind, MAIN_KINDS);
+    const input = byId('msgKind');
+    if (input) input.value = kind;
+    const wrap = byId('msgKindPills');
+    if (!wrap) return;
+    for (const btn of wrap.querySelectorAll('.kind-pill')) {
+      btn.classList.toggle('active', btn.dataset.kind === kind);
+      btn.setAttribute('aria-pressed', String(btn.dataset.kind === kind));
     }
   }
 
@@ -4286,7 +4302,9 @@
         const replyMoved = leaveReplacedHistory(Number(data.resetAfterSeq) || 0);
         await selectChannel(currentChannel, true);
         if (replyMoved) {
-          showInlineError('mainComposerErr', 'The thread you answered is not in the current history. Your unsent reply is in this box now.');
+          const kindName = byId('msgKind')?.value === 'DIRECTIVE' ? 'a Directive' : 'a Suggestion';
+          showInlineError('mainComposerErr', 'The thread you answered is not in the current history. Your unsent reply is in this box now, as '
+            + kindName + '.');
         }
       }
       if (!currentChannel && channelsCache.length > 0) {
@@ -4306,10 +4324,16 @@
     let replyMoved = false;
     if (openThreadSeq > sharedSeq) {
       const reply = hasUnsentThreadDraft() ? byId('threadMsgBody').value : '';
+      const replyKind = threadSelectedKind;
       openThreadSeq = null;
       resetThreadComposerToDefaults(DEFAULT_THREAD_KIND);
       if (reply) {
         const box = byId('msgBody');
+        // The moved text keeps its kind, but never gets stronger: only two Directives stay a Directive.
+        const movedKind = replyKind === 'DIRECTIVE' ? 'DIRECTIVE' : 'SUGGESTION';
+        const mainKind = byId('msgKind')?.value;
+        const mainDraft = Boolean(box.value || byId('msgSubject')?.value.trim());
+        setMainKindSelection(!mainDraft || mainKind === movedKind ? movedKind : 'SUGGESTION');
         box.value = box.value ? box.value + '\n\n' + reply : reply;
         mainDraftGen++;
         replyMoved = true;
@@ -6087,7 +6111,7 @@
     const body = rawBody.trim();
     if (!body) return;
     const rawSubj = subjEl ? subjEl.value : '';
-    const kindVal = (kindEl && kindEl.value) ? kindEl.value : 'DIRECTIVE';
+    const kindVal = offeredKind((kindEl && kindEl.value) ? kindEl.value : 'DIRECTIVE', MAIN_KINDS);
 
     showInlineError('mainComposerErr', null);
     const swGen = channelSwitchGen;
@@ -7204,6 +7228,9 @@ function bindTasks(){
         el.title = locked;
       }
     }
+    for (const btn of byId('msgKindPills')?.querySelectorAll('.kind-pill') || []) {
+      btn.disabled = !canMutateCh;
+    }
     reconcileMemberCardsDom();
     renderReservedMembers();
     for (const refs of lockCards.values()) {
@@ -7253,6 +7280,12 @@ function bindTasks(){
     byId('msgBody')?.addEventListener('input', () => { mainDraftGen++; });
     byId('msgSubject')?.addEventListener('input', () => { mainDraftGen++; });
     byId('msgKind')?.addEventListener('change', () => { mainDraftGen++; });
+    byId('msgKindPills')?.addEventListener('click', (e) => {
+      const btn = e.target.closest('.kind-pill');
+      if (!btn || btn.disabled) return;
+      setMainKindSelection(btn.dataset.kind);
+      mainDraftGen++;
+    });
     byId('msgBody')?.addEventListener('keydown', (e) => {
       if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
         e.preventDefault();
@@ -7431,6 +7464,7 @@ function bindTasks(){
       resetComposerTarget,
       submitThreadReply,
       setThreadKindSelection,
+      setMainKindSelection,
       requestOpenDoc,
       openDoc,
       saveDoc,

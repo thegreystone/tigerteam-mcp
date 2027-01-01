@@ -1177,6 +1177,41 @@ console.log('[PASS] §6 Case 8: Monotonic rollups (2->3->3->3), paged cursor (20
   assert.equal(h.elementsById.get('msgBody').value, 'Clean B draft');
 }
 
+// 5.5b #6363: a new message is a Directive or a Suggestion, and nothing else is sent
+{
+  const sentPosts = [];
+  const h = createHarness(async (url, init) => {
+    if (url.endsWith('/threads')) return jsonResp(200, { threads: [] });
+    if (url.includes('/api/channels/a?')) return jsonResp(200, snapshotBody('a', [msgEv(10, 1, 'a', 'gemini', 'ADVICE', 'old advice')]));
+    if (url.endsWith('/messages') && init && init.method === 'POST') {
+      sentPosts.push(JSON.parse(init.body));
+      return jsonResp(200, msgEv(90 + sentPosts.length, 1 + sentPosts.length, 'a', 'operator', 'DIRECTIVE', 'ok'));
+    }
+    return jsonResp(200, {});
+  });
+  await h.api.selectChannel('a', true);
+  h.elementsById.get('msgBody').value = 'Plain';
+  await h.api.sendMainChannelMsg();
+  h.api.setMainKindSelection('SUGGESTION');
+  assert.equal(h.elementsById.get('msgKind').value, 'SUGGESTION');
+  h.api.setMainKindSelection('CHAT');
+  assert.equal(h.elementsById.get('msgKind').value, 'SUGGESTION', 'A kind that is not offered becomes a Suggestion');
+  h.elementsById.get('msgBody').value = 'Consider this';
+  await h.api.sendMainChannelMsg();
+  h.api.setMainKindSelection('DIRECTIVE');
+  h.elementsById.get('msgBody').value = 'Do this';
+  await h.api.sendMainChannelMsg();
+  // Whatever sets the field, only an offered kind leaves the console.
+  h.elementsById.get('msgKind').value = 'BLOCKER';
+  h.elementsById.get('msgBody').value = 'Stop';
+  await h.api.sendMainChannelMsg();
+  assert.deepEqual(sentPosts.map(p => p.kind), ['DIRECTIVE', 'SUGGESTION', 'DIRECTIVE', 'SUGGESTION'], 'Directive is the default');
+  h.api.setThreadKindSelection('ADVICE');
+  assert.equal(h.api.getState().threadSelectedKind, 'SUGGESTION', 'A thread reply never offers Advice');
+  h.api.setThreadKindSelection('DECISION');
+  assert.equal(h.api.getState().threadSelectedKind, 'DECISION');
+}
+
 // 5.6 P1-3: Approve/Deny resets broadcast checkbox across threads AND within the same thread unless explicitly opted in on that draft
 {
   const payloads = [];
@@ -1541,6 +1576,7 @@ console.log('[PASS] §6 Case 8: Monotonic rollups (2->3->3->3), paged cursor (20
   // Operator edits PLAN.md AND starts an unsent reply in thread 60
   h.elementsById.get('docEditor').value = 'Operator unsaved WIP draft';
   h.elementsById.get('docSummary').value = 'WIP summary';
+  // Advice is no longer offered: such a draft becomes a Suggestion, never something stronger.
   await h.api.openThreadDrawer(60, { defaultKind: 'ADVICE' });
   h.elementsById.get('threadMsgBody').value = 'Hold on, server is restarting';
   h.elementsById.get('threadBroadcastChk').checked = true;
@@ -1571,11 +1607,11 @@ console.log('[PASS] §6 Case 8: Monotonic rollups (2->3->3->3), paged cursor (20
 
   // Thread drawer & draft also survived same-channel reload and can be submitted immediately
   assert.equal(h.api.getState().openThreadSeq, 60);
-  assert.equal(h.api.getState().threadSelectedKind, 'ADVICE');
+  assert.equal(h.api.getState().threadSelectedKind, 'SUGGESTION');
   assert.equal(h.elementsById.get('threadBroadcastChk').checked, true);
   assert.equal(h.elementsById.get('threadMsgBody').value, 'Hold on, server is restarting');
   await h.api.submitThreadReply();
-  assert.deepEqual(sentReplies, [{ kind: 'ADVICE', body: 'Hold on, server is restarting', replyToSeq: 60, broadcast: true }]);
+  assert.deepEqual(sentReplies, [{ kind: 'SUGGESTION', body: 'Hold on, server is restarting', replyToSeq: 60, broadcast: true }]);
 
   // Rebase draft onto v2 via conflict banner button or save after rebasing -> succeeds cleanly!
   const rebaseBtn = h.elementsById.get('docConflictBanner').querySelectorAll('button')[1];
@@ -2994,8 +3030,13 @@ console.log('[PASS] TT-8d: saved copies, their state and another try');
   let docText = 'old text';
   let copies = [];
   const asked = [];
+  const posted = [];
   const doc = () => ({ name: 'PLAN.md', version: 3, updatedBy: 'gemini', updatedAt: '2026-12-21T21:00:00Z' });
-  const h = createHarness(async (url) => {
+  const h = createHarness(async (url, init) => {
+    if (url.endsWith('/messages') && init && init.method === 'POST') {
+      posted.push(JSON.parse(init.body));
+      return jsonResp(200, msgEv(90 + posted.length, 40 + posted.length, 'ch', 'operator', 'SUGGESTION', 'sent'));
+    }
     if (url.startsWith('/api/channels?') || url === '/api/channels') {
       asked.push(url);
       return jsonResp(200, {
@@ -3041,7 +3082,8 @@ console.log('[PASS] TT-8d: saved copies, their state and another try');
   assert.equal(state.eventsBySeq.get(11).details.body, 'from the other Hub', 'the same number is another message now');
   assert.equal(state.openThreadSeq, null, 'the thread of a replaced message closes');
   assert.equal(h.elementsById.get('msgBody').value, 'unsent message\n\nunsent reply', 'the text is kept');
-  assert.match(h.elementsById.get('mainComposerErr').textContent, /unsent reply/);
+  assert.match(h.elementsById.get('mainComposerErr').textContent, /unsent reply.*as a Suggestion/);
+  assert.equal(h.elementsById.get('msgKind').value, 'SUGGESTION', 'a Directive draft and a moved Comment together are a Suggestion');
   assert.equal(h.elementsById.get('docEditor').value, 'their text', 'the same version number has another text');
   const other = JSON.parse(h.storage.get('tigerteam.readCursor.other'));
   assert.deepEqual(other, { lastReadSeq: 10, lastReadChannelSeq: 4 }, 'new events below the old position are unread');
@@ -3061,6 +3103,32 @@ console.log('[PASS] TT-8d: saved copies, their state and another try');
   assert.equal(h.elementsById.get('docEditor').value, 'my draft');
   assert.match(h.elementsById.get('docConflictBanner').textContent, /another Hub/);
   assert.equal(state.catchUpIncomplete, false);
+
+  // A moved reply keeps its kind in an empty box, a Directive stays one only beside a Directive,
+  // and the next message is sent with that kind (#6468).
+  // A subject alone is a draft too (#6483).
+  for (const [draft, subject, mainKind, replyKind, expected] of [['', '', 'DIRECTIVE', 'SUGGESTION', 'SUGGESTION'],
+    ['', '', 'SUGGESTION', 'DIRECTIVE', 'DIRECTIVE'], ['', '', 'DIRECTIVE', 'DECISION', 'SUGGESTION'],
+    ['mine', '', 'SUGGESTION', 'DIRECTIVE', 'SUGGESTION'], ['mine', '', 'DIRECTIVE', 'DIRECTIVE', 'DIRECTIVE'],
+    ['', 'An idea', 'SUGGESTION', 'DIRECTIVE', 'SUGGESTION'], ['', '   ', 'SUGGESTION', 'DIRECTIVE', 'DIRECTIVE']]) {
+    const text = draft ? draft + '\n\nmoved ' + replyKind : 'moved ' + replyKind;
+    h.elementsById.get('msgBody').value = draft;
+    h.elementsById.get('msgSubject').value = subject;
+    h.api.setMainKindSelection(mainKind);
+    await h.api.openThreadDrawer(11, { defaultKind: replyKind });
+    h.elementsById.get('threadMsgBody').value = 'moved ' + replyKind;
+    resets++;
+    shared = 10;
+    h.api.handleHistoryState({ historyResets: resets });
+    await flushMicrotasks(60);
+    assert.equal(h.api.getState().openThreadSeq, null);
+    assert.equal(h.elementsById.get('msgBody').value, text);
+    assert.equal(h.elementsById.get('msgKind').value, expected,
+      replyKind + ' into a ' + mainKind + ' box with "' + draft + '" and subject "' + subject + '"');
+    await h.api.sendMainChannelMsg();
+    assert.deepEqual({ kind: posted.at(-1).kind, body: posted.at(-1).body }, { kind: expected, body: text });
+  }
+  assert.equal(posted.length, 7, 'nothing is sent without the operator');
   console.log('[PASS] A replaced history reloads the page state, keeps drafts and lowers read positions');
 }
 

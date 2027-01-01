@@ -762,7 +762,7 @@ public class TigerTeamTools {
 		String channel,
 		@ToolArg(description = "Message body (Markdown supported; prose @mentions and standalone `@<member>` spans are extracted automatically while fenced code and `@Annotation(...)` tokens are ignored)")
 		String body,
-		@ToolArg(description = "Message category: 'CHAT', 'PROPOSAL', 'REVIEW_REQUEST', 'REVIEW_VERDICT', 'BLOCKER', 'DECISION', 'DIRECTIVE', 'COMMENT', 'SUGGESTION', 'ADVICE', or 'PERMISSION_REQUEST' (default 'CHAT')", required = false, defaultValue = "CHAT")
+		@ToolArg(description = "Message category: 'CHAT', 'PROPOSAL', 'REVIEW_REQUEST', 'REVIEW_VERDICT', 'BLOCKER', 'DECISION', 'DIRECTIVE', 'COMMENT', 'SUGGESTION', 'ADVICE', or 'PERMISSION_REQUEST' (default 'CHAT'). From the operator, a DIRECTIVE is an instruction and a SUGGESTION is for you to weigh; neither grants a permission", required = false, defaultValue = "CHAT")
 		String kind,
 		@ToolArg(description = "Optional short subject line", required = false)
 		String subject,

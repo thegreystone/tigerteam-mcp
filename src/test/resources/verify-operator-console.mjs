@@ -317,9 +317,9 @@ await test('without a Creator key, and with a server that has none, requests are
     assert.equal(c.o.readOnlyReason(), '');
     c.id('msgBody').value = ' Hello ';
     c.id('msgSubject').value = 'About';
-    c.id('msgKind').value = 'CHAT';
+    c.id('msgKind').value = 'SUGGESTION';
     await c.ui.sendMainChannelMsg();
-    assert.deepEqual(c.last(), { method: 'POST', route: '/api/channels/team/messages', body: { kind: 'CHAT', subject: 'About', body: 'Hello' } });
+    assert.deepEqual(c.last(), { method: 'POST', route: '/api/channels/team/messages', body: { kind: 'SUGGESTION', subject: 'About', body: 'Hello' } });
     assert.equal(c.touches.length, 0);
     assert.equal(c.shows('sessionBtn'), false);
     c.o.openOperatorDialog();
