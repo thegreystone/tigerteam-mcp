@@ -216,6 +216,8 @@ class FakeNode {
     return true;
   }
   scrollIntoView() {}
+  // A test can give a list a layout, which then says where each of its rows is.
+  getBoundingClientRect() { return this.parentNode?.layout?.(this) ?? { top: 0, bottom: 400 }; }
   setSelectionRange() {}
   showModal() { this.open = true; }
   close() { this.open = false; }
@@ -3171,7 +3173,7 @@ console.log('[PASS] TT-8d: saved copies, their state and another try');
       sent.push([init.method, url, JSON.parse(init.body)]);
       return answer();
     }
-    if (url.includes('/approvals?state=PENDING')) return jsonResp(200, { approvals: open.slice(-200).reverse(), open, approvalsAvailable: !note, note, serverTime: '2026-12-29T12:00:00Z' });
+    if (/\/approvals(\?state=PENDING)?$/.test(url)) return jsonResp(200, { approvals: open.slice(-200).reverse(), open, approvalsAvailable: !note, note, serverTime: '2026-12-29T12:00:00Z' });
     if (url.includes('/approvals/')) return record.then ? record : jsonResp(200, record);
     if (url.endsWith('/approval-policy')) return jsonResp(200, { policy, canDecide });
     if (url.endsWith('/threads')) return jsonResp(200, { threads: [] });
@@ -3225,7 +3227,8 @@ console.log('[PASS] TT-8d: saved copies, their state and another try');
     { decision: 'ALLOW', reason: '', expectedFingerprint: 'f'.repeat(64), addToCoordinatorList: false }]);
   assert.equal(el('approvalDialog').open, false);
   h.api.handleLiveEvent(event(7, 'ap_1', 'DECISION', 'ALLOWED', { threadSeq: 5, broadcast: true }));
-  assert.match(el('timelineItems').textContent, /ShowALLOWED/);
+  assert.match(el('timelineItems').textContent, /PERMISSION REQUESTALLOWED/);
+  assert.equal(el('timelineItems').childNodes.length, 2, 'the decision shows on the card of its request');
 
   // A number that JavaScript would round appears only as it is in the record.
   record = approval('ap_1', { state: 'EXPIRED', action: '{"cwd":"/w","harness":"x","input":{"n":12345678901234567890},"tool":"t"}' });
@@ -3275,6 +3278,224 @@ console.log('[PASS] TT-8d: saved copies, their state and another try');
   assert.equal(el('approvalDialog').open, false, 'another channel closes the dialog');
 }
 console.log('[PASS] TT-7a approvals: full record before a decision, exact fingerprint, hidden characters, policy, read-only nodes');
+
+// Timeline: short cards for requests, the order of the messages, and the label of a review.
+{
+  const action = { cwd: '/w', harness: 'claude-code', input: { command: 'git push\norigin main\u202e', description: 'x' }, tool: 'Bash' };
+  const body = (text, why) => '`claude` asks to run one tool call.\n\n- Harness: `claude-code`\n- Tool: `Bash`\n- Directory: `/w`\n\n````text\n' + text
+    + '\n````' + (why ? "\n\nThe requester's own reason:\n\n```text\n" + why + '\n```' : '') + '\n\nDecides: operator. ID: `ap_1`';
+  const event = (seq, id, state, more = {}, extra = {}) => msgEv(seq, seq, 'a', extra.threadSeq ? 'operator' : 'claude', extra.threadSeq ? 'DECISION' : 'PERMISSION_REQUEST',
+    'The operator decided.', { subject: 'Tool call: Bash', approval: { approvalId: id, requesterId: 'claude', type: 'ACTION', tier: 'OPERATOR', tool: 'Bash', state,
+      expiresAt: '2099-01-01T00:00:00Z', ...more }, ...extra });
+  const request = (seq, id, text = JSON.stringify(action), why = 'Release', more = {}) => event(seq, id, 'PENDING', more, { body: body(text, why) });
+  const decision = (seq, id, root, state, reason = '', extra = {}) => event(seq, id, state, { resolvedBy: 'operator', resolvedVia: 'web', ...(reason && { reason }) },
+    { threadSeq: root, broadcast: true, ...extra });
+  const open = id => ({ approvalId: id, requesterId: 'claude', type: 'ACTION', tool: 'Bash', tier: 'OPERATOR', requestSeq: 1, expiresAt: '2099-01-01T00:00:00Z' });
+  let listed = [], pages = {}, records = [];
+  const start = async (events, order) => {
+    const h = createHarness(async url => {
+      if (/\/approvals(\?state=PENDING)?$/.test(url)) return jsonResp(200, { approvals: records.filter(r => r.state === 'PENDING' || !url.includes('?')), open: listed, approvalsAvailable: true, serverTime: new Date().toISOString() });
+      if (url.endsWith('/approval-policy')) return jsonResp(200, { policy: null, canDecide: true });
+      if (url.endsWith('/threads')) return jsonResp(200, { threads: [] });
+      const before = /beforeSeq=(\d+)/.exec(url);
+      if (before) return jsonResp(200, { events: pages[before[1]] || [], hasMore: false });
+      if (url.includes('/api/channels/a?')) return jsonResp(200, snapshotBody('a', events));
+      return jsonResp(200, { agents: [], channels: [] });
+    });
+    if (order) h.storage.set('tigerteam.timelineOrder', order);
+    h.api.bindUiEvents();
+    await h.api.selectChannel('a', true);
+    await h.api.refreshApprovals();
+    const el = id => h.elementsById.get(id), rows = () => el('timelineItems').childNodes;
+    const outcome = row => row.querySelectorAll('.outcome').map(b => b.textContent + '|' + b.title).join();
+    return { ...h, el, rows, outcome, part: (row, sel) => row.querySelectorAll(sel).map(x => x.textContent).join() };
+  };
+
+  // Who, what and the outcome. Nothing of the long text, and what cannot be seen shows as a code.
+  listed = [open('ap_1')];
+  let t = await start([request(10, 'ap_1')]);
+  let card = t.rows()[0];
+  assert.equal(t.part(card, '.actor-name'), 'claude');
+  assert.equal(t.outcome(card), 'PENDING|Pending');
+  assert.equal(t.part(card, '.perm-what'), 'Bash git push ⏎ origin main\\u202e (+1 more)');
+  assert.equal(t.part(card, '.perm-note'), 'Reason: Release');
+  assert.match(card.textContent, /Review…Waits for the operator · \d+ min left/);
+  for (const gone of ['Harness', 'Directory', 'Decides', 'ap_1', 'Tool call']) assert.ok(!card.textContent.includes(gone), gone);
+  await t.api.openThreadDrawer(10);
+  for (const kept of ['Harness', 'Directory', 'Decides', 'git push', 'Tool call: Bash · waits'])
+    assert.ok(t.el('threadRootContainer').textContent.includes(kept), 'the thread keeps ' + kept);
+
+  // A decision shows on the request, even before the next list of the Hub, and counts as no new message.
+  t.el('eventFeed').scrollHeight = 5000;
+  t.api.handleLiveEvent(decision(11, 'ap_1', 10, 'DENIED', 'use the test server'));
+  assert.equal(t.rows().length, 1);
+  assert.equal(t.outcome(t.rows()[0]), 'DENIED|Denied by operator');
+  assert.equal(t.part(t.rows()[0], '.perm-note'), 'Denied by operator: use the test server');
+  assert.notEqual(t.el('jumpNewMessagesBtn').style.display, 'inline-block');
+  // A filter without the request keeps the decision, which then says who asked for what.
+  t.el('kindFilterBar').querySelectorAll = () => [];
+  t.el('kindFilterBar').listeners.get('click')[0]({ target: { closest: () => ({ dataset: { filter: 'DECISIONS' } }) } });
+  assert.equal(t.rows().length, 1);
+  assert.match(t.part(t.rows()[0], '.perm-what'), /^claude: Bash git push/);
+  assert.equal(t.outcome(t.rows()[0]), 'DENIED|Denied by operator');
+  // And what it hides is no new message.
+  t.el('eventFeed').scrollTop = 0;
+  t.api.handleLiveEvent(msgEv(12, 12, 'a', 'codex', 'CHAT', 'hidden'));
+  assert.notEqual(t.el('jumpNewMessagesBtn').style.display, 'inline-block');
+  t.api.handleLiveEvent(msgEv(13, 13, 'a', 'codex', 'DECISION', 'shown'));
+  assert.equal(t.el('jumpNewMessagesBtn').textContent, '↓ 1 new message');
+
+  // A signed decision leaves its mark on the card of the request. The end of an unused permission is not signed.
+  const signature = { operatorVerified: true, operatorLevel: 'APPROVE', operatorAuthMethod: 'passkey', operatorDevice: 'Laptop' };
+  const marks = row => row.querySelectorAll('.badge').map(b => b.textContent).filter(text => /CREATOR|^OPERATOR/.test(text)).join();
+  t = await start([request(12, 'ap_1'), decision(13, 'ap_1', 12, 'ALLOWED', '', signature), request(14, 'ap_2'), decision(15, 'ap_2', 14, 'DENIED')]);
+  assert.deepEqual(t.rows().map(marks), ['✓ CREATOR · TOUCH', '']);
+  t.api.handleLiveEvent(event(16, 'ap_1', 'ALLOWED', { resolvedBy: 'operator' }, { threadSeq: 12 }));
+  assert.equal(marks(t.rows()[0]), '✓ CREATOR · TOUCH', 'also after the permission has been used');
+  t.api.handleLiveEvent(event(17, 'ap_1', 'EXPIRED', { resolvedBy: 'operator', resolvedVia: 'system' }, { threadSeq: 12 }));
+  assert.equal(marks(t.rows()[0]), '');
+
+  // PENDING, ALLOWED, EXPIRED: the highest seq counts, also if it is loaded first. Without its request a decision has a card.
+  listed = [];
+  pages = { 22: [request(20, 'ap_2'), decision(21, 'ap_2', 20, 'ALLOWED')] };
+  t = await start([event(22, 'ap_2', 'EXPIRED', { reason: 'it was not used in time', resolvedBy: 'operator', resolvedVia: 'system' }, { threadSeq: 20 }),
+    decision(23, 'ap_9', 5, 'ALLOWED')]);
+  assert.equal(t.rows().length, 1);
+  assert.equal(t.part(t.rows()[0], '.perm-what'), 'claude: Bash ');
+  await t.api.loadEarlierHistory();
+  assert.equal(t.rows().length, 2, 'the older decision is on the card of its request');
+  assert.equal(t.outcome(t.rows()[0]), 'EXPIRED|Expired');
+  assert.equal(t.part(t.rows()[0], '.perm-note'), 'Expired: it was not used in time');
+
+  // A request that the Hub no longer lists, one that arrives after the list, and a decision with a bad signature.
+  t = await start([request(30, 'ap_3')]);
+  assert.equal(t.outcome(t.rows()[0]), 'NO LONGER OPEN|No longer open');
+  t.api.handleLiveEvent(request(31, 'ap_4', '{"cwd":"/w","harness":"h","input":{"n":12345678901234567890},"tool":"t"}', ''));
+  assert.equal(t.outcome(t.rows()[1]), 'PENDING|Pending');
+  assert.ok(t.part(t.rows()[1], '.perm-what').includes('12345678901234567890'), 'no rounded number');
+  t.api.handleLiveEvent(decision(32, 'ap_4', 31, 'ALLOWED', '', { operatorVerification: 'unknown_key' }));
+  assert.equal(t.rows().length, 3);
+  assert.ok(t.rows()[2].textContent.includes('NOT VERIFIED'));
+  // A question, and an action that the server has cut.
+  t.api.handleLiveEvent(request(33, 'ap_5', 'May I ```delete``` it?', '', { type: 'QUESTION', tool: '' }));
+  assert.equal(t.part(t.rows()[3], '.perm-what'), 'Question May I ```delete``` it?');
+  t.api.handleLiveEvent(request(34, 'ap_6', '{"cwd":"/w","harness":"h","input":{"command":"echo aaa', ''));
+  assert.equal(t.part(t.rows()[4], '.perm-what'), 'Bash echo aaa …');
+  const cut = '{"cwd":"/w","harness":"h","input":{"content":"xxx';
+  t.api.handleLiveEvent(request(35, 'ap_7', cut, ''));
+  assert.equal(t.part(t.rows()[5], '.perm-what'), 'Bash {"content":"xxx');
+  // The list of the Hub has the whole call, and the page keeps its text when the request is closed.
+  listed = [open('ap_7')];
+  records = [{ ...open('ap_7'), state: 'PENDING', action: cut + '","file_path":"/w/a.txt"},"tool":"Bash"}' }];
+  await t.api.refreshApprovals();
+  listed = records = [];
+  t.api.handleLiveEvent(decision(36, 'ap_7', 35, 'ALLOWED'));
+  await t.api.refreshApprovals();
+  assert.equal(t.part(t.rows()[5], '.perm-what'), 'Bash /w/a.txt (+1 more)');
+
+  // The first list has closed requests too, so the outcome is right without its event. A newer event counts more.
+  records = [{ ...open('ap_8'), state: 'EXPIRED', resolvedBy: 'operator', resolvedVia: 'system', resolutionReason: 'nobody decided in time', action: JSON.stringify(action) },
+    { ...open('ap_9'), state: 'ALLOWED', resolvedBy: 'operator', resolvedVia: 'web', resolutionReason: '', action: JSON.stringify(action) }];
+  t = await start([request(37, 'ap_8'), request(38, 'ap_9')]);
+  assert.deepEqual(t.rows().map(t.outcome), ['EXPIRED|Expired', 'ALLOWED|Allowed by operator']);
+  assert.equal(t.part(t.rows()[0], '.perm-note'), 'Expired: nobody decided in time');
+  t.api.handleLiveEvent(event(39, 'ap_9', 'EXPIRED', { resolvedBy: 'operator', resolvedVia: 'system', reason: 'it was not used in time' }, { threadSeq: 38 }));
+  await t.api.refreshApprovals();
+  assert.deepEqual(t.rows().map(t.outcome), ['EXPIRED|Expired', 'EXPIRED|Expired']);
+  records = [];
+
+  // The order of the messages. The browser keeps the choice, and the history loads at the old end.
+  const say = (seq, kind = 'CHAT', extra = {}) => msgEv(seq, seq, 'a', 'codex', kind, 'm' + seq, extra);
+  const lock = seq => say(seq, 'LOCK');
+  const seqs = h => h.rows().map(r => h.part(r, '.seq-tag') || r.textContent.replace(/^[▾▸] \d+ activity updates /, ''));
+  const layout = h => {
+    const items = h.el('timelineItems'), feed = h.el('eventFeed');
+    Object.defineProperty(feed, 'scrollHeight', { get: () => items.childNodes.length * 100 });
+    items.layout = row => { const top = items.childNodes.indexOf(row) * 100 - feed.scrollTop; return { top, bottom: top + 100 }; };
+    return feed;
+  };
+  pages = { 40: [30, 31, 32].map(n => say(n)).concat(lock(38), lock(39)) };
+  const events = [lock(40), lock(41), ...[42, 43, 44, 45, 46, 47, 48, 49].map(n => say(n))];
+  t = await start(events);
+  assert.equal(t.el('sortOrderBtn').textContent, 'Oldest → Newest ▾');
+  assert.equal(t.el('eventFeed').childNodes.at(-1).id, 'timelineItems');
+  assert.deepEqual([seqs(t)[0], seqs(t).at(-1)], ['(#40 – #41)', '#49']);
+  t.el('sortOrderBtn').click();
+  assert.equal(t.storage.get('tigerteam.timelineOrder'), 'newest');
+  t = await start(events, 'newest');
+  assert.equal(t.el('sortOrderBtn').textContent, 'Newest → Oldest ▴');
+  assert.equal(t.el('eventFeed').childNodes.at(-1).id, 'historyTopBar');
+  assert.deepEqual([seqs(t)[0], seqs(t).at(-1)], ['#49', '(#40 – #41)']);
+  let feed = layout(t);
+  const at = text => (seqs(t).indexOf(text) * 100) - feed.scrollTop;
+  t.api.handleLiveEvent(say(50));
+  assert.deepEqual([feed.scrollTop, seqs(t)[0], t.el('jumpNewMessagesBtn').style.display], [0, '#50', 'none'], 'at the newest end it follows');
+  feed.scrollTop = 330;
+  const place = at('#47');
+  t.api.handleLiveEvent(say(51));
+  assert.equal(at('#47'), place, 'what is being read stays in place');
+  assert.equal(t.el('jumpNewMessagesBtn').textContent, '↑ 1 new message');
+  feed.scrollTop = 900;
+  const group = at('(#40 – #41)');
+  await t.api.loadEarlierHistory();
+  assert.deepEqual(seqs(t).slice(-4), ['(#38 – #41)', '#32', '#31', '#30']);
+  assert.equal(at('(#38 – #41)'), group, 'a group that has grown stays in place');
+  t.el('jumpNewMessagesBtn').click();
+  assert.deepEqual([feed.scrollTop, t.el('jumpNewMessagesBtn').style.display], [0, 'none']);
+  // The same the other way round, where a decision disappears into the request that has just been loaded.
+  pages = { 60: [say(58), request(59, 'ap_7')] };
+  t = await start([decision(60, 'ap_7', 59, 'ALLOWED'), ...[61, 62, 63, 64, 65, 66, 67, 68].map(n => say(n))]);
+  feed = layout(t);
+  feed.scrollTop = 20;
+  const next = at('#61');
+  await t.api.loadEarlierHistory();
+  assert.deepEqual(seqs(t).slice(0, 3), ['#58', '#59', '#61']);
+  assert.equal(at('#61'), next);
+  t.api.handleLiveEvent(say(69));
+  assert.equal(at('#61'), next);
+  assert.equal(t.el('jumpNewMessagesBtn').textContent, '↓ 1 new message');
+  // A group that grows above the only visible row, which is its own.
+  pages = { 40: [say(30), lock(38), lock(39)] };
+  t = await start(events);
+  feed = layout(t);
+  feed.getBoundingClientRect = () => ({ top: 0, bottom: 50 });
+  feed.scrollTop = 20;
+  await t.api.loadEarlierHistory();
+  assert.deepEqual([seqs(t)[1], at('(#38 – #41)')], ['(#38 – #41)', -20]);
+  // Mostly replies, so older messages load at once. The newest one stays in view.
+  pages = { 101: [97, 98, 99, 100].map(n => say(n)) };
+  t = await start(Array.from({ length: 60 }, (_, i) => say(101 + i, 'COMMENT', i % 10 ? { threadSeq: 101 } : {})));
+  feed = layout(t);
+  await t.api.selectChannel('a', true);
+  await flushMicrotasks();
+  assert.equal(t.rows().length, 10);
+  assert.equal(feed.scrollTop, feed.scrollHeight);
+
+  // The label of a review: its own field, the subject, then the first line. Real ones are marked with their seq.
+  const verdicts = [
+    ['APPROVED', { subject: 'T-140 APPROVED', body: 'It was CHANGES_REQUESTED before, and v1 was rejected.' }],
+    ['APPROVED', { body: '\n\n**T-140 APPROVED** for v1. It no longer causes premature BLOCKED.\nCHANGES_REQUESTED' }],
+    ['APPROVED', { verdict: 'approved', subject: 'CHANGES_REQUESTED' }],
+    ['CHANGES_REQUESTED', { verdict: 'REJECTED', subject: 'APPROVED' }],
+    ['CHANGES_REQUESTED', { subject: 'v5 — changes requested for signed reset reconciliation' }],
+    ['CHANGES_REQUESTED', { subject: 'T-22 CHANGES_REQUESTED', body: 'TT-12b remains approved.' }],
+    ['APPROVED', { subject: 'No findings, APPROVED' }],
+    ['REVIEW_VERDICT', { subject: 'T-15: TT-12b APPROVED, TT-12c CHANGES_REQUESTED (T-2 v2)' }], // 3605
+    ['REVIEW_VERDICT', { subject: 'T-2 v6: two sentences are missing, then TT-12c is approved from my side' }], // 4093
+    ['APPROVED', { subject: "I didn't find anything, APPROVED" }],
+    ['APPROVED', { subject: 'APPROVED · T-140: tell me if it fails' }],
+    ['APPROVED', { subject: 'APPROVED. If it fails, tell me' }],
+    ['CHANGES_REQUESTED', { subject: 'CHANGES_REQUESTED, two small fixes before I can approve, then it is done' }],
+    ['REVIEW_VERDICT', { subject: 'T-140 v1', body: 'Would be approved if the crash were fixed' }],
+    ['REVIEW_VERDICT', { subject: 'Not (yet) approved', body: 'APPROVED' }],
+    ...['Approved if CI passes', 'If the regression is fixed, approved', 'APPROVED once CI is green', 'Approved (if CI passes)', 'APPROVED for v1 — if CI passes',
+      'If CI passes: approved', 'Approved, pending CI', 'v1 can be approved', 'Almost approved', 'Not approved yet', 'T-140 is no longer approved', 'T-140 isn’t approved yet.', "T-140 wasn't rejected.", 'Approved?', 'Is v3 approved by now?',
+      'Linux build PASS', 'UNAPPROVED', 'not '.repeat(50000) + ', approved'].map(subject => ['REVIEW_VERDICT', { subject }]),
+  ];
+  t = await start(verdicts.map(([, d], i) => msgEv(100 + i, 100 + i, 'a', 'codex', 'REVIEW_VERDICT', d.body || 'x', d)));
+  assert.deepEqual(t.rows().map(r => r.querySelectorAll('.badge').at(-1).textContent), verdicts.map(([want]) => want));
+}
+console.log('[PASS] Timeline: short cards for requests, both orders with the reading position, labels of reviews');
 
 // Brushed-gold icon CSP contract (§4.7): Markdown & raw HTML in messages, threads & docs never create <img> elements, even for same-origin /icon-64.png.
 {

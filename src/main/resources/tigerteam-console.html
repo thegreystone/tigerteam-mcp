@@ -148,8 +148,16 @@
   .badge.kind-DECISION { background: rgba(63, 185, 80, 0.14); color: #7ee787; }
   .badge.kind-DIRECTIVE { background: var(--violet-bg); color: var(--violet); }
   .badge.kind-BLOCKER { background: var(--danger-bg); color: var(--danger); border: 1px solid var(--danger); }
+  .badge.outcome { background: #212a36; color: var(--fg-soft); border: 1px solid var(--border); }
+  .badge.outcome-PENDING { background: var(--warn-bg); color: var(--warn); border-color: rgba(240, 136, 62, 0.5); }
+  .badge.outcome-ALLOWED { background: var(--ok-bg); color: var(--ok); border-color: rgba(63, 185, 80, 0.45); }
+  .badge.outcome-DENIED { background: var(--danger-bg); color: #ff7b72; border-color: rgba(248, 81, 73, 0.45); }
   .seq-tag { color: var(--muted); font-size: 11px; font-family: ui-monospace, monospace; }
   .msg-subject { font-weight: 700; font-size: 13px; color: #f0f6fc; }
+  .perm-what { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; overflow-wrap: anywhere; line-height: 1.5; }
+  .perm-what code { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 12px; }
+  .perm-tool { padding: 1px 6px; border-radius: 4px; background: var(--panel-alt); border: 1px solid var(--border); font-weight: 600; }
+  .perm-note { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .msg-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-top: 2px; }
   .msg-actions button { padding: 2px 8px; font-size: 11px; }
   .thread-rollup { margin-top: 4px; padding: 5px 9px; border-radius: 6px; background: var(--panel-alt); border: 1px solid var(--border); display: inline-flex; align-items: center; flex-wrap: wrap; gap: 8px; font-size: 11px; color: var(--accent); cursor: pointer; width: fit-content; }
@@ -252,7 +260,7 @@
 .task-switch, .task-tools, .task-actions, .task-heading { display:flex; align-items:center; gap:7px; flex-wrap:wrap }
 .task-switch { padding:9px 14px; border-bottom:1px solid var(--border); background:var(--sidebar) }
 .task-switch [aria-pressed="true"] { background:var(--accent-bg); border-color:var(--accent); color:var(--accent); font-weight:600 }
-.task-switch #newTask { margin-left:auto }
+.task-switch #newTask, #sortOrderBtn { margin-left:auto }
 .task-warn { color:#ffb86b; font-weight:500; overflow-wrap:anywhere }
 #taskBoard { min-height:0; overflow:auto; padding:0 14px 28px; flex:1; scrollbar-gutter:stable }
 #taskBoard[hidden], .task-switch [hidden], #taskDialog [hidden] { display:none }
@@ -424,6 +432,7 @@
         <button id="tasksMode" type="button" aria-pressed="false">Tasks 0</button>
         <button id="tasksAttention" type="button" class="ghost task-warn" hidden>⚠ 0</button>
         <button id="newTask" type="button" class="primary" hidden>+ New task</button>
+        <button id="sortOrderBtn" type="button" class="ghost"></button>
       </nav>
       <section id="taskBoard" aria-label="Channel tasks" hidden>
         <div class="task-tools">
@@ -839,6 +848,8 @@
   let historyBoundaryChannelSeq = 0;
   let historyLoadGen = 0;
   let unseenWhileScrolledUp = 0;
+  const TIMELINE_ORDER = 'tigerteam.timelineOrder';
+  let newestFirst = false;
   const expandedActivityGroups = new Set();
   let activeFilterChip = 'ALL';
   let activeSearchQuery = '';
@@ -3037,7 +3048,7 @@
     let count = 0;
     for (const ev of eventsBySeq.values()) {
       const tSeq = eventThreadSeq(ev);
-      if (tSeq > 0 && !isBroadcastReply(ev)) continue;
+      if (tSeq > 0 && !isBroadcastReply(ev) || foldsIntoRequest(ev)) continue;
       if (!isCollapsibleActivityEvent(ev)) count++;
     }
     return count;
@@ -3091,7 +3102,7 @@
         if (selGen !== currentSelectionGen || hGen !== historyLoadGen) return;
         const list = Array.isArray(page.events) ? page.events : [];
         acceptBackwardHistoryPage(list, page.hasMore, page.replicaLocal);
-        renderTimeline(false);
+        renderTimeline(true);
         if (!historyHasMoreBefore || !list.length) break;
       }
     } catch (_e) {
@@ -3308,7 +3319,7 @@
       }).catch(() => {});
 
       renderTimeline(false);
-      scrollToTimelineBottom();
+      scrollToTimelineLatest();
       advanceSavedReadCursor(name, verifiedCursorSeq, verifiedChannelSeq);
       renderChannelList();
 
@@ -3436,7 +3447,7 @@
       renderChannelList();
       return;
     }
-    const wasNearBottom = isTimelineNearBottom();
+    const wasNearLatest = isTimelineNearLatest();
     const isNew = mergeEventIntoChannelState(ev);
     if(work.bound && (isTaskEvent(ev) || (taskWatching() && /^(DOCUMENT_|MEMBER_|COORDINATOR_)/.test(ev.type))))refreshTasks();
     if (snapshotLoaded && historyBoundarySeq === 0 && !historyHasMoreBefore) {
@@ -3457,9 +3468,9 @@
       if (tSeq > 0 && openThreadSeq === tSeq) {
         renderOpenThreadDrawer();
       }
-      if (isNew && (tSeq === 0 || isBroadcastReply(ev))) {
-        if (wasNearBottom) {
-          scrollToTimelineBottom();
+      if (isNew && (tSeq === 0 || isBroadcastReply(ev)) && eventMatchesActiveFilter(ev) && !foldsIntoRequest(ev)) {
+        if (wasNearLatest) {
+          scrollToTimelineLatest();
         } else {
           unseenWhileScrolledUp++;
           updateJumpPill();
@@ -3506,25 +3517,56 @@
 
   // ── Center Timeline, History Paging, Message Cards & Activity Groups ──
 
-  function isTimelineNearBottom() {
+  function isTimelineNearLatest() {
     const feed = byId('eventFeed');
     if (!feed) return true;
-    return (feed.scrollHeight - feed.scrollTop - feed.clientHeight) < 80;
+    return (newestFirst ? feed.scrollTop : feed.scrollHeight - feed.scrollTop - feed.clientHeight) < 80;
   }
 
-  function scrollToTimelineBottom() {
+  function scrollToTimelineLatest() {
     const feed = byId('eventFeed');
     if (!feed) return;
-    feed.scrollTop = feed.scrollHeight;
+    feed.scrollTop = newestFirst ? 0 : feed.scrollHeight;
     unseenWhileScrolledUp = 0;
     updateJumpPill();
+  }
+
+  function savedTimelineOrder() {
+    try {
+      return localStorage.getItem(TIMELINE_ORDER);
+    } catch (_e) {
+      return null;
+    }
+  }
+
+  function drawTimelineOrder() {
+    const btn = byId('sortOrderBtn');
+    btn.textContent = newestFirst ? 'Newest → Oldest ▴' : 'Oldest → Newest ▾';
+    btn.title = newestFirst ? 'The newest message is at the top. Click to have it at the bottom.'
+      : 'The newest message is at the bottom. Click to have it at the top.';
+    // Older history loads at the end where the oldest messages are.
+    byId('eventFeed').append(byId(newestFirst ? 'historyTopBar' : 'timelineItems'));
+  }
+
+  function switchTimelineOrder() {
+    newestFirst = !newestFirst;
+    try {
+      localStorage.setItem(TIMELINE_ORDER, newestFirst ? 'newest' : 'oldest');
+    } catch (_e) {
+      // Then the choice lasts until the page is closed.
+    }
+    drawTimelineOrder();
+    renderTimeline(false);
+    scrollToTimelineLatest();
   }
 
   function updateJumpPill() {
     const btn = byId('jumpNewMessagesBtn');
     if (!btn) return;
     if (!work.visible && unseenWhileScrolledUp > 0) {
-      btn.textContent = '↓ ' + unseenWhileScrolledUp + ' new message' + (unseenWhileScrolledUp === 1 ? '' : 's');
+      btn.textContent = (newestFirst ? '↑ ' : '↓ ') + unseenWhileScrolledUp + ' new message' + (unseenWhileScrolledUp === 1 ? '' : 's');
+      btn.style.top = newestFirst ? (byId('eventFeed').offsetTop + 8) + 'px' : '';
+      btn.style.bottom = newestFirst ? 'auto' : '';
       btn.style.display = 'inline-block';
     } else {
       btn.style.display = 'none';
@@ -3542,9 +3584,6 @@
     const selGen = currentSelectionGen;
     const hGen = ++historyLoadGen;
     const chName = currentChannel;
-    const feed = byId('eventFeed');
-    const prevScrollHeight = feed ? feed.scrollHeight : 0;
-    const prevScrollTop = feed ? feed.scrollTop : 0;
     historyLoadingBefore = true;
     renderHistoryTopBar();
     try {
@@ -3558,9 +3597,6 @@
       if (selGen !== currentSelectionGen || hGen !== historyLoadGen) return;
       acceptBackwardHistoryPage(Array.isArray(data.events) ? data.events : [], data.hasMore, data.replicaLocal);
       renderTimeline(true);
-      if (feed) {
-        feed.scrollTop = prevScrollTop + (feed.scrollHeight - prevScrollHeight);
-      }
     } catch (_e) {
       // Retain button so user can retry
     } finally {
@@ -3614,25 +3650,57 @@
     return true;
   }
 
+  // The card of the request shows the outcome, so a second card would only repeat it. A failed signature stays visible.
+  function foldsIntoRequest(ev) {
+    const a = isBroadcastReply(ev) ? approvalOf(ev) : null;
+    const root = a && eventsBySeq.get(eventThreadSeq(ev));
+    return Boolean(root && approvalOf(root) && approvalOf(root).approvalId === a.approvalId && eventMatchesActiveFilter(root)
+      && !NOT_VERIFIED[ev.details.operatorVerification]);
+  }
+
+  // Each drawing replaces all rows. These two keep what is being read in its place: the first visible row
+  // that still exists gets its old position back. Its seq finds it, also if its group has grown.
+  function visibleRows(feed) {
+    const edge = feed.getBoundingClientRect();
+    return Array.from(byId('timelineItems').childNodes, row => ({ seq: row.__seqs[0], at: row.getBoundingClientRect() }))
+      .filter(row => row.at.bottom > edge.top && row.at.top < edge.bottom);
+  }
+
+  function keepInPlace(feed, before) {
+    const rows = Array.from(byId('timelineItems').childNodes);
+    for (const { seq, at } of before) {
+      const row = rows.find(r => r.__seqs[0] <= seq && seq <= r.__seqs[1]);
+      if (row) {
+        feed.scrollTop += row.getBoundingClientRect().top - at.top;
+        return;
+      }
+    }
+  }
+
   function renderTimeline(preserveScroll) {
     const container = byId('timelineItems');
     if (!container) return;
     const feed = byId('eventFeed');
-    const wasBottom = preserveScroll ? isTimelineNearBottom() : false;
+    const wasLatest = preserveScroll ? isTimelineNearLatest() : false;
     const prevTop = feed ? feed.scrollTop : 0;
+    const before = preserveScroll && !wasLatest ? visibleRows(feed) : [];
 
     renderHistoryTopBar();
-    container.replaceChildren();
 
     const sorted = Array.from(eventsBySeq.values()).sort((a, b) => a.seq - b.seq);
     const visible = [];
     for (const ev of sorted) {
       const tSeq = eventThreadSeq(ev);
       if (tSeq > 0 && !isBroadcastReply(ev)) continue;
-      if (!eventMatchesActiveFilter(ev)) continue;
+      if (!eventMatchesActiveFilter(ev) || foldsIntoRequest(ev)) continue;
       visible.push(ev);
     }
 
+    const rows = [];
+    const addRow = (row, first, last) => {
+      row.__seqs = [first.seq, last.seq];
+      rows.push(row);
+    };
     let i = 0;
     while (i < visible.length) {
       const ev = visible[i];
@@ -3643,25 +3711,22 @@
           group.push(visible[j]);
           j++;
         }
-        if (group.length === 1) {
-          container.appendChild(renderSingleActivityRow(ev));
-        } else {
-          container.appendChild(renderActivityGroup(group));
-        }
+        addRow(group.length === 1 ? renderSingleActivityRow(ev) : renderActivityGroup(group), ev, group[group.length - 1]);
         i = j;
         continue;
       }
-      if (isSystemDividerEvent(ev)) {
-        container.appendChild(renderSystemDivider(ev));
-      } else {
-        container.appendChild(renderMessageCard(ev, false));
-      }
+      addRow(isSystemDividerEvent(ev) ? renderSystemDivider(ev) : renderMessageCard(ev, false), ev, ev);
       i++;
     }
+    container.replaceChildren(...(newestFirst ? rows.reverse() : rows));
 
     if (preserveScroll && feed) {
-      if (wasBottom) feed.scrollTop = feed.scrollHeight;
-      else feed.scrollTop = prevTop;
+      if (wasLatest) {
+        feed.scrollTop = newestFirst ? 0 : feed.scrollHeight;
+      } else {
+        feed.scrollTop = prevTop;
+        keepInPlace(feed, before);
+      }
     }
   }
 
@@ -3674,18 +3739,38 @@
     return 'fam-other';
   }
 
+  const VERDICT = '(?:APPROVED|CHANGES[_\\s]+REQUESTED|REJECTED)\\b';
+  const CONDITION = 'IF|UNLESS|ONCE|UNTIL|WHEN|AFTER|PROVIDED|PENDING|ASSUMING|EXCEPT';
+  // "Approved?", "not (yet) approved", "can be approved", "no longer approved". But "No findings, APPROVED" is a clear one.
+  const UNCLEAR_VERDICT = [VERDICT + '\\s*\\?', "(?:\\b(?:NOT|NEVER|CANNOT|NEITHER|NOR|BE|ALMOST|NEARLY|PARTLY|PARTIALLY)\\b|N'T\\b)[^.,;:!·—–|]*\\b" + VERDICT,
+    '\\b(?:NO|ZERO|NONE|WITHOUT)\\b[^.,;:!·()—–|]*\\b' + VERDICT,
+    // A condition also counts across a comma, and behind the approval: "If it is fixed, approved", "approved if it is fixed".
+    '\\b(?:' + CONDITION + '|THEN|WOULD)\\b[^.;!·—–|]*\\bAPPROVED\\b', '\\bAPPROVED\\b[^.;:!·—–|]*[:·—–|]?\\s*\\b(?:' + CONDITION + ')\\b'].map(rule => new RegExp(rule));
+
+  // '' without a verdict, UNCLEAR for both verdicts, a question, a negation or a condition.
+  function verdictInLine(line) {
+    // A cut keeps the search short for a line of any length.
+    const text = line.slice(0, 2000).replace(/[*`]/g, '').replace(/[\u2018\u2019\u02bc]/g, "'").trim().toUpperCase();
+    const approved = /\bAPPROVED\b/.test(text), changes = /\b(?:CHANGES[_\s]+REQUESTED|REJECTED)\b/.test(text);
+    if (!approved && !changes) return '';
+    if (approved && changes || text.endsWith('?') || UNCLEAR_VERDICT.some(rule => rule.test(text))) return 'UNCLEAR';
+    return approved ? 'APPROVED' : 'CHANGES_REQUESTED';
+  }
+
+  // The verdict stands in its own field, in the subject or in the first line. Further down, a text often mentions the other one.
+  function verdictOf(details) {
+    const own = String(details.verdict || '').trim().toUpperCase();
+    if (own) return own === 'APPROVED' ? own : /^(CHANGES[_ ]REQUESTED|REJECTED)$/.test(own) ? 'CHANGES_REQUESTED' : 'UNCLEAR';
+    return verdictInLine(String(details.subject || ''))
+      || verdictInLine(String(details.body || '').split(/[\r\n]+/).find(line => line.trim()) || '');
+  }
+
   function resolveKindBadgeInfo(ev) {
     const rawKind = (ev.details && ev.details.kind) ? String(ev.details.kind) : 'CHAT';
     if (rawKind === 'REVIEW_VERDICT') {
-      const txt = ((ev.details && ev.details.subject ? ev.details.subject : '') + ' '
-        + (ev.details && ev.details.body ? ev.details.body : '')).toUpperCase();
-      if (txt.indexOf('CHANGES_REQUESTED') !== -1 || txt.indexOf('REJECTED') !== -1) {
-        return { cls: 'kind-CHANGES_REQUESTED', label: 'CHANGES_REQUESTED' };
-      }
-      if (txt.indexOf('APPROVED') !== -1) {
-        return { cls: 'kind-APPROVED', label: 'APPROVED' };
-      }
-      return { cls: 'kind-PROPOSAL', label: 'REVIEW_VERDICT' };
+      const verdict = verdictOf(ev.details);
+      return verdict === 'APPROVED' || verdict === 'CHANGES_REQUESTED' ? { cls: 'kind-' + verdict, label: verdict }
+        : { cls: 'kind-PROPOSAL', label: 'REVIEW_VERDICT' };
     }
     if (rawKind === 'SUGGESTION') return { cls: 'kind-SUGGESTION', label: '💡 SUGGESTION' };
     if (rawKind === 'ADVICE') return { cls: 'kind-ADVICE', label: '🧭 ADVICE' };
@@ -3699,6 +3784,9 @@
 
   function renderMessageCard(ev, inThreadDrawer) {
     const rawKind = (ev.details && ev.details.kind) ? String(ev.details.kind) : 'CHAT';
+    const approval = approvalOf(ev);
+    const compact = Boolean(approval && !inThreadDrawer);
+    const request = approval && requestStatus(approval);
     const memberInfo = liveAgentsById.get(ev.actorId) || staticMembersById.get(ev.actorId);
     const card = makeEl('div', 'msg-card' + (rawKind === 'PERMISSION_REQUEST' ? ' perm-card' : '')
       + (inThreadDrawer && eventThreadSeq(ev) === 0 ? ' thread-root-card' : ''));
@@ -3739,6 +3827,7 @@
 
     const kindInfo = resolveKindBadgeInfo(ev);
     hdr.appendChild(makeEl('span', 'badge ' + kindInfo.cls, kindInfo.label));
+    if (compact) hdr.append(...outcomeBadges(request));
 
     const seqEl = makeEl('span', 'seq-tag', formatSeqLabel(ev.channelSeq, ev.seq));
     seqEl.title = 'global seq ' + ev.seq;
@@ -3753,12 +3842,14 @@
     main.appendChild(hdr);
     if (isTaskEvent(ev) && ev.details.taskId)main.appendChild(taskRef(ev.details.taskId,'Open task'));
 
-    if (ev.details && ev.details.subject) {
+    if (ev.details && ev.details.subject && !compact) {
       main.appendChild(makeEl('div', 'msg-subject', ev.details.subject));
     }
 
     const bodyStr = (ev.details && typeof ev.details.body === 'string') ? ev.details.body : '';
-    if (bodyStr && bodyStr !== ev.summary) {
+    if (compact) {
+      main.append(...requestSummary(ev, approval, request.approval));
+    } else if (bodyStr && bodyStr !== ev.summary) {
       main.appendChild(renderCachedEventMarkdown(ev));
     } else if (ev.summary) {
       main.appendChild(makeEl('div', 'md-body', ev.summary));
@@ -3773,8 +3864,8 @@
     const locked = readOnlyReason();
     const canMutateCh = canMutateActiveChannel();
 
-    if (rawKind === 'PERMISSION_REQUEST' && approvalOf(ev)) {
-      main.appendChild(approvalCardStatus(approvalOf(ev)));
+    if (compact || rawKind === 'PERMISSION_REQUEST' && approval) {
+      actions.append(...approvalControls(approval.approvalId, request, compact));
     } else if (rawKind === 'PERMISSION_REQUEST') {
       const approveBtn = makeEl('button', 'primary', 'Reply: approve');
       approveBtn.type = 'button';
@@ -3878,7 +3969,7 @@
     wrap.appendChild(toggle);
     if (expanded) {
       const list = makeEl('div', 'activity-group-items');
-      for (const ev of group) {
+      for (const ev of newestFirst ? group.slice().reverse() : group) {
         list.appendChild(renderSingleActivityRow(ev));
       }
       wrap.appendChild(list);
@@ -5535,6 +5626,10 @@
   let openApprovals = [];
   let approvalPolicy = null;
   let approvalsAnchorMs = 0;
+  // The list of open requests knows all events up to this one.
+  let approvalsAsOfSeq = 0;
+  // What the Hub's records say: the outcome, also if its event is not loaded, and the text of a long call, which the event cuts.
+  const requestRecords = new Map();
   let canDecideApprovals = false;
   let approvalsLoadSeq = 0;
   let approvalTimer = null;
@@ -5552,6 +5647,8 @@
   function resetApprovals() {
     approvalsLoadSeq++;
     openApprovals = [];
+    approvalsAsOfSeq = 0;
+    requestRecords.clear();
     approvalPolicy = null;
     canDecideApprovals = false;
     closeApproval();
@@ -5569,11 +5666,18 @@
   async function refreshApprovals() {
     const channel = currentChannel, seq = ++approvalsLoadSeq;
     if (!channel || !snapshotLoaded) return;
+    let asOf = 0;
+    for (const known of eventsBySeq.keys()) asOf = Math.max(asOf, known);
     try {
       const [listing, answer] = await Promise.all([
-        api(approvalUrl(channel, '/approvals?state=PENDING')), api(approvalUrl(channel, '/approval-policy'))]);
+        // The first time also the closed ones.
+        api(approvalUrl(channel, '/approvals' + (approvalsAsOfSeq ? '?state=PENDING' : ''))), api(approvalUrl(channel, '/approval-policy'))]);
       if (seq !== approvalsLoadSeq || channel !== currentChannel) return;
       openApprovals = Array.isArray(listing.open) ? listing.open : [];
+      approvalsAsOfSeq = asOf;
+      for (const r of listing.approvals || []) {
+        requestRecords.set(r.approvalId, { seq: asOf, text: readableRequest(r, r.action), approval: { ...r, action: '', reason: r.resolutionReason } });
+      }
       approvalsAnchorMs = Date.now() - (Date.parse(listing.serverTime || '') || Date.now());
       approvalPolicy = answer.policy || null;
       canDecideApprovals = listing.approvalsAvailable === true && (operatorLocked() ? canSign() : answer.canDecide === true);
@@ -5595,8 +5699,9 @@
     return s >= 60 ? Math.floor(s / 60) + ' min left' : s + ' s left';
   }
 
-  function approvalLine(a) {
-    return (a.type === 'ACTION' ? 'Tool call: ' + a.tool : 'Question') + ' · waits for the '
+  // brief: for a card that already shows what was asked for.
+  function approvalLine(a, brief) {
+    return (brief ? 'Waits' : (a.type === 'ACTION' ? 'Tool call: ' + a.tool : 'Question') + ' · waits') + ' for the '
       + (a.tier === 'COORDINATOR' ? 'coordinator' : 'operator') + ' · ' + approvalTimeLeft(a.expiresAt);
   }
 
@@ -5783,34 +5888,103 @@
     if (mine.channel === currentChannel) await refreshApprovals();
   }
 
-  // A closed request shows the state that its newest event on this page reports.
-  function approvalCardStatus(a) {
+  // The newest event or record on this page tells what became of a request, in whatever order they were loaded.
+  // Without one of its end, a request is still closed if the Hub's list of open ones does not have it.
+  function requestStatus(a) {
+    let { seq, approval } = requestRecords.get(a.approvalId) || { seq: 0, approval: a };
+    const signed = [];
+    for (const events of [eventsBySeq, openThreadRepliesBySeq]) {
+      for (const ev of events.values()) {
+        const other = approvalOf(ev);
+        if (!other || other.approvalId !== a.approvalId) continue;
+        if (ev.seq > seq) {
+          seq = ev.seq;
+          approval = other;
+        }
+        if (ev.details.operatorVerified === true && foldsIntoRequest(ev)) signed.push(ev);
+      }
+    }
     const open = openApprovals.find(o => o.approvalId === a.approvalId);
-    const box = makeEl('div', 'msg-actions');
+    const state = approval.state !== 'PENDING' || open
+      || seq > approvalsAsOfSeq && Date.parse(approval.expiresAt) > Date.now() - approvalsAnchorMs ? approval.state : 'NO LONGER OPEN';
+    return { approval, state, open: state === 'PENDING' ? open : null, decision: signed.find(ev => approvalOf(ev).state === state) };
+  }
+
+  const approvalOutcome = (a, state) => state.charAt(0) + state.slice(1).toLowerCase()
+    + (a.resolvedBy && a.resolvedVia !== 'system' ? ' by ' + a.resolvedBy : '');
+
+  // With the mark of the signature, because a signed decision has no card of its own here.
+  function outcomeBadges({ approval, state, decision }) {
+    const badge = makeEl('span', 'badge outcome outcome-' + state.replace(/ /g, '-'), state);
+    badge.title = approvalOutcome(approval, state);
+    return decision ? [badge, operatorMark(decision)] : [badge];
+  }
+
+  // The server writes what was asked for, and then the reason, as blocks that their content cannot close.
+  function requestBlocks(ev) {
+    return Array.from(String(ev && ev.details && ev.details.body || '').matchAll(/(?:^|\n)(`{3,})text\n([\s\S]*?)\n\1(?=\n|$)/g), m => m[2]);
+  }
+
+  const MAIN_INPUTS = ['command', 'file_path', 'path', 'url', 'query', 'pattern', 'prompt'];
+  const MAIN_INPUT_FIRST = new RegExp('^\\{"(?:' + MAIN_INPUTS.join('|') + ')":("(?:[^"\\\\]|\\\\.)*)');
+
+  /** The most telling part of a tool call, and how much is missing. The dialog shows all of it before a decision. */
+  function readableRequest(a, block) {
+    let text = block;
+    if (a.type === 'ACTION') {
+      const start = block.indexOf('"input":');
+      if (start >= 0) text = block.slice(start + 8);
+      try {
+        const action = JSON.parse(block), input = action.input, rest = Object.keys(input).length - 1;
+        const main = MAIN_INPUTS.find(k => typeof input[k] === 'string');
+        if (main) text = input[main] + (rest > 0 ? ' (+' + rest + ' more)' : '');
+        else if (JSON.stringify(action) === block) text = JSON.stringify(input);
+      } catch (_e) {
+        // Cut by the server. Then the beginning of its input has to do.
+        const first = MAIN_INPUT_FIRST.exec(text);
+        try {
+          if (first) text = JSON.parse(first[1] + '"') + ' …';
+        } catch (_cut) {
+          // Cut in the middle of an escaped character.
+        }
+      }
+    }
+    return visible(text.slice(0, 2000).trim().replace(/\s*\n\s*/g, ' ⏎ '));
+  }
+
+  /** What was asked for in two lines at most, and one line with the reason. */
+  function requestSummary(ev, a, newest) {
+    const root = eventThreadSeq(ev), [asked = '', why = ''] = requestBlocks(root ? eventsBySeq.get(root) : ev);
+    const action = a.type === 'ACTION';
+    const what = makeEl('div', 'perm-what'), text = (requestRecords.get(a.approvalId) || { text: readableRequest(a, asked) }).text;
+    if (root) what.appendChild(makeEl('span', 'muted', a.requesterId + ': '));
+    what.append(makeEl('code', 'perm-tool', action ? visible(a.tool) : 'Question'), ' ', makeEl(action ? 'code' : 'span', null, text));
+    what.title = text;
+    const note = newest.reason ? approvalOutcome(newest, newest.state) + ': ' + newest.reason : why && 'Reason: ' + why;
+    if (!note) return [what];
+    const line = makeEl('div', 'muted perm-note', visible(note.replace(/\s+/g, ' ')));
+    line.title = line.textContent;
+    return [what, line];
+  }
+
+  function approvalControls(approvalId, { state, open }, brief) {
     if (open) {
-      const line = makeEl('span', 'muted', approvalLine(open));
+      const line = makeEl('span', 'muted', approvalLine(open, brief));
       line.dataset.approval = open.approvalId;
-      box.append(reviewButton(open.approvalId), line);
-      return box;
+      if (brief) line.dataset.brief = 'yes';
+      return [reviewButton(open.approvalId), line];
     }
-    let newest = null;
-    for (const ev of eventsBySeq.values()) {
-      const other = approvalOf(ev);
-      if (other && other.approvalId === a.approvalId && (!newest || ev.seq > newest.seq)) newest = ev;
-    }
-    const state = newest ? approvalOf(newest).state : a.state;
     const button = makeEl('button', 'ghost', 'Show');
     button.type = 'button';
-    button.addEventListener('click', () => reviewApproval(a.approvalId));
-    box.append(button, makeEl('span', 'muted', state === 'PENDING' ? 'No longer open' : state));
-    return box;
+    button.addEventListener('click', () => reviewApproval(approvalId));
+    return brief ? [button] : [button, makeEl('span', 'muted', state)];
   }
 
   function tickApprovals() {
     if (!openApprovals.length) return;
     for (const line of document.querySelectorAll('[data-approval]')) {
       const open = openApprovals.find(a => a.approvalId === line.dataset.approval);
-      if (open) line.textContent = approvalLine(open);
+      if (open) line.textContent = approvalLine(open, line.dataset.brief === 'yes');
     }
   }
 
@@ -6159,7 +6333,7 @@
         if (snapshotLoaded) {
           mergeEventIntoChannelState(ev);
           renderTimeline(false);
-          scrollToTimelineBottom();
+          scrollToTimelineLatest();
         }
       }
     } catch (err) {
@@ -6264,6 +6438,7 @@ function taskMode(show) {
     byId('newTask').hidden=!show;
     byId('eventFeed').style.display=show?'none':'';
     byId('mainComposer').style.display=show?'none':'';
+    byId('sortOrderBtn').hidden=show;
     if (show) {
         byId('jumpNewMessagesBtn').style.display='none';
         drawTasks();
@@ -7364,9 +7539,12 @@ function bindTasks(){
     byId('retryCatchUpBtn')?.addEventListener('click', () => reconcileCatchUp(currentSelectionGen, currentSseGen));
     byId('reloadChannelBtn')?.addEventListener('click', () => { if (currentChannel) selectChannel(currentChannel, true); });
     byId('retrySnapshotBtn')?.addEventListener('click', () => { if (currentChannel) selectChannel(currentChannel, true); });
-    byId('jumpNewMessagesBtn')?.addEventListener('click', scrollToTimelineBottom);
+    byId('jumpNewMessagesBtn')?.addEventListener('click', scrollToTimelineLatest);
+    newestFirst = savedTimelineOrder() === 'newest';
+    drawTimelineOrder();
+    byId('sortOrderBtn').addEventListener('click', switchTimelineOrder);
     byId('eventFeed')?.addEventListener('scroll', () => {
-      if (isTimelineNearBottom() && unseenWhileScrolledUp > 0) {
+      if (isTimelineNearLatest() && unseenWhileScrolledUp > 0) {
         unseenWhileScrolledUp = 0;
         updateJumpPill();
       }

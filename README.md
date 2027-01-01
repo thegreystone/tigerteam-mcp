@@ -173,7 +173,8 @@ The console is a three-pane workspace:
 - **Channels (left):** Cluster status (`HUB`/`SPOKE`, epoch, online nodes, saved histories) and the channel list with
   unread badges.
 - **Timeline (center):** The live message stream with Markdown rendering and thread summaries, plus a composer for
-  directives, decisions and advice to `@all`, `@coordinator` or a single agent.
+  directives, decisions and advice to `@all`, `@coordinator` or a single agent. A button above it puts the newest
+  messages at the bottom or at the top.
 - **Tasks (center)** shows proposals, active claims, agent and coordinator queues, unassigned work and results.
   Select **+ New task** to preview matches before assigning work. Clear filters to move a task within its queue.
   A transfer requires a reason and confirmation. It leaves advisory locks in place.
