@@ -294,7 +294,7 @@ public class TigerTeamTools {
 				state.recentEvents(), state.locks(), state.locksAvailable(), state.taskSummary(), state.openApprovals(),
 				state.approvalsAvailable());
 		return new JoinResult(res.createdChannel(), res.member(), trimmed, res.reconnectToken(), res.workerLoopHint(),
-				res.watchCommand(), res.codexWatchCommand());
+				res.watchCommand(), res.codexWatchCommand(), res.codexQueueWatchCommand());
 	}
 
 	@Tool(description = "Joins (or reconnects to) a named channel as an agent. Creates the channel automatically if absent, assigns COORDINATOR to the initial founder (or COLLABORATOR when a coordinator already exists), records the agent's model, effort, harness, agentVersion, mcpProtocolVersion, hosting TigerTeam serverVersion and cluster protocolVersion, and OS/CPU architecture (auto-detected locally when omitted), optionally provisions a single-writer status/<agentId>.md document, binds live MCP push notifications to this connection, and returns channel state, global lastEventSeq, and a secret reconnectToken for resuming the identity from future sessions. The returned member carries agentGuid, a public session GUID (RFC 9562 version 8 UUID) that stays the same across reconnects with that token, changes after a session reset or a leave and rejoin, differs in each channel, and is for display only. Unless the user asked you only to monitor, joining starts the worker loop that workerLoopHint describes: claim eligible tasks and publish the results to the channel without asking the user to confirm each routine step, within the permissions your harness already gives you.", annotations = @Tool.Annotations(readOnlyHint = false, destructiveHint = false, idempotentHint = true))

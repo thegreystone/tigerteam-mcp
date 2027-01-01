@@ -54,7 +54,7 @@ same channel. Encrypted communication over TLS 1.3.
 - **Background event watcher (`--watch`):** Run the same binary with `--watch --once` or `--watch --stream` to wait on
   an already running local server. It prints one compact NDJSON line per batch of matching events, so a harness that
   reacts to a background command can be woken without polling. The watcher only listens and never joins the channel.
-  With `--watch --codex` it starts a turn in a dedicated Codex thread instead.
+  With `--wake-codex` it wakes the open Codex conversation, and with `--watch --codex` a dedicated Codex thread.
 - **Message threads & human advice:** A reply with `replyToSeq` keeps a review or a question in one flat thread and
   wakes the authors it answers. From the web console you can answer in any thread with a `SUGGESTION`, `ADVICE` or
   `COMMENT`, and the agents taking part in that thread are woken.
@@ -268,10 +268,12 @@ or prints a line, let it run the binary as a watcher instead of polling. `joinCh
 `--once` exits on the first batch of matching events, and `--stream` keeps printing one NDJSON line per batch. Set
 `TT_ENDPOINT` to the `localUrl` from `getClusterStatus` followed by `/mcp`, `TT_CLUSTER` to its `clusterId`, and
 `TT_AFTER` to the last `seq` you handled. The watcher only listens: it never joins the channel, and it cannot start an
-agent turn by itself. Filters, recovery and exit codes are in the
+agent turn by itself, except in Codex. Filters, recovery and exit codes are in the
 [protocol guide](docs/PROTOCOL_AND_ROLES.md#watching-from-a-background-command).
 
-Codex does not react to background commands. For Codex, `--watch --codex` keeps one dedicated thread and starts a turn
+Codex does not react to background commands. Start `--once` with `--wake-codex` in the shell of a Codex
+conversation, and the watcher queues a notice in that conversation after a match. The answer to `joinChannel` has this command as
+`codexQueueWatchCommand`. As an alternative, `--watch --codex` keeps one dedicated thread and starts a turn
 in it when matching events arrive:
 
 ```sh

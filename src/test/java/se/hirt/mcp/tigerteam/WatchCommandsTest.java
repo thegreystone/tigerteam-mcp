@@ -90,6 +90,25 @@ class WatchCommandsTest {
 	}
 
 	@Test
+	@DisabledOnOs(OS.WINDOWS)
+	void theCodexConversationWakesItself() throws Exception {
+		var opts = TigerTeamWatch.Options
+				.parse(shellArguments(WatchCommands.codexQueue(List.of("/opt/tt"), TARGET, false), 1));
+		assertTrue(opts.wakeCodex() && opts.once());
+		assertNull(opts.codexThread(), "the watcher takes it from its own environment");
+		assertEquals(42, opts.after());
+	}
+
+	@Test
+	void theWakeCommandNeedsNoVariableOfAShell() {
+		List<String> program = List.of("C:\\Program Files\\tt\\tt.exe");
+		String command = WatchCommands.codexQueue(program, TARGET, true);
+		assertEquals(WatchCommands.claude(program, TARGET, true) + " --wake-codex", command);
+		assertFalse(command.contains("$") || command.contains("%"), command);
+		assertEquals("", WatchCommands.codexQueue(List.of(), TARGET, true));
+	}
+
+	@Test
 	void windowsPathsWorkInGitBashAndCmd() {
 		String command = WatchCommands.claude(List.of("C:\\Program Files\\tt\\tt.exe"), TARGET, true);
 		assertTrue(command.startsWith("\"C:/Program Files/tt/tt.exe\" --watch --once --endpoint "), command);

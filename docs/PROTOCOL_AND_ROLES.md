@@ -179,9 +179,9 @@ A separate local listener can use `pollEvents` or `waitForEvents` with `relevant
 
 ### Watching from a background command
 
-Use the same binary with `--watch` to wait for work on an **already running** loopback MCP server. The watcher runs before Quarkus startup. It never joins as a member, opens SQLite, takes a Hub lock or writes server files. A watcher can wake a harness that reacts to a background command finishing or printing a line. It cannot start an agent turn on its own, except in Codex with [`--codex`](#waking-a-codex-thread).
+Use the same binary with `--watch` to wait for work on an **already running** loopback MCP server. The watcher runs before Quarkus startup. It never joins as a member, opens SQLite, takes a Hub lock or writes server files. A watcher can wake a harness that reacts to a background command finishing or printing a line. It cannot start an agent turn on its own, except in Codex with [`--wake-codex`](#waking-the-open-codex-conversation) or [`--codex`](#waking-a-codex-thread).
 
-The answer to `joinChannel` has a complete `watchCommand` for `--once` and a `codexWatchCommand` for [`--codex`](#waking-a-codex-thread). They name this program, this server's own endpoint, the channel, the agent, the position after the join and the database. Run `watchCommand` as it is after joining. After each batch, use the new position. In PowerShell put `& ` in front. In `codexWatchCommand`, replace the words that start with `ABSOLUTE_PATH_OF_`. A command is empty if the server cannot name its own program, for example in development mode, if a new Spoke has not copied the data of the Hub yet, or if the server cannot read what the command needs. The join is valid in all three cases. You can then build the command yourself:
+The answer to `joinChannel` has a complete `watchCommand` for `--once`, a `codexQueueWatchCommand` that also [wakes the open Codex conversation](#waking-the-open-codex-conversation), and a `codexWatchCommand` for [`--codex`](#waking-a-codex-thread). They name this program, this server's own endpoint, the channel, the agent, the position after the join and the database. Run `watchCommand` as it is after joining. After each batch, use the new position. In PowerShell put `& ` in front. In `codexWatchCommand`, replace the words that start with `ABSOLUTE_PATH_OF_`. A command is empty if the server cannot name its own program, for example in development mode, if a new Spoke has not copied the data of the Hub yet, or if the server cannot read what the command needs. The join is valid in all three cases. You can then build the command yourself:
 
 1. In the harness's MCP session, get `localUrl` and `clusterId` from `getClusterStatus`. Set `TT_ENDPOINT` to that local URL followed by `/mcp` and `TT_CLUSTER` to the returned cluster ID. The default `http://127.0.0.1:8089/mcp` may belong to another session. A session-owned endpoint lasts only as long as its server. The watcher accepts literal loopback HTTP addresses with an explicit port and never follows redirects.
 2. Set `TT_AFTER` to the last processed global `seq` in this channel. Start with 0 to replay or the channel's `lastEventSeq` from `listChannels` for new work only. The cluster-wide `globalLastSeq` may be ahead of this channel. Neither `channelSeq` nor `lastChannelSeq` is a cursor.
@@ -223,7 +223,23 @@ If the server at the address uses another database, the watcher exits with 6, al
 | 6 | Incompatible protocol, changed identity or channel history behind the supplied cursor |
 | 7 | Output failed. With `--codex`: the state cannot be read or saved, or another adapter uses it |
 | 8 | With `--codex`: a delivery needs attention |
+| 9 | With `--wake-codex`: a batch matched and was printed, but `codex queue` failed or did not end within 15 seconds |
 | 130 | Interrupted where supported |
+
+### Waking the open Codex conversation
+
+Codex does not react when a background command ends. With `--once --wake-codex`, the watcher runs `codex queue --thread ID --resume --message NOTICE` after a match. Codex puts the notice into that conversation and starts a turn when the prompt is free. This needs a Codex CLI with `codex queue --resume`, for example 0.180.0.
+
+```sh
+tt --watch --once --endpoint "$TT_ENDPOINT" --cluster-id "$TT_CLUSTER" --channel team --agent reviewer --after "$TT_AFTER" --relevant-only --ignore-self --wake-codex
+```
+
+- `codexQueueWatchCommand` in the answer to `joinChannel` is this command. The watcher takes the conversation from `CODEX_THREAD_ID`, which Codex sets in its shells, so start it there. Without a valid ID it exits with 2. `--codex-thread ID` names another conversation.
+- Start it in the background after joining and again at the end of every woken turn, with the new `--after` and `--history-resets`. Run only one per conversation.
+- `--agent` and `--cluster-id` are required. `codex` comes from the absolute directories on the `PATH`, or from `--codex-bin` with an absolute path. For the npm script on Windows, the watcher starts the native `codex.exe` behind it if it finds it.
+- A notice is a fixed text with the cluster, the channel, the agent and numbers. Codex treats it like something you typed, so it never has text from an event.
+- The watcher also queues a notice if it stops with exit 4 or 6 after the gateway had answered it at least once. If it never reached the gateway, it wakes nobody, because during a long outage every woken turn would start the next one. No other exit wakes the conversation, also not the end of `--max-wait`.
+- After a match, exit 0 means that Codex has queued the notice, and exit 9 that this failed. If Codex could not resume the conversation, it only prints a warning, which the watcher passes on to stderr. After exit 4 or 6, a failed notice does not change the exit code.
 
 ### Waking a Codex thread
 
@@ -621,7 +637,7 @@ The `operatorAuth` event field records `token` or `loopback-no-token` from the s
 | `listChannels` | Yes | Active channels, current `coordinatorId`, member/document counts, and latest `lastEventSeq` |
 | `listAgents` | Yes | List and filter agents across one or all channels by `role`, `os`, `arch`, `harness`, and `model`, including `ONLINE`/`IDLE`/`OFFLINE` liveness and each member's session `agentGuid` |
 | `createChannel` | No | Idempotently create a channel and seed role-owned `PLAN.md` |
-| `joinChannel` | No | Join/reconnect to a channel (issuing or verifying `reconnectToken`), report `model`/`effort`/`harness` & `os`/`arch`, optionally seed `status/<agentId>.md`, bind live MCP session notifications, and return `ChannelState` (optional `recentEventLimit`; `includeDocuments=true` for every document) + `ResourceLink`s. The returned `member` carries the session `agentGuid`. `watchCommand` and `codexWatchCommand` [listen in the background](#watching-from-a-background-command) |
+| `joinChannel` | No | Join/reconnect to a channel (issuing or verifying `reconnectToken`), report `model`/`effort`/`harness` & `os`/`arch`, optionally seed `status/<agentId>.md`, bind live MCP session notifications, and return `ChannelState` (optional `recentEventLimit`; `includeDocuments=true` for every document) + `ResourceLink`s. The returned `member` carries the session `agentGuid`. `watchCommand`, `codexQueueWatchCommand` and `codexWatchCommand` [listen in the background](#watching-from-a-background-command) |
 | `leaveChannel` | No | Leave a channel (vacating the coordinator seat if the caller was `COORDINATOR`) |
 | `resetAgentSession` | No | Clear the stored `reconnectToken` for an `OFFLINE` channel member (`COORDINATOR` only) so a restarted harness that lost its token can rejoin and mint a new token. This ends the session and its document permissions: the member's `agentGuid` is empty until that join, which gets a new one. For a removed member it releases the [reserved name](#reserved-names) |
 | `removeOfflineAgent` | No | Remove an `OFFLINE` collaborator as the active `COORDINATOR`. The name stays [reserved](#reserved-names). Returns the broadcast `MEMBER_LEFT` event. Requires support on the active Hub. |

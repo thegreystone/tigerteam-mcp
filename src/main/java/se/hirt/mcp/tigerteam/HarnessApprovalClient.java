@@ -99,8 +99,11 @@ final class HarnessApprovalClient {
 
 	/** The server's data directory, from the option or as the server itself finds it. */
 	static Path dataDir(String option) {
-		return TigerTeamStore.resolveDataDirPath(option != null ? option
-				: System.getProperty("tigerteam.data-dir", System.getenv("TIGERTEAM_DATA_DIR")));
+		String dir = option != null ? option
+				: System.getProperty("tigerteam.data-dir", System.getenv("TIGERTEAM_DATA_DIR"));
+		if (!UserHome.canResolve(dir, System.getProperty("user.home")))
+			throw new IllegalArgumentException(UserHome.MISSING);
+		return TigerTeamStore.resolveDataDirPath(dir);
 	}
 
 	static boolean loopback(String url) {

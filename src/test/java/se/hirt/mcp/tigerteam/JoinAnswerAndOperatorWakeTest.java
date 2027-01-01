@@ -92,7 +92,7 @@ class JoinAnswerAndOperatorWakeTest {
 		String text = ((TextContent) small.firstContent()).text();
 		int state = text.indexOf("\"state\"");
 		for (String key : List.of("\"reconnectToken\"", "\"watchCommand\"", "\"codexWatchCommand\"",
-				"\"workerLoopHint\"")) {
+				"\"codexQueueWatchCommand\"", "\"workerLoopHint\"")) {
 			int at = text.indexOf(key);
 			assertTrue(at >= 0 && at < state, key + " before state");
 		}

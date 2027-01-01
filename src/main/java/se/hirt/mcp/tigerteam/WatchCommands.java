@@ -75,6 +75,15 @@ final class WatchCommands {
 		return join(program, args, windows);
 	}
 
+	/**
+	 * The watcher itself reads the ID of the conversation, so the command is the same in every
+	 * shell.
+	 */
+	static String codexQueue(List<String> program, Target t, boolean windows) {
+		String command = claude(program, t, windows);
+		return command.isEmpty() ? "" : command + " --wake-codex";
+	}
+
 	private static List<String> common(Target t, String mode) {
 		return new ArrayList<>(List.of("--watch", mode, "--endpoint", t.localUrl() + "/mcp", "--cluster-id",
 				t.clusterId(), "--channel", t.channel(), "--agent", t.agent(), "--after", Long.toString(t.after()),

@@ -937,19 +937,20 @@ public final class TigerTeamModel {
 
 	@RegisterForReflection
 	// The small, important fields first: a client that cuts a long answer short still sees them.
-	@JsonPropertyOrder({"createdChannel", "member", "reconnectToken", "watchCommand", "codexWatchCommand",
-			"workerLoopHint", "state"})
+	@JsonPropertyOrder({"createdChannel", "member", "reconnectToken", "watchCommand", "codexQueueWatchCommand",
+			"codexWatchCommand", "workerLoopHint", "state"})
 	public record JoinResult(boolean createdChannel, ChannelMember member, ChannelState state, String reconnectToken,
-			String workerLoopHint, String watchCommand, String codexWatchCommand) {
+			String workerLoopHint, String watchCommand, String codexWatchCommand, String codexQueueWatchCommand) {
 		public JoinResult {
 			workerLoopHint = workerLoopHint == null ? "" : workerLoopHint;
 			watchCommand = watchCommand == null ? "" : watchCommand;
 			codexWatchCommand = codexWatchCommand == null ? "" : codexWatchCommand;
+			codexQueueWatchCommand = codexQueueWatchCommand == null ? "" : codexQueueWatchCommand;
 		}
 
 		public JoinResult(boolean createdChannel, ChannelMember member, ChannelState state, String reconnectToken,
 				String workerLoopHint) {
-			this(createdChannel, member, state, reconnectToken, workerLoopHint, "", "");
+			this(createdChannel, member, state, reconnectToken, workerLoopHint, "", "", "");
 		}
 
 		public JoinResult(boolean createdChannel, ChannelMember member, ChannelState state, String reconnectToken) {

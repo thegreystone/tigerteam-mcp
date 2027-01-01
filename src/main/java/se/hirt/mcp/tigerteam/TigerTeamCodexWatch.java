@@ -240,7 +240,13 @@ final class TigerTeamCodexWatch {
 			err.print(HELP);
 			return 0;
 		}
-		Path home = Path.of(System.getProperty("user.home")).toAbsolutePath().normalize();
+		Path home;
+		try {
+			home = UserHome.require();
+		} catch (Failure ex) {
+			err.println("watch: " + ex.getMessage());
+			return ex.code;
+		}
 		return run(args, err, home.resolve(".tigerteam-mcp-codex"), null, null);
 	}
 
@@ -410,7 +416,7 @@ final class TigerTeamCodexWatch {
 	private static void checkLocation(Options opts) {
 		String dataDir = System.getenv("TIGERTEAM_DATA_DIR");
 		Path live = dataDir == null || dataDir.isBlank() || dataDir.startsWith("~")
-				? Path.of(System.getProperty("user.home"), ".tigerteam-mcp") : Path.of(dataDir);
+				? UserHome.require().resolve(".tigerteam-mcp") : Path.of(dataDir);
 		if (inside(opts.state(), opts.workspace()) || inside(opts.state(), live)
 				|| (opts.approvals() != null && inside(opts.state(), opts.approvals().dataDir())))
 			throw new Failure(2, "--state must be outside the workspace and the server's data directory");

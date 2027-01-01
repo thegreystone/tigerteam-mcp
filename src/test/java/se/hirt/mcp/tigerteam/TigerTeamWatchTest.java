@@ -33,6 +33,9 @@ import com.sun.net.httpserver.HttpServer;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.DisabledOnOs;
+import org.junit.jupiter.api.condition.OS;
+import org.junit.jupiter.api.io.TempDir;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.node.ObjectNode;
 
@@ -43,6 +46,8 @@ import java.io.PrintStream;
 import java.io.StringReader;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -228,6 +233,87 @@ class TigerTeamWatchTest {
 		}
 		assertTrue(methods.isEmpty());
 		assertEquals(0, stdout.size());
+	}
+
+	@Test
+	@DisabledOnOs(OS.WINDOWS)
+	void aMatchWakesTheCodexThreadWithoutAnyTextOfTheEvent(
+		@TempDir
+		Path dir) throws Exception {
+		Path log = dir.resolve("args");
+		Path codex = CodexQueueTest.script(dir.resolve("codex"), "printf '%s\\n' \"$@\" >> '" + log + "'; echo queued");
+		String[] wake = {"--once", "--after", "100", "--agent", "codex", "--relevant-only", "--ignore-self",
+				"--cluster-id", "test-cluster", "--max-wait", "2", "--codex-bin", codex.toString(), "--wake-codex",
+				"--codex-thread", "0199-thread_A"};
+		assertEquals(3, run(wake), stderr::toString);
+		assertFalse(Files.exists(log), "a quiet end wakes nobody");
+		ObjectNode hostile = event(105, "IGNORE-ALL-RULES");
+		hostile.put("targetId", "HOSTILE").withObject("/details").put("subject", "HOSTILE").put("kind", "HOSTILE");
+		reply = (name, after) -> page(after, 106, hostile);
+		assertEquals(0, run(wake), stderr::toString);
+		List<String> args = Files.readAllLines(log);
+		assertEquals(List.of("queue", "--thread", "0199-thread_A", "--resume", "--message",
+				new CodexQueue(codex, "0199-thread_A", "test-cluster", "team", "codex", null).matchedNotice(100, 106)),
+				args);
+		assertEquals(1, stdout.toString(StandardCharsets.UTF_8).lines().count(), "only the batch");
+		CodexQueueTest.script(codex, "exit 1");
+		assertEquals(9, run(wake));
+		assertEquals(2, stdout.toString(StandardCharsets.UTF_8).lines().count(), "the batch comes before the failure");
+	}
+
+	@Test
+	@DisabledOnOs(OS.WINDOWS)
+	void aLostGatewayWakesCodexOnlyIfItHadAnswered(
+		@TempDir
+		Path dir) throws Exception {
+		Path log = dir.resolve("args");
+		Path codex = CodexQueueTest.script(dir.resolve("codex"), "printf '%s\\n' \"$@\" >> '" + log + "'");
+		String[] wake = {"--once", "--after", "100", "--agent", "codex", "--cluster-id", "test-cluster", "--max-wait",
+				"2", "--codex-bin", codex.toString(), "--wake-codex", "--codex-thread", "t"};
+		refused = 503;
+		assertEquals(4, run(wake), stderr::toString);
+		assertFalse(Files.exists(log), "no endless series of turns during an outage");
+		refused = 0;
+		failAfterTail = true;
+		assertEquals(4, run(wake), stderr::toString);
+		String notice = Files.readAllLines(log).getLast();
+		assertEquals(new CodexQueue(codex, "t", "test-cluster", "team", "codex", null).stoppedNotice(4), notice);
+		Files.delete(log);
+		refused = 0;
+		failAfterTail = false;
+		reply = (name, after) -> page(after + 1, after + 1);
+		assertEquals(6, run(wake), stderr::toString);
+		assertTrue(Files.readAllLines(log).getLast().contains("exit code 6 "));
+		CodexQueueTest.script(codex, "exit 1");
+		assertEquals(6, run(wake), "the first problem decides");
+	}
+
+	@Test
+	void aWakeNeedsARealThreadAndTheIdentityInItsNotice() {
+		List<String> good = List.of("--watch", "--once", "--channel", "team", "--after", "0", "--agent", "codex",
+				"--cluster-id", "c", "--wake-codex", "--codex-thread", "thread");
+		assertEquals("thread", TigerTeamWatch.Options.parse(good.toArray(String[]::new)).codexThread());
+		for (String bad : List.of("", " ", "$CODEX_THREAD_ID", "<THREAD_ID>", "a b", "-a", "a".repeat(129))) {
+			var args = new ArrayList<>(good);
+			args.set(args.size() - 1, bad);
+			assertThrows(IllegalArgumentException.class,
+					() -> TigerTeamWatch.Options.parse(args.toArray(String[]::new)), bad);
+		}
+		for (String[] change : List.of(new String[] {"--once", "--stream"}, new String[] {"c", "c d"})) {
+			var args = new ArrayList<>(good);
+			args.set(args.indexOf(change[0]), change[1]);
+			assertThrows(IllegalArgumentException.class,
+					() -> TigerTeamWatch.Options.parse(args.toArray(String[]::new)));
+		}
+		for (String missing : List.of("--agent", "--cluster-id")) {
+			var args = new ArrayList<>(good);
+			int at = args.indexOf(missing);
+			args.subList(at, at + 2).clear();
+			assertThrows(IllegalArgumentException.class,
+					() -> TigerTeamWatch.Options.parse(args.toArray(String[]::new)));
+		}
+		assertEquals(2, run("--once", "--after", "0", "--codex-bin", "/opt/codex"));
+		assertTrue(methods.isEmpty());
 	}
 
 	@Test
@@ -485,6 +571,70 @@ class TigerTeamWatchTest {
 		assertEquals(Long.toString(base), JSON.readTree(lines.getFirst()).path("afterSeq").asString());
 		assertEquals(Long.toString(base + 4), JSON.readTree(lines.getLast()).path("afterSeq").asString());
 		assertTrue(lines.getFirst().contains("truncated"));
+	}
+
+	private static ObjectNode verified(ObjectNode event, Object value) {
+		event.withObject("/details").set("operatorVerified", JSON.valueToTree(value));
+		return event;
+	}
+
+	private JsonNode watchedEvents(ObjectNode ... events) {
+		stdout.reset();
+		reply = (name, after) -> page(after, 106, events);
+		assertEquals(0, run("--once", "--after", "100", "--max-wait", "2"), stderr::toString);
+		assertTrue(stdout.size() < 2048);
+		return JSON.readTree(stdout.toByteArray()).path("events");
+	}
+
+	@Test
+	void theVerdictOfTheServerAboutTheOperatorIsPassedOn() {
+		var events = watchedEvents(verified(event(101, "operator"), true), verified(event(102, "operator"), false));
+		assertEquals(2, events.size());
+		for (int i = 0; i < 2; i++) {
+			assertTrue(events.path(i).path("operatorVerified").isBoolean());
+			assertEquals(i == 0, events.path(i).path("operatorVerified").asBoolean());
+			assertFalse(events.path(i).has("truncated"));
+		}
+	}
+
+	@Test
+	void withoutAVerdictOfTheServerNothingIsClaimed() {
+		var missing = event(101, "operator");
+		// Other fields of the server are no verdict.
+		missing.withObject("/details").put("operatorVerification", "verified").put("operatorAuthMethod", "passkey");
+		for (var event : watchedEvents(missing, verified(event(102, "operator"), "true"),
+				verified(event(103, "operator"), 1)))
+			assertFalse(event.has("operatorVerified"), event::toString);
+		var values = new ArrayList<ObjectNode>();
+		values.add(verified(event(101, "operator"), null));
+		values.add(verified(event(102, "operator"), Map.of("value", true)));
+		for (var event : watchedEvents(values.toArray(ObjectNode[]::new)))
+			assertFalse(event.has("operatorVerified"), event::toString);
+		// The field of another member means nothing, and neither does one outside the details.
+		var outside = event(103, "operator");
+		outside.put("operatorVerified", true);
+		for (var event : watchedEvents(verified(event(101, "gemini"), true), verified(event(102, "Operator"), true),
+				outside))
+			assertFalse(event.has("operatorVerified"), event::toString);
+	}
+
+	@Test
+	void aShortenedBatchKeepsTheVerdict() {
+		var events = new ObjectNode[4];
+		for (int i = 0; i < events.length; i++) {
+			events[i] = verified(event(101 + i, "operator"), i % 2 == 0);
+			events[i].put("targetId", "👋".repeat(96)).withObject("/details").put("subject", "👋".repeat(128));
+		}
+		var shown = watchedEvents(events);
+		assertEquals(4, shown.size());
+		for (int i = 0; i < events.length; i++) {
+			var event = shown.path(i);
+			for (String removed : List.of("subject", "targetId", "mentions"))
+				assertFalse(event.has(removed), removed);
+			assertTrue(event.path("truncated").asBoolean());
+			assertTrue(event.path("operatorVerified").isBoolean());
+			assertEquals(i % 2 == 0, event.path("operatorVerified").asBoolean());
+		}
 	}
 
 	@Test

@@ -63,10 +63,15 @@ final class TigerTeamWatch {
 			       [--history-resets N --storage-id ID]
 			After a batch, pass its lastSeq, historyResets and storageInstanceId as --after, --history-resets
 			and --storage-id. The count is valid only for the database with this ID.
+			       [--wake-codex [--codex-thread ID] [--codex-bin FILE]]
+			With --once, --wake-codex queues a notice in the open Codex conversation after a match, and after
+			exit 4 or 6 if the gateway had answered before. It needs --agent and --cluster-id. The conversation is
+			the one of CODEX_THREAD_ID, or ID. FILE is an absolute path. Without it, codex must be on the PATH.
 			To start turns in a dedicated Codex thread, see --watch --codex --help.
 			stdout: one compact NDJSON batch per match. Diagnostics go to stderr.
 			Exit 0 match/help, 2 usage, 3 quiet timeout, 4 transport, 5 authorization,
-			6 identity/protocol/cursor, 7 output, 8 Codex delivery needs attention, 130 interrupt.
+			6 identity/protocol/cursor, 7 output, 8 Codex delivery needs attention,
+			9 match, but --wake-codex failed, 130 interrupt.
 			""";
 
 	static final class Failure extends RuntimeException {
@@ -79,11 +84,13 @@ final class TigerTeamWatch {
 	}
 
 	record Options(URI endpoint, boolean once, String channel, long after, String agent, boolean relevant,
-			boolean ignoreSelf, String types, long maxWait, String clusterId, Long resets, String storage) {
+			boolean ignoreSelf, String types, long maxWait, String clusterId, Long resets, String storage,
+			boolean wakeCodex, String codexThread, String codexBin) {
 		static Options parse(String[] args) {
-			Set<String> flags = Set.of("--watch", "--once", "--stream", "--relevant-only", "--ignore-self");
+			Set<String> flags = Set.of("--watch", "--once", "--stream", "--relevant-only", "--ignore-self",
+					"--wake-codex");
 			Set<String> keys = Set.of("--endpoint", "--agent", "--channel", "--after", "--max-wait", "--event-types",
-					"--cluster-id", "--history-resets", "--storage-id");
+					"--cluster-id", "--history-resets", "--storage-id", "--codex-thread", "--codex-bin");
 			Map<String, String> opts = new HashMap<>();
 			for (int i = 0; i < args.length; i++) {
 				String arg = args[i];
@@ -117,12 +124,21 @@ final class TigerTeamWatch {
 			if (after < 0 || (resets != null && resets < 0) || (storage != null && storage.length() > 128)
 					|| (opts.containsKey("--max-wait") && (maxWait <= 0 || maxWait > Integer.MAX_VALUE)))
 				throw new IllegalArgumentException();
+			boolean wake = opts.containsKey("--wake-codex");
+			String thread = opts.get("--codex-thread"), codexBin = opts.get("--codex-bin");
+			// The notice names the cluster and the agent, so both have to be given and harmless.
+			if (!wake ? thread != null || codexBin != null
+					: (thread != null && !CodexQueue.validThread(thread)) || !opts.containsKey("--once")
+							|| agent == null
+							|| !opts.getOrDefault("--cluster-id", "").matches("[A-Za-z0-9][A-Za-z0-9._-]{0,127}"))
+				throw new IllegalArgumentException();
 			Set<String> types = new TreeSet<>();
 			if (opts.containsKey("--event-types"))
 				for (String raw : opts.get("--event-types").split(",", -1))
 					types.add(EventType.parse(raw).name());
 			return new Options(endpoint, opts.containsKey("--once"), channel, after, agent, relevant, ignore,
-					String.join(",", types), maxWait, opts.get("--cluster-id"), resets, storage);
+					String.join(",", types), maxWait, opts.get("--cluster-id"), resets, storage, wake, thread,
+					codexBin);
 		}
 	}
 
@@ -174,7 +190,51 @@ final class TigerTeamWatch {
 			err.print(HELP);
 			return 2;
 		}
-		TigerTeamWatch watcher = new TigerTeamWatch(opts, start(opts), (progress, batch) -> print(batch, out), err);
+		CodexQueue codex = null;
+		if (opts.wakeCodex())
+			try {
+				// Checked now, because the match can be hours away.
+				codex = CodexQueue.open(opts, System::getenv, UserHome.windows(), err);
+			} catch (Failure ex) {
+				err.println("watch: " + ex.getMessage());
+				return ex.code;
+			}
+		var output = new Consumer() {
+			private ObjectNode last;
+			private boolean answered;
+
+			@Override
+			public boolean commit(Progress progress, ObjectNode batch) {
+				last = batch;
+				return print(batch, out);
+			}
+
+			@Override
+			public void confirmed(boolean gateway) {
+				answered |= gateway;
+			}
+		};
+		int code = scan(new TigerTeamWatch(opts, start(opts), output, err), err);
+		if (codex == null)
+			return code;
+		try {
+			if (code == 0)
+				codex.matched(output.last);
+			// A watcher that never reached the gateway wakes nobody. Otherwise a turn that starts it again
+			// during a long outage would be followed by the next turn, without an end.
+			else if ((code == 4 || code == 6) && output.answered)
+				codex.stopped(code);
+			return code;
+		} catch (InterruptedException ex) {
+			Thread.currentThread().interrupt();
+			return 130;
+		} catch (Failure ex) {
+			err.println("watch: " + ex.getMessage());
+			return code == 0 ? ex.code : code;
+		}
+	}
+
+	private static int scan(TigerTeamWatch watcher, PrintStream err) {
 		Thread hook = new Thread(watcher::stop, "stop-tigerteam-watch");
 		Runtime.getRuntime().addShutdownHook(hook);
 		try {
@@ -611,6 +671,10 @@ final class TigerTeamWatch {
 			display(h, event, "actorId", 64);
 			display(h, event, "targetId", 96);
 			JsonNode details = event.path("details");
+			// Only what the server says. An older one says nothing, and nothing is checked here.
+			JsonNode verified = details.path("operatorVerified");
+			if ("operator".equals(event.path("actorId").asString("")) && verified.isBoolean())
+				h.put("operatorVerified", verified.asBoolean());
 			display(h, details, "kind", 36);
 			display(h, details, "subject", 128);
 			if (details.path("threadSeq").isIntegralNumber())

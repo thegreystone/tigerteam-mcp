@@ -63,6 +63,8 @@ public final class TigerTeamMain {
 	}
 
 	public static void main(String[] args) {
+		// Before anything reads it, also the default in application.properties.
+		UserHome.repair(System.getProperties(), System.getenv(), UserHome.windows());
 		if (java.util.Arrays.asList(args).contains("--watch")) {
 			// As below: with --approvals, the watcher uses classes that log.
 			System.setProperty("java.util.logging.manager", "org.jboss.logmanager.LogManager");
@@ -85,6 +87,12 @@ public final class TigerTeamMain {
 		}
 		applyZeroConfigBootstrap(args, System.console() != null, System.getenv(), System.getProperties(),
 				TigerTeamMain::isTcpPortAvailable);
+		if (!UserHome.canResolve(System.getProperty("tigerteam.data-dir", System.getenv("TIGERTEAM_DATA_DIR")),
+				System.getProperty("user.home"))) {
+			System.err.println("tigerteam-mcp-server: " + UserHome.MISSING);
+			System.exit(2);
+			return;
+		}
 		Quarkus.run(args);
 	}
 

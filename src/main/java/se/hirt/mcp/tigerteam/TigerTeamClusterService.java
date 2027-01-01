@@ -2229,7 +2229,8 @@ public class TigerTeamClusterService {
 			boolean windows = "Windows".equals(PlatformInfo.localOs());
 			return new JoinResult(res.createdChannel(), member, res.state(), res.reconnectToken(), res.workerLoopHint(),
 					WatchCommands.claude(watchProgram, target, windows),
-					WatchCommands.codex(watchProgram, target, member.worktree(), windows));
+					WatchCommands.codex(watchProgram, target, member.worktree(), windows),
+					WatchCommands.codexQueue(watchProgram, target, windows));
 		} catch (RuntimeException e) {
 			LOG.warnf(e, "No commands for a listener in the answer to %s", member.agentId());
 			return res;

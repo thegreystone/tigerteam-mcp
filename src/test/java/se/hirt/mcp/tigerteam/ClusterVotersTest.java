@@ -663,7 +663,7 @@ class ClusterVotersTest extends ClusterTestNodes {
 		joined(hub, added);
 		var late = join(added, "late", null);
 		assertEquals(hub.store.clusterId(), added.cluster.adoptedClusterId());
-		for (String command : List.of(late.watchCommand(), late.codexWatchCommand())) {
+		for (String command : List.of(late.watchCommand(), late.codexWatchCommand(), late.codexQueueWatchCommand())) {
 			assertTrue(command.contains(" --cluster-id " + hub.store.clusterId() + " "), command);
 			assertTrue(command.contains(" --endpoint " + added.url + "/mcp "), command);
 			assertTrue(command.contains(" --storage-id " + id(added) + " "), command);
