@@ -165,7 +165,7 @@ class Console {
     for (const [, tag, id] of html.matchAll(/<(\w+)[^>]*\bid="([^"]+)"/g)) elements.set(id, Object.assign(new Node(tag), { id }));
     this.listeners = new Map();
     this.document = { hidden: false, title: '', body: new Node('body'), activeElement: null, hasFocus: () => !this.document.hidden,
-      getElementById: id => elements.get(id) ?? null, createElement: tag => new Node(tag), createTextNode: text => new Node('#text', String(text ?? '')),
+      getElementById: id => elements.get(id) ?? null, createElement: tag => new Node(tag), createElementNS: (_ns, tag) => new Node(tag), createTextNode: text => new Node('#text', String(text ?? '')),
       createDocumentFragment: () => new Node('fragment'), querySelectorAll: () => [], querySelector: () => null, addEventListener() {} };
     class Notification {
       static permission = 'default';

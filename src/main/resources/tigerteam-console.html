@@ -154,7 +154,8 @@
   .msg-actions button { padding: 2px 8px; font-size: 11px; }
   .thread-rollup { margin-top: 4px; padding: 5px 9px; border-radius: 6px; background: var(--panel-alt); border: 1px solid var(--border); display: inline-flex; align-items: center; flex-wrap: wrap; gap: 8px; font-size: 11px; color: var(--accent); cursor: pointer; width: fit-content; }
   .thread-rollup:hover { border-color: var(--accent); background: var(--panel-hover); }
-  .advice-pill { background: var(--coord-bg); color: #f2cc60; border: 1px solid rgba(210, 153, 34, 0.45); padding: 1px 6px; border-radius: 999px; font-size: 10px; font-weight: 700; }
+  .advice-pill { display: inline-flex; align-items: center; background: var(--violet-bg); color: var(--operator); border: 1px solid rgba(188, 140, 255, 0.55); padding: 2px 5px; border-radius: 999px; }
+  .advice-pill svg { display: block; }
   .auto-mentioned-note { font-size: 11px; color: var(--muted); font-style: italic; }
 
   .sys-divider { display: flex; align-items: center; gap: 8px; padding: 5px 10px; border-radius: 6px; background: rgba(210, 153, 34, 0.09); border: 1px solid rgba(210, 153, 34, 0.3); font-size: 11px; color: #e3b341; }
@@ -217,7 +218,7 @@
   .thread-composer { border-top: 1px solid var(--border); padding: 9px 12px; background: var(--panel); display: flex; flex-direction: column; gap: 6px; }
   .kind-pills { display: flex; gap: 4px; flex-wrap: wrap; }
   .kind-pill { padding: 3px 8px; border-radius: 999px; font-size: 11px; font-weight: 600; }
-  .kind-pill.active { background: #1f6feb; border-color: #388bfd; color: #fff; }
+  .kind-pill.active, .kind-pill.active:hover:not(:disabled) { background: #1f6feb; border-color: #388bfd; color: #fff; }
   .target-chip { display: none; align-items: center; justify-content: space-between; gap: 6px; padding: 4px 8px; border-radius: 6px; background: var(--violet-bg); border: 1px solid rgba(188, 140, 255, 0.5); color: #e2c5ff; font-size: 11px; }
   .checkbox-row { display: inline-flex; align-items: center; gap: 6px; font-size: 11.5px; color: var(--fg-soft); cursor: pointer; }
   .checkbox-row input { width: auto; margin: 0; }
@@ -902,6 +903,22 @@
 
   function byId(id) {
     return document.getElementById(id);
+  }
+
+  // A person with a check mark, as in the app, drawn in the colour of its parent.
+  function operatorNoteIcon() {
+    const ns = 'http://www.w3.org/2000/svg';
+    const shape = (tag, attrs) => {
+      const el = document.createElementNS(ns, tag);
+      for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, v);
+      return el;
+    };
+    const svg = shape('svg', { viewBox: '0 0 16 16', width: '12', height: '12', fill: 'currentColor', 'aria-hidden': 'true', focusable: 'false' });
+    svg.appendChild(shape('circle', { cx: '6', cy: '4.5', r: '2.5' }));
+    svg.appendChild(shape('path', { d: 'M1.5 13.5c0-2.6 2-4.6 4.5-4.6s4.5 2 4.5 4.6z' }));
+    svg.appendChild(shape('path', { d: 'M10 8.5l1.6 1.6 3-3.2', fill: 'none', stroke: 'currentColor', 'stroke-width': '1.6',
+      'stroke-linecap': 'round', 'stroke-linejoin': 'round' }));
+    return svg;
   }
 
   function makeEl(tag, className, text) {
@@ -3801,7 +3818,13 @@
           '💬 ' + totalReplies + (totalReplies === 1 ? ' reply' : ' replies')
           + (parts ? ' · ' + parts : '') + rel + ' · View thread →'));
         if (rollup.hasOperatorAdvice) {
-          bar.appendChild(makeEl('span', 'advice-pill', '💡 Operator Advice'));
+          // Only an icon, so the bar fits; the words are for hovering and screen readers. 💡 stays the mark of a Suggestion.
+          const operatorMark = makeEl('span', 'advice-pill');
+          operatorMark.appendChild(operatorNoteIcon());
+          operatorMark.title = 'Operator note in thread';
+          operatorMark.setAttribute('aria-label', 'Operator note in thread');
+          operatorMark.setAttribute('role', 'img');
+          bar.appendChild(operatorMark);
         }
         bar.addEventListener('click', () => openThreadDrawer(ev.seq, { defaultKind: 'COMMENT' }));
         main.appendChild(bar);

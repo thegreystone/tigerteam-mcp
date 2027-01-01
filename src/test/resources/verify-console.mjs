@@ -272,6 +272,7 @@ function createHarness(fetchHandler) {
       return elementsById.get(id);
     },
     createElement(tag) { const el=new FakeNode(1,tag);el.ownerDocument=docObj;return el; },
+    createElementNS(_ns, tag) { const el=new FakeNode(1,tag);el.ownerDocument=docObj;return el; },
     createTextNode(txt) { const t = new FakeNode(3, '#text'); t._textContent = String(txt ?? ''); return t; },
     querySelectorAll() { return []; },
     addEventListener(name,fn) {
@@ -739,6 +740,28 @@ console.log('[PASS] §6 Case 7: All 9 deterministic C1 / T5-5 / codex P1 gap-fre
   h.api.mergeServerThreadMeta(40, { threadSeq: 40, replyCount: 2, lastReplySeq: 45, participants: ['alice', 'bob'], hasOperatorAdvice: false });
   assert.equal(h.api.getDisplayedReplyCount(h.api.getState().threadsByRootSeq.get(40)), 3, 'Delayed /threads must NOT regress 3 -> 2');
   assert.equal(h.api.getState().threadsByRootSeq.has(60), true, 'Root 60 omitted by stale /threads must be retained');
+}
+
+// The rollup bar marks an operator note with an icon only, named for hovering and screen readers (#6552, #6555).
+{
+  const h = createHarness(async (url) => {
+    if (url.endsWith('/threads')) return jsonResp(200, { threads: [] });
+    if (url.includes('?recentEventLimit=60')) return jsonResp(200, snapshotBody('ch', [msgEv(60, 1, 'ch', 'gemini', 'PROPOSAL', 'Plan')]));
+    return jsonResp(200, {});
+  });
+  await h.api.selectChannel('ch', true);
+  h.api.handleLiveEvent(msgEv(61, 2, 'ch', 'operator', 'COMMENT', 'Looks fine', { threadSeq: 60 }));
+  await flushMicrotasks(10);
+  const marks = h.elementsById.get('timelineItems').querySelectorAll('.advice-pill');
+  assert.equal(marks.length, 1, 'one mark on the rollup bar of thread 60');
+  assert.equal(marks[0].textContent, '', 'no words and no 💡, which marks a Suggestion');
+  const icon = marks[0].childNodes[0];
+  assert.equal(icon.tagName, 'SVG', 'the mark is a drawn icon');
+  assert.equal(icon.getAttribute('fill'), 'currentColor', 'in the purple of the mark');
+  assert.equal(icon.getAttribute('aria-hidden'), 'true', 'the label is on the mark, not on the drawing');
+  assert.equal(icon.childNodes.length, 3, 'a head, a body and a check mark');
+  assert.equal(marks[0].title, 'Operator note in thread');
+  assert.equal(marks[0].getAttribute('aria-label'), 'Operator note in thread');
 }
 
 // Trace 8.2: Paged Thread Drawer with newer live SSE tail (page 1 ends at 200, metadata through 250, live 251 arrives -> next page uses afterSeq=200!) + switching to shorter thread resets cursor
