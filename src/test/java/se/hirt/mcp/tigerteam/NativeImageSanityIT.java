@@ -47,6 +47,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.List;
+import java.util.UUID;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -121,6 +122,8 @@ class NativeImageSanityIT {
 		pb.environment().put("TIGERTEAM_DATA_DIR", tempDataDir.toAbsolutePath().toString());
 		pb.environment().put("TIGERTEAM_PORT", "0");
 		pb.environment().put("TIGERTEAM_MDNS_ENABLED", "false");
+		// Step 11 signs with the key in the data directory. A configured token would replace that key.
+		pb.environment().remove("TIGERTEAM_AUTH_TOKEN");
 		pb.redirectErrorStream(false);
 		Process process = pb.start();
 
@@ -529,6 +532,41 @@ class NativeImageSanityIT {
 			assertEquals(200, mcpHttpInit.statusCode(), "Streamable HTTP POST /mcp must return 200 in native mode");
 			assertTrue(mcpHttpInit.body().contains("tigerteam-mcp-server"),
 					"Expected serverInfo from native HTTP /mcp: " + mcpHttpInit.body());
+
+			// 11. A machine with 0.7.0 keeps the cluster from enrolling a Creator key, and the answer names it.
+			String heartbeat = "{\"nodeId\":\"old-machine\",\"mode\":\"SPOKE\",\"epoch\":0,\"baseUrl\":\"\","
+					+ "\"serverVersion\":\"0.7.0\",\"protocolVersion\":2}";
+			String ts = Long.toString(System.currentTimeMillis() / 1000), nonce = UUID.randomUUID().toString();
+			HttpResponse<String> heard = http.send(
+					HttpRequest.newBuilder(URI.create(loopbackBaseUrl + "/api/cluster/heartbeat"))
+							.timeout(Duration.ofSeconds(5)).header("Content-Type", "application/json")
+							.header(TigerTeamTlsAndAuth.HEADER_AUTH_TS, ts)
+							.header(TigerTeamTlsAndAuth.HEADER_AUTH_NONCE, nonce)
+							.header(TigerTeamTlsAndAuth.HEADER_AUTH_SIG, TigerTeamTlsAndAuth.computeRequestSignature(
+									TigerTeamTlsAndAuth.loadOrCreateLocalClusterKey(tempDataDir),
+									TigerTeamTlsAndAuth.LOOPBACK_CHANNEL_BINDING, "POST", "/api/cluster/heartbeat", ts,
+									nonce, TigerTeamTlsAndAuth.sha256Hex(heartbeat.getBytes(StandardCharsets.UTF_8))))
+							.POST(HttpRequest.BodyPublishers.ofString(heartbeat)).build(),
+					HttpResponse.BodyHandlers.ofString());
+			assertEquals(200, heard.statusCode(), heard.body());
+			// The body is not a signed request, so this can never get as far as the prompt of the OS.
+			String console = "http://localhost:" + consolePort;
+			HttpResponse<String> refused = http.send(
+					HttpRequest.newBuilder(URI.create(console + "/api/operator/enroll")).timeout(Duration.ofSeconds(5))
+							.header("Content-Type", "application/json").header("X-TigerTeam-Operator", "1")
+							.header("Origin", console).header("Sec-Fetch-Site", "same-origin")
+							.POST(HttpRequest.BodyPublishers.ofString("{}")).build(),
+					HttpResponse.BodyHandlers.ofString());
+			assertEquals(409, refused.statusCode(), refused.body());
+			JsonNode refusal = mapper.readTree(refused.body());
+			assertEquals("older_machines", refusal.path("code").asString(""), refused.body());
+			assertEquals(1, refusal.path("blockers").size(), refused.body());
+			JsonNode blocker = refusal.path("blockers").path(0);
+			assertEquals("old-machine", blocker.path("nodeId").asString(""), refused.body());
+			assertEquals("0.7.0", blocker.path("serverVersion").asString(""), refused.body());
+			assertTrue(blocker.path("online").asBoolean(false), refused.body());
+			assertEquals(OperatorEnrollment.ONLINE_REMEDIATION, blocker.path("remediation").asString(""),
+					refused.body());
 		} finally {
 			try {
 				process.getOutputStream().close();

@@ -885,7 +885,8 @@ class TigerTeamCodexWatchTest {
 	@DisabledOnOs(OS.WINDOWS)
 	void aStateThatCannotBeSavedStopsTheScan() throws IOException {
 		var run = launch("--after", "0", "--create-thread");
-		await(() -> Files.exists(state));
+		// The thread is saved first and the store of the first scan just after it: copy the state once both are in.
+		await(() -> "db-a".equals(saved().path("storageInstanceId").asString("")));
 		String before = Files.readString(state);
 		Files.setPosixFilePermissions(state.getParent(), PosixFilePermissions.fromString("r-x------"));
 		try {

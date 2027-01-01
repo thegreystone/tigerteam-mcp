@@ -37,6 +37,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
+import io.quarkus.runtime.annotations.RegisterForReflection;
 import se.hirt.mcp.tigerteam.OperatorKeys.PairedOperatorKey;
 import se.hirt.mcp.tigerteam.OperatorProofs.ProofException;
 import se.hirt.mcp.tigerteam.TigerTeamModel.ClusterVoter;
@@ -61,6 +62,7 @@ final class OperatorEnrollment {
 	}
 
 	/** A machine that keeps the cluster from enrolling, as the {@code 409} body names it. */
+	@RegisterForReflection
 	record Blocker(String nodeId, String storageInstanceId, String serverVersion, Integer reconcile, boolean online,
 			String lastContactAt, String remediation) {
 	}
