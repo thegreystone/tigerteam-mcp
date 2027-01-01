@@ -44,7 +44,7 @@ TIGERTEAM_TEST_CODEX=/opt/bin/codex mvn test -Dtest=TigerTeamCodexWatchTest
 
 ```bash
 mvn -B package -Dnative -DskipTests
-mvn -B test-compile failsafe:integration-test failsafe:verify -Dit.test=NativeImageSanityIT -Dnative.image.path=target/tigerteam-mcp-server-0.7.0-runner
+mvn -B test-compile failsafe:integration-test failsafe:verify -Dit.test=NativeImageSanityIT -Dnative.image.path=target/tigerteam-mcp-server-0.8.0-runner
 ```
 
 ## Signing the macOS Binary (CI)
@@ -67,11 +67,11 @@ Windows code signing uses a Certum certificate through **SimplySign Desktop**, w
 - Set **`$env:CERTUM_SIGN_THUMBPRINT`** in your PowerShell `$PROFILE` (the script also falls back to **`$env:DISKSPACE_SIGN_THUMBPRINT`**, which references the same certificate). Always pin by SHA-1 thumbprint rather than `signtool /a`.
 
 ```powershell
-# Post-release signing: downloads Windows .exe from GitHub Release v0.7.0, signs + timestamps,
-# re-packs tigerteam-mcp-server-0.7.0-windows-x86_64.mcpb, uploads both with --clobber, and
+# Post-release signing: downloads Windows .exe from GitHub Release v0.8.0, signs + timestamps,
+# re-packs tigerteam-mcp-server-0.8.0-windows-x86_64.mcpb, uploads both with --clobber, and
 # dispatches bundle.yml to re-pack the universal .mcpb on Linux:
-.\mcpb\Sign-Release.ps1 -Version 0.7.0
-# (or .\scripts\sign-release.cmd -Version 0.7.0; add -NoUpload to inspect target\signed first)
+.\mcpb\Sign-Release.ps1 -Version 0.8.0
+# (or .\scripts\sign-release.cmd -Version 0.8.0; add -NoUpload to inspect target\signed first)
 
 # Local signing of target\tigerteam-mcp-server-*-runner.exe without touching GitHub:
 .\scripts\sign-release.cmd -Local -SkipBundle

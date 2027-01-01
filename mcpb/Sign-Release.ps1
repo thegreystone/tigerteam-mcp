@@ -23,7 +23,7 @@
     gh authenticated against the repo (for Release mode); node/npx for @anthropic-ai/mcpb (unless -SkipBundle).
 
 .PARAMETER Version
-    Release version (with or without leading "v"), e.g. 0.7.0.
+    Release version (with or without leading "v"), e.g. 0.8.0.
 
 .PARAMETER Local
     Sign the locally built target\tigerteam-mcp-server-*-runner.exe into target\signed\ without downloading/uploading.
@@ -41,7 +41,7 @@
     Sign the Windows .exe only, skipping @anthropic-ai/mcpb packing.
 
 .EXAMPLE
-    .\mcpb\Sign-Release.ps1 -Version 0.7.0
+    .\mcpb\Sign-Release.ps1 -Version 0.8.0
 
 .EXAMPLE
     .\mcpb\Sign-Release.ps1 -Local -SkipBundle

@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Release version without the "v" prefix (e.g. 0.7.0)'
+        description: 'Release version without the "v" prefix (e.g. 0.8.0)'
         required: true
         type: string
       platforms:

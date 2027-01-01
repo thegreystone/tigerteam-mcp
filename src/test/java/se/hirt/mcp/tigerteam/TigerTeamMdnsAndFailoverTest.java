@@ -3428,7 +3428,7 @@ class TigerTeamMdnsAndFailoverTest {
 		TigerTeamStore s = new TigerTeamStore();
 		s.mapper = mapper;
 		s.config = cfg;
-		s.applicationVersion = "0.7.0";
+		s.applicationVersion = "0.8.0";
 		s.init();
 		return new TestClusterNode(s, null, null, null, null, -1, "");
 	}
@@ -3448,7 +3448,7 @@ class TigerTeamMdnsAndFailoverTest {
 		svc.injectedMapper = mapper;
 		svc.initWireMapper();
 		svc.vertx = vertx;
-		svc.applicationVersion = "0.7.0";
+		svc.applicationVersion = "0.8.0";
 		svc.workerInstructions = "";
 		svc.setTestBoundHttpPortOverride(59999);
 		svc.onStart(null);
@@ -3561,7 +3561,7 @@ class TigerTeamMdnsAndFailoverTest {
 		TigerTeamStore nodeStore = new TigerTeamStore();
 		nodeStore.mapper = mapper;
 		nodeStore.config = cfg;
-		nodeStore.applicationVersion = "0.7.0";
+		nodeStore.applicationVersion = "0.8.0";
 		nodeStore.init();
 		if (initialFloorEpoch > 1L) {
 			nodeStore.allocateNextHubEpoch(initialFloorEpoch - 1L);
@@ -3580,7 +3580,7 @@ class TigerTeamMdnsAndFailoverTest {
 		nodeCluster.injectedMapper = mapper;
 		nodeCluster.initWireMapper();
 		nodeCluster.vertx = vertx;
-		nodeCluster.applicationVersion = "0.7.0";
+		nodeCluster.applicationVersion = "0.8.0";
 		nodeCluster.workerInstructions = "";
 
 		Router router = Router.router(vertx);
@@ -3604,7 +3604,7 @@ class TigerTeamMdnsAndFailoverTest {
 		nodeTools.store = nodeStore;
 		nodeTools.eventHub = nodeEventHub;
 		nodeTools.mapper = mapper;
-		nodeTools.applicationVersion = "0.7.0";
+		nodeTools.applicationVersion = "0.8.0";
 
 		return new TestClusterNode(nodeStore, nodeEventHub, nodeCluster, nodeTools, srv, actualPort,
 				"http://127.0.0.1:" + actualPort);

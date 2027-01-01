@@ -3,7 +3,7 @@
 #
 #   mcpb/pack.sh <version> <suffix> <platform> <binary> <output.mcpb>
 #
-#   version   release version without the "v" prefix, e.g. 0.7.0
+#   version   release version without the "v" prefix, e.g. 0.8.0
 #   suffix    artifact suffix: linux-x86_64 | linux-aarch64 | macos-aarch64 | windows-x86_64
 #   platform  MCPB platform key: linux | darwin | win32
 #   binary    path to the (already signed, where applicable) native binary
