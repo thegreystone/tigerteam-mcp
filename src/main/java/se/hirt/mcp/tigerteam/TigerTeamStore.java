@@ -115,6 +115,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
+import java.util.function.Predicate;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -384,8 +385,12 @@ public class TigerTeamStore implements AutoCloseable {
 			changeMirrors();
 		}
 
+		boolean changed() throws SQLException {
+			return totalChanges(connection) > baseline;
+		}
+
 		void commitHubChange() throws SQLException {
-			boolean changed = totalChanges(connection) > baseline;
+			boolean changed = changed();
 			if (changed) {
 				bumpState(connection);
 				String source = ClusterHistory.writer(connection);
@@ -650,6 +655,14 @@ public class TigerTeamStore implements AutoCloseable {
 		}
 	}
 
+	/** Inside a transaction that may just have changed it, such as a snapshot import. */
+	private static String clusterIdInTx(Connection conn) throws SQLException {
+		try (PreparedStatement ps = conn.prepareStatement("SELECT cluster_id FROM cluster_meta WHERE id = 1");
+				ResultSet rs = ps.executeQuery()) {
+			return rs.next() && rs.getString(1) != null ? rs.getString(1) : "";
+		}
+	}
+
 	public String clusterId() {
 		try (Connection conn = openConnection();
 				PreparedStatement ps = conn.prepareStatement("SELECT cluster_id FROM cluster_meta WHERE id = 1");
@@ -658,6 +671,202 @@ public class TigerTeamStore implements AutoCloseable {
 		} catch (SQLException e) {
 			return "";
 		}
+	}
+
+	/**
+	 * This store's {@code operatorDigest} for a delta request (§2.1.5), or null if it cannot be
+	 * read. Without it, the Hub only leaves its key rows out.
+	 */
+	String operatorDigest() {
+		try (Connection conn = openConnection()) {
+			return OperatorKeys.digest(conn);
+		} catch (SQLException e) {
+			LOG.debug("Cannot read the operator digest: " + e.getMessage());
+			return null;
+		}
+	}
+
+	// ── Events for agents ──────────────────────────────────────────────────
+
+	private final OperatorIdentity operatorIdentity = new OperatorIdentity(this::operatorSnapshot,
+			new OperatorVerificationCache<>());
+
+	/**
+	 * The events as an agent of this node gets them, with what this node found out about the
+	 * operator's signature (TT-12d §3.3). It needs whole events, so shorten them afterwards. Only
+	 * once per event, because the result has no proof any more. Another node must get the stored
+	 * event, so that it can check by itself.
+	 */
+	List<ChannelEvent> forAgents(List<ChannelEvent> events) {
+		return operatorIdentity.projectAll(events, false);
+	}
+
+	PollResult forAgents(PollResult poll) {
+		return new PollResult(forAgents(poll.events()), poll.scannedThroughSeq(), poll.scannedThroughChannelSeq());
+	}
+
+	/**
+	 * The same for the console and the app (TT-12d §3.3), with the proof, because the app checks it
+	 * again. Also only for the answer of this node, never for another node.
+	 */
+	List<ChannelEvent> forConsole(List<ChannelEvent> events) {
+		return operatorIdentity.projectAll(events, true);
+	}
+
+	ChannelEvent forConsole(ChannelEvent event) {
+		return operatorIdentity.project(event, true);
+	}
+
+	ChannelState forConsole(ChannelState state) {
+		return withName(state, forConsole(state.recentEvents()));
+	}
+
+	ThreadView forConsole(ThreadView view) {
+		var events = new ArrayList<ChannelEvent>();
+		events.add(view.root());
+		events.addAll(view.replies());
+		events = new ArrayList<>(forConsole(events));
+		return new ThreadView(view.channel(), view.threadSeq(), view.threadChannelSeq(), events.removeFirst(),
+				view.replyCount(), view.participants(), view.notifyOnOperatorReply(), view.hasOperatorAdvice(),
+				view.lastReplySeq(), view.lastReplyAt(), view.hasMoreReplies(), events);
+	}
+
+	/** Also the operator's name, as this node checked it and not as the Hub says it. */
+	ChannelState forAgents(ChannelState state) {
+		return withName(state, forAgents(state.recentEvents()));
+	}
+
+	private ChannelState withName(ChannelState state, List<ChannelEvent> events) {
+		var name = operatorName();
+		return new ChannelState(state.channel(), state.caller(), state.members(), state.documents(), events,
+				state.locks(), state.locksAvailable(), state.taskSummary(), state.openApprovals(),
+				state.approvalsAvailable(), name == null || name.operatorName().isEmpty() ? null : name.operatorName(),
+				name == null || name.operatorAlias().isEmpty() ? null : name.operatorAlias());
+	}
+
+	/** What one read of the trust file and the database gives, see {@link #operatorSnapshot}. */
+	private record OperatorView(OperatorIdentity.Snapshot snapshot, OperatorNamesStore.Verifier verifier) {
+	}
+
+	private record CurrentName(String stamp, OperatorNames.Entry entry) {
+	}
+
+	private volatile CurrentName currentName;
+
+	/** The name that counts now, or null. */
+	OperatorNames.Entry operatorName() {
+		try (Connection conn = openConnection()) {
+			conn.setAutoCommit(false);
+			try {
+				return operatorName(conn);
+			} finally {
+				conn.rollback();
+			}
+		} catch (SQLException e) {
+			throw new IllegalStateException("Cannot read the operator's name", e);
+		}
+	}
+
+	/** The same inside a transaction of the caller. */
+	OperatorNames.Entry operatorName(Connection conn) throws SQLException {
+		if (OperatorNamesStore.exportRows(conn).isEmpty())
+			return null;
+		var view = operatorView(conn);
+		String stamp = view.snapshot().stamp();
+		var known = currentName;
+		if (known == null || !known.stamp().equals(stamp))
+			currentName = known = new CurrentName(stamp,
+					OperatorNamesStore.current(conn, view.snapshot().clusterId(), view.verifier()));
+		return known.entry();
+	}
+
+	/** Every name with its claims and proof, so that a client can check them itself. */
+	List<OperatorNamesStore.ReplicatedOperatorName> operatorNames() {
+		try (Connection conn = openConnection()) {
+			return OperatorNamesStore.exportRows(conn);
+		} catch (SQLException e) {
+			throw new IllegalStateException("Cannot read the operator's names", e);
+		}
+	}
+
+	/** For a delta request, or null if it cannot be read. Without it, the Hub sends no names. */
+	String operatorNamesDigest() {
+		try (Connection conn = openConnection()) {
+			return OperatorNamesStore.digest(OperatorNamesStore.exportRows(conn));
+		} catch (SQLException e) {
+			LOG.debug("Cannot read the operator's names", e);
+			return null;
+		}
+	}
+
+	/**
+	 * Adds the names of another machine (TT-12d §2.3). Import the keys first.
+	 *
+	 * @param names
+	 *            null from an older version
+	 * @param importedCluster
+	 *            the cluster of a first snapshot, which may not be written here yet
+	 */
+	void mergeOperatorNames(
+		Connection conn, List<OperatorNamesStore.ReplicatedOperatorName> names, String importedCluster)
+			throws SQLException {
+		if (names == null || names.isEmpty())
+			return;
+		var trust = readableOperatorTrust();
+		String cluster = trust != null && !trust.clusterId().isEmpty() ? trust.clusterId()
+				: importedCluster != null && !importedCluster.isBlank() ? importedCluster : clusterIdInTx(conn);
+		OperatorNamesStore.importRows(conn, cluster, names,
+				new OperatorNameVerifier(OperatorKeyChain.lookup(OperatorKeys.all(conn)), cluster,
+						trust == null ? OperatorTrustAnchor.State.EMPTY : trust));
+	}
+
+	/** Null if the file is damaged. */
+	private OperatorTrustAnchor.State readableOperatorTrust() {
+		try {
+			return OperatorTrustAnchor.read(dataDirPath);
+		} catch (IllegalStateException e) {
+			LOG.debug("Cannot check signatures of the operator", e);
+			return null;
+		}
+	}
+
+	/**
+	 * The stamp is made from the values themselves. So it fits them, whichever process changed them
+	 * and in whatever order the file and the database were written. The time of the last use of a
+	 * key is not in it.
+	 */
+	private OperatorIdentity.Snapshot operatorSnapshot() {
+		try (Connection conn = openConnection()) {
+			conn.setAutoCommit(false);
+			try {
+				return operatorView(conn).snapshot();
+			} finally {
+				conn.rollback();
+			}
+		} catch (SQLException e) {
+			throw new IllegalStateException("Cannot read the operator keys", e);
+		}
+	}
+
+	private OperatorView operatorView(Connection conn) throws SQLException {
+		var read = readableOperatorTrust();
+		// Agents can still read. Without a trusted root, no signature counts.
+		var trust = read == null ? OperatorTrustAnchor.State.EMPTY : read;
+		String cluster = clusterIdInTx(conn);
+		var keys = OperatorKeys.all(conn);
+		var names = OperatorNamesStore.exportRows(conn);
+		var lookup = OperatorKeyChain.lookup(keys);
+		var verifier = new OperatorNameVerifier(lookup, cluster, trust);
+		String stamp = String.join(" ", OperatorKeys.digest(keys), OperatorNamesStore.digest(names), cluster,
+				read == null ? "unreadable" : read.toString());
+		// Many events of one answer have the same name.
+		var found = new HashMap<String, OperatorIdentity.Name>();
+		return new OperatorView(
+				new OperatorIdentity.Snapshot(stamp, cluster, lookup, trust, id -> found.computeIfAbsent(id,
+						wanted -> names.stream().filter(row -> row.nameId().equals(wanted)).findFirst()
+								.map(row -> OperatorNamesStore.name(cluster, row, verifier))
+								.orElse(new OperatorIdentity.Name(OperatorIdentity.NameState.UNKNOWN_KEY, "", "")))),
+				verifier);
 	}
 
 	/** All operator key rows, active and revoked (TT-12c §2.1.1). */
@@ -678,14 +887,7 @@ public class TigerTeamStore implements AutoCloseable {
 		synchronized (writeLock) {
 			try (var tx = beginWrite()) {
 				var conn = tx.connection;
-				boolean changed = false;
-				for (var k : rows) {
-					changed |= OperatorKeys.insert(conn, k);
-					if (k.revokedMs() != null)
-						changed |= OperatorKeys.revoke(conn, k.keyId(), k.revokedMs(), k.revokedByKeyId(),
-								k.revocationClaims(), k.revocationProof());
-				}
-				if (changed)
+				if (OperatorKeys.merge(conn, rows))
 					bumpState(conn);
 				tx.finish();
 			} catch (SQLException e) {
@@ -693,6 +895,562 @@ public class TigerTeamStore implements AutoCloseable {
 			}
 		}
 		return reconcileOperatorTrust();
+	}
+
+	/**
+	 * Adds the key rows of an import, a revocation only if it counts (#4669), and replaces a stored
+	 * part that does not prove itself with one that does (#4662). The trust file is read, not
+	 * written: that follows after the commit.
+	 */
+	private boolean mergeOperatorKeys(
+		Connection conn, List<OperatorKeys.PairedOperatorKey> rows, String importedCluster) throws SQLException {
+		if (rows == null || rows.isEmpty())
+			return false;
+		OperatorTrustAnchor.State trust = OperatorTrustAnchor.read(dataDirPath);
+		// A snapshot names its cluster; a first one also sets it here, which may not be written yet.
+		String cluster = !trust.clusterId().isEmpty() ? trust.clusterId()
+				: importedCluster != null && !importedCluster.isBlank() ? importedCluster : clusterIdInTx(conn);
+		return OperatorKeyPush.importRows(conn, rows, trust, cluster);
+	}
+
+	/**
+	 * As Hub: takes the rows that a Spoke sent and that prove themselves (#4638, see
+	 * {@link OperatorKeyPush#acceptable}), then lets the trust file follow and replicates them.
+	 */
+	OperatorKeyPush.Reply acceptPushedOperatorKeys(List<OperatorKeys.PairedOperatorKey> rows) {
+		List<OperatorKeys.PairedOperatorKey> accepted;
+		String digest;
+		String cluster = clusterId();
+		OperatorTrustAnchor.State trust = OperatorTrustAnchor.read(dataDirPath);
+		synchronized (writeLock) {
+			try (var tx = beginWrite()) {
+				var conn = tx.connection;
+				accepted = OperatorKeyPush.acceptable(OperatorKeys.all(conn), rows, trust, cluster,
+						System.currentTimeMillis());
+				if (OperatorKeyPush.storeAccepted(conn, accepted))
+					bumpState(conn);
+				digest = OperatorKeys.digest(conn);
+				tx.finish();
+			} catch (SQLException e) {
+				throw new IllegalStateException("Cannot store the operator keys", e);
+			}
+		}
+		if (!accepted.isEmpty()) {
+			LOG.infof("Took %d of %d operator key rows from a Spoke", accepted.size(), rows.size());
+			afterOperatorImport(accepted);
+		}
+		return new OperatorKeyPush.Reply(rows.size(), accepted.size(), digest,
+				accepted.stream().map(OperatorKeys.PairedOperatorKey::keyId).toList());
+	}
+
+	/** A refused enrollment or reset, with the HTTP status and code for its answer. */
+	static final class OperatorRefusal extends Exception {
+		private static final long serialVersionUID = 1L;
+		final int status;
+		final String code;
+		final transient Object details;
+		/** For a {@code 429}: the {@code Retry-After} seconds. */
+		long retryAfterSeconds;
+
+		OperatorRefusal(int status, String code, String message) {
+			this(status, code, message, null);
+		}
+
+		OperatorRefusal(int status, String code, String message, Object details) {
+			super(message);
+			this.status = status;
+			this.code = code;
+			this.details = details;
+		}
+
+		OperatorRefusal retryAfter(long seconds) {
+			retryAfterSeconds = seconds;
+			return this;
+		}
+	}
+
+	/** Checked again inside the transaction: still Hub, same epoch, no machine below 0.8.0. */
+	@FunctionalInterface
+	interface OperatorRecheck {
+		void check(Connection conn) throws OperatorRefusal, SQLException;
+	}
+
+	/**
+	 * §2.3.2 step 4 (R-3, S-1, S-2, #4082): under the trust-file lock, the trust file names the
+	 * root as pending, then one transaction checks everything again, inserts the root, raises the
+	 * schema and writes an event to every channel. Then the pending root becomes the trusted one,
+	 * the lock is released, and the events are told. If the transaction does not commit, the
+	 * pending entry is removed again before the lock is released.
+	 */
+	OperatorTrustAnchor.Outcome enrollOperatorRoot(
+		OperatorKeys.PairedOperatorKey root, Map<String, Object> operatorProof, OperatorRecheck recheck)
+			throws OperatorRefusal {
+		String cluster = clusterId();
+		List<StoreMutation> emitted = new ArrayList<>();
+		boolean committed = false;
+		try (var held = OperatorTrustAnchor.lock(dataDirPath)) {
+			OperatorTrustAnchor.State before = OperatorTrustAnchor.read(dataDirPath);
+			if (before.current() != null || before.pending() != null)
+				throw new OperatorRefusal(409, "already_enrolled", "This cluster already has a Creator key.");
+			// 4a
+			OperatorTrustAnchor.write(dataDirPath,
+					new OperatorTrustAnchor.State(cluster, null, new OperatorTrustAnchor.Pending(root.keyId(),
+							root.rootGeneration(), "", OperatorTrustAnchor.LOCAL_ENROLL), before.previous()));
+			try {
+				// 4b
+				synchronized (writeLock) {
+					try (var tx = beginWrite()) {
+						var conn = tx.connection;
+						if (OperatorKeys.anyActive(conn))
+							throw new OperatorRefusal(409, "already_enrolled",
+									"This cluster already has a Creator key.");
+						refuseUsedIds(conn, root);
+						recheck.check(conn);
+						OperatorKeys.insert(conn, root);
+						requireReaderSchemaInTx(conn, OPERATOR_READER_SCHEMA_VERSION);
+						emitted.addAll(
+								tellEveryChannel(conn, OperatorEnrollment.ENROLLED,
+										"Creator key " + OperatorEnrollment.fingerprint16(root.keyId()) + " enrolled ("
+												+ root.deviceName() + ")",
+										OperatorEnrollment.enrolled(root), operatorProof));
+						tx.commitHubChange();
+						committed = true;
+					}
+				}
+			} catch (SQLException e) {
+				throw new IllegalStateException("Cannot store the Creator key", e);
+			} finally {
+				if (!committed)
+					OperatorTrustAnchor.write(dataDirPath, before);
+			}
+			// 4c, on the lock this thread holds. Before the event, which every stream checks at once.
+			return reconcileOperatorTrust();
+		} finally {
+			// The lock is released by now.
+			if (committed)
+				fireMutations(emitted);
+		}
+	}
+
+	/**
+	 * §2.3.3 (R-1, V-1): revokes the outgoing root with the signed {@code resetOperator} and
+	 * inserts its successor in one transaction, or changes nothing. The trust file follows.
+	 */
+	OperatorTrustAnchor.Outcome resetOperatorRoot(
+		String outgoingRootKeyId, long resetTs, String signerKeyId, String resetClaims, String resetProof,
+		OperatorKeys.PairedOperatorKey newRoot, Map<String, Object> operatorProof, OperatorRecheck recheck)
+			throws OperatorRefusal {
+		String cluster = clusterId();
+		List<StoreMutation> emitted = new ArrayList<>();
+		synchronized (writeLock) {
+			try (var tx = beginWrite()) {
+				var conn = tx.connection;
+				var rows = OperatorKeys.all(conn);
+				var lookup = OperatorKeyChain.lookup(rows);
+				var outgoing = lookup.find(outgoingRootKeyId);
+				if (outgoing == null || !outgoing.isRoot() || outgoing.revokedMs() != null)
+					throw new OperatorRefusal(409, "root_changed", "The Creator key to replace is no longer active.");
+				refuseUsedIds(conn, newRoot);
+				recheck.check(conn);
+				var revoked = outgoing.revoked(resetTs, signerKeyId, resetClaims, resetProof);
+				List<OperatorKeys.PairedOperatorKey> after = new ArrayList<>();
+				for (var k : rows)
+					after.add(k.keyId().equals(revoked.keyId()) ? revoked : k);
+				after.add(newRoot);
+				var reset = OperatorKeyChain.validReset(revoked, OperatorKeyChain.lookup(after), cluster);
+				if (reset == null || !newRoot.keyId().equals(reset.nextRootKeyId())
+						|| !OperatorKeyChain.isValidResetSuccessor(newRoot, newRoot.keyId(), outgoing.keyId(),
+								outgoing.rootGeneration() + 1, cluster))
+					throw new OperatorRefusal(409, "reset_mismatch",
+							"The reset and the new Creator key do not match. Nothing was changed.");
+				if (!OperatorKeys.revoke(conn, outgoing.keyId(), resetTs, signerKeyId, resetClaims, resetProof)
+						|| !OperatorKeys.insert(conn, newRoot))
+					throw new OperatorRefusal(409, "root_changed", "The Creator keys changed meanwhile. Try again.");
+				emitted.addAll(tellEveryChannel(conn, OperatorEnrollment.RESET,
+						"Creator key " + OperatorEnrollment.fingerprint16(outgoing.keyId()) + " replaced by "
+								+ OperatorEnrollment.fingerprint16(newRoot.keyId()) + " (" + newRoot.deviceName() + ")",
+						OperatorEnrollment.reset(outgoing.rootGeneration(), newRoot.keyId(), resetClaims),
+						operatorProof));
+				tx.commitHubChange();
+			} catch (SQLException e) {
+				throw new IllegalStateException("Cannot reset the Creator key", e);
+			}
+		}
+		try {
+			// Before the event: it makes a phone's stream check its key, which the reset has ended.
+			return reconcileOperatorTrust();
+		} finally {
+			fireMutations(emitted);
+		}
+	}
+
+	/** §2.4.2: the work of one signed request, inside its write transaction. */
+	@FunctionalInterface
+	interface SignedWork<T> {
+		T run(Connection conn, List<StoreMutation> emitted) throws OperatorRefusal, SQLException;
+	}
+
+	/**
+	 * §2.4.2 (T-10 #1): one {@code IMMEDIATE} transaction for a signed request. The events go out
+	 * only after the commit; a refusal or failure rolls everything back and tells nobody.
+	 */
+	<T> T signedWrite(SignedWork<T> work) throws OperatorRefusal {
+		List<StoreMutation> emitted = new ArrayList<>();
+		T out;
+		// The signed receipt is the only one (R-4 #5): a forwarding Spoke's transport ID writes none.
+		String transport = ACTIVE_REQUEST_ID.get();
+		ACTIVE_REQUEST_ID.remove();
+		try {
+			synchronized (writeLock) {
+				try (var tx = beginWrite()) {
+					out = work.run(tx.connection, emitted);
+					// A copy that is answered from its receipt changed nothing: it rolls back.
+					if (tx.changed())
+						tx.commitHubChange();
+				} catch (SQLException e) {
+					throw new IllegalStateException("Cannot save the signed request", e);
+				}
+			}
+		} finally {
+			if (transport != null)
+				ACTIVE_REQUEST_ID.set(transport);
+		}
+		fireMutations(emitted);
+		return out;
+	}
+
+	ChannelEvent signedPostMessageInTx(
+		Connection conn, List<StoreMutation> emitted, String channel, MessageKind kind, String subject, String body,
+		List<String> mentions, Long replyToSeq, boolean broadcast) throws SQLException {
+		return postMessageInTx(conn, emitted, channel, TigerTeamModel.OPERATOR_ACTOR, kind, subject, body, mentions,
+				replyToSeq, broadcast, parseMarkdownMentionCandidates(body));
+	}
+
+	/** A signed {@code createChannel} never answers with a channel that was there before. */
+	ChannelSummary signedCreateChannelInTx(
+		Connection conn, List<StoreMutation> emitted, String channel, String description, String initialPlan)
+			throws OperatorRefusal, SQLException {
+		if (findChannelSummary(conn, channel) != null)
+			throw new OperatorRefusal(409, "channel_exists", "Channel '" + channel + "' already exists.");
+		createChannelInternal(conn, channel, description, TigerTeamModel.OPERATOR_ACTOR, initialPlan, emitted, true);
+		return findChannelSummary(conn, channel);
+	}
+
+	/** What a signed force-release answers, and the seq of its release event (0 without a lock). */
+	record ForcedRelease(LockResult result, long seq) {
+	}
+
+	/**
+	 * Answers as {@link #forceReleaseLock}: a missing lock is a {@code 200} with nothing released.
+	 */
+	ForcedRelease signedForceReleaseLockInTx(
+		Connection conn, List<StoreMutation> emitted, String channel, String lockKey, String reason, long nowMs)
+			throws SQLException {
+		requireChannelSummary(conn, channel);
+		String nowIso = Instant.ofEpochMilli(nowMs).toString();
+		LockRow row = findLockRow(conn, channel, lockKey);
+		if (row == null)
+			return new ForcedRelease(new LockResult(false, false, false, false, false, false, null, nowIso,
+					"No lock '" + lockKey + "' exists, so there was nothing to release."), 0);
+		ChannelEvent ev = releaseLockInTx(conn, row, "forced", TigerTeamModel.OPERATOR_ACTOR, reason, nowIso, emitted);
+		return new ForcedRelease(new LockResult(false, false, false, true, false, false, row.view(nowMs), nowIso, ""),
+				ev.seq());
+	}
+
+	/** The recorded answer of a signed force-release, from its release event. */
+	LockResult forcedReleaseReplayInTx(Connection conn, long seq, long nowMs) throws SQLException {
+		String nowIso = Instant.ofEpochMilli(nowMs).toString();
+		return new LockResult(false, false, false, seq > 0, true, false,
+				seq > 0 ? lockFromEvent(findEventBySeqInTx(conn, seq)) : null, nowIso, LOCK_REPLAY_HINT);
+	}
+
+	/** What setCoordinator answers: the channel as its new coordinator sees it. */
+	ChannelState channelStateInTx(Connection conn, String channel, String viewerId) throws SQLException {
+		return buildChannelState(conn, channel, viewerId, 20);
+	}
+
+	ChannelMember memberInTx(Connection conn, String channel, String agentId) throws SQLException {
+		return findMember(conn, channel, agentId);
+	}
+
+	ChannelSummary channelSummaryInTx(Connection conn, String channel) throws SQLException {
+		return findChannelSummary(conn, channel);
+	}
+
+	/** Whether {@code docName} was deleted after the event {@code seq} (T-139). */
+	boolean documentDeletedAfterInTx(Connection conn, String channel, String docName, long seq) throws SQLException {
+		try (PreparedStatement ps = conn.prepareStatement("""
+				SELECT 1 FROM channel_events
+				WHERE channel = ? AND target_id = ? AND event_type = 'DOCUMENT_DELETED' AND seq > ?
+				LIMIT 1
+				""")) {
+			ps.setString(1, channel);
+			ps.setString(2, docName);
+			ps.setLong(3, seq);
+			try (ResultSet rs = ps.executeQuery()) {
+				return rs.next();
+			}
+		}
+	}
+
+	DocumentSummary documentAtVersionInTx(Connection conn, String channel, String docName, long version)
+			throws SQLException {
+		return reconstructDocumentSummaryAtVersionInTx(conn, channel, docName, version, TigerTeamModel.OPERATOR_ACTOR);
+	}
+
+	static final String DEVICE_REVOKED = "OPERATOR_DEVICE_REVOKED";
+	static final String DEVICE_PAIRED = "OPERATOR_DEVICE_PAIRED";
+	static final String NAME_UPDATED = "OPERATOR_NAME_UPDATED";
+
+	/**
+	 * TT-12d §2.2: stores the name that {@code setOperatorName} signs, and tells every channel. The
+	 * caller has checked the request.
+	 */
+	OperatorNames.Entry setOperatorNameInTx(
+		Connection conn, List<StoreMutation> emitted, String claimsB64u, String proofJson,
+		Map<String, Object> operatorProof, long now) throws SQLException {
+		var view = operatorView(conn);
+		var entry = OperatorNamesStore.appendOnHub(conn, view.snapshot().clusterId(), claimsB64u, proofJson,
+				view.verifier(), config.reservedMemberTtlSeconds(), now / 1000);
+		Map<String, Object> operator = new LinkedHashMap<>();
+		operator.put("gen", entry.gen());
+		operator.put("name", entry.operatorName());
+		operator.put("alias", entry.operatorAlias());
+		emitted.addAll(tellEveryChannel(conn, NAME_UPDATED,
+				entry.operatorName().isEmpty() ? "Operator name removed" : "Operator name: " + entry.operatorName(),
+				operator, operatorProof));
+		return entry;
+	}
+
+	/**
+	 * §2.1.1 (C-3): revokes every active key of a device with the signed {@code revokeDevice}, at
+	 * its {@code ts} as {@code OperatorKeyChain} checks it. Refused if no active {@code APPROVE}
+	 * key of the current generation would remain, or if the device holds the trusted root: only a
+	 * reset ends a generation.
+	 *
+	 * @return the revoked key IDs
+	 */
+	List<String> revokeDeviceInTx(
+		Connection conn, List<StoreMutation> emitted, String deviceId, String reason, String signerKeyId, long ts,
+		String claimsB64u, String proofJson, Map<String, Object> operatorProof) throws OperatorRefusal, SQLException {
+		var rows = OperatorKeys.all(conn);
+		var trust = OperatorTrustAnchor.read(dataDirPath);
+		String root = trust.current() == null ? "" : trust.current().rootKeyId();
+		var lookup = OperatorKeyChain.lookup(rows);
+		var signer = lookup.find(signerKeyId);
+		long generation = signer.rootGeneration();
+		List<String> revoked = new ArrayList<>();
+		boolean known = false;
+		long approveLeft = 0;
+		for (var k : rows) {
+			boolean ofDevice = k.deviceId().equals(deviceId);
+			known |= ofDevice;
+			if (!k.active() || k.rootGeneration() != generation)
+				continue;
+			if (ofDevice) {
+				if (k.keyId().equals(root))
+					throw new OperatorRefusal(409, "root_device",
+							"This device holds the Creator key. Replace the Creator key with a reset instead.");
+				revoked.add(k.keyId());
+			} else if (OperatorKeys.LEVEL_APPROVE.equals(k.level()))
+				approveLeft++;
+		}
+		if (!known)
+			throw new OperatorRefusal(404, "unknown_device", "No device '" + deviceId + "' is paired.");
+		if (revoked.isEmpty())
+			throw new OperatorRefusal(409, "already_revoked", "Device '" + deviceId + "' has no active keys.");
+		if (approveLeft == 0)
+			throw new OperatorRefusal(409, "last_approve_key",
+					"This would leave no key that can approve. Pair another device first.");
+		for (String keyId : revoked)
+			if (!OperatorKeys.revoke(conn, keyId, ts, signerKeyId, claimsB64u, proofJson))
+				throw new OperatorRefusal(409, "keys_changed", "The operator keys changed meanwhile. Try again.");
+		Map<String, Object> operator = new LinkedHashMap<>();
+		operator.put("deviceId", deviceId);
+		operator.put("reason", reason);
+		operator.put("keyIds", List.copyOf(revoked));
+		String name = rows.stream().filter(k -> k.deviceId().equals(deviceId)).findFirst().orElseThrow().deviceName();
+		emitted.addAll(
+				tellEveryChannel(conn, DEVICE_REVOKED, "Operator device revoked: " + name, operator, operatorProof));
+		return revoked;
+	}
+
+	/**
+	 * §2.3.4: stores the keys that {@code pairDevice} co-signs, as children of the signing key, and
+	 * tells every channel. The caller has checked the signature and what waits for it.
+	 *
+	 * @return the IDs of the new keys
+	 */
+	List<String> pairDeviceInTx(
+		Connection conn, List<StoreMutation> emitted, OperatorKeys.PairedOperatorKey signer, String deviceId,
+		String deviceName, List<OperatorPasskeyPairingService.Key> keys, long ts, String claimsB64u, String proofJson,
+		Map<String, Object> operatorProof) throws OperatorRefusal, SQLException {
+		if (!OperatorKeys.LEVEL_APPROVE.equals(signer.level()))
+			throw new OperatorRefusal(403, "insufficient_level", "Only a key that can approve pairs a device.");
+		List<String> keyIds = new ArrayList<>();
+		List<Map<String, Object>> listed = new ArrayList<>();
+		List<OperatorKeys.PairedOperatorKey> rows = new ArrayList<>();
+		// All checked before the first is stored: a phone's two keys share one new device (TT-12e).
+		for (var k : keys) {
+			var row = new OperatorKeys.PairedOperatorKey(k.keyId(), deviceId, deviceName, k.keyType(), k.level(),
+					k.publicKeySpki(), k.credentialId(), k.rpId(), signer.rootGeneration(), false, signer.keyId(),
+					claimsB64u, proofJson, ts, 0, null, "", "", "");
+			if (keyIds.contains(k.keyId()))
+				throw new OperatorRefusal(409, "duplicate_id", "The request lists a key twice.");
+			refuseUsedIds(conn, row);
+			// What the key chain will accept later, checked now (§2.1.4).
+			if (!OperatorKeyChain.isValidChild(row, signer, clusterId()))
+				throw new OperatorRefusal(422, "not_as_signed", "The keys would not be stored as they were signed.");
+			rows.add(row);
+			keyIds.add(k.keyId());
+			listed.add(Map.of("keyId", k.keyId(), "level", k.level()));
+		}
+		for (var row : rows)
+			if (!OperatorKeys.insert(conn, row))
+				throw new OperatorRefusal(409, "duplicate_id", "This passkey or device is already known.");
+		Map<String, Object> operator = new LinkedHashMap<>();
+		operator.put("deviceId", deviceId);
+		operator.put("deviceName", deviceName);
+		operator.put("keys", listed);
+		emitted.addAll(tellEveryChannel(conn, DEVICE_PAIRED, "Operator device paired: " + deviceName, operator,
+				operatorProof));
+		return keyIds;
+	}
+
+	/** R-8: a device ID or key ID is never used twice. */
+	private static void refuseUsedIds(Connection conn, OperatorKeys.PairedOperatorKey k)
+			throws OperatorRefusal, SQLException {
+		for (var row : OperatorKeys.all(conn))
+			if (row.keyId().equals(k.keyId()) || row.deviceId().equals(k.deviceId()))
+				throw new OperatorRefusal(409, "duplicate_id", "This passkey or device is already known.");
+	}
+
+	/**
+	 * One {@code OPERATOR} message in every channel, signed by the operator (§2.2.2).
+	 * {@code operator} has the fields that {@code OperatorEventMatcher} compares with the signed
+	 * claims, and {@code operatorProof} the request itself.
+	 */
+	private List<StoreMutation> tellEveryChannel(
+		Connection conn, String eventType, String text, Map<String, Object> operator, Map<String, Object> operatorProof)
+			throws SQLException {
+		List<String> channels = new ArrayList<>();
+		try (var st = conn.createStatement(); var rs = st.executeQuery("SELECT name FROM channels ORDER BY name")) {
+			while (rs.next())
+				channels.add(rs.getString(1));
+		}
+		String now = Instant.now().toString();
+		List<StoreMutation> out = new ArrayList<>();
+		for (String channel : channels)
+			out.add(new StoreMutation(
+					insertEvent(conn, channel, EventType.MESSAGE_POSTED, TigerTeamModel.OPERATOR_ACTOR, null, text,
+							operatorDetails(eventType, text, operator, operatorProof), List.of(), now),
+					false, null));
+		return out;
+	}
+
+	/** {@code operatorProof} is null for an event that nobody signed. */
+	private static Map<String, Object> operatorDetails(
+		String eventType, String text, Map<String, Object> operator, Map<String, Object> operatorProof) {
+		Map<String, Object> details = new LinkedHashMap<>();
+		details.put("kind", "OPERATOR");
+		details.put("eventType", eventType);
+		details.put("subject", text);
+		details.put("body", text);
+		details.put("operator", operator);
+		if (operatorProof != null)
+			details.put("operatorProof", operatorProof);
+		return details;
+	}
+
+	/**
+	 * §2.3.3 (#4969): one unsigned {@code OPERATOR_RESET} in every channel for each
+	 * {@code --reset-operator} on this machine. Only such a reset both ends the root by
+	 * {@code os_recovery} in the trust file and revokes the root as {@code os-recovery} at that
+	 * same time; {@code --trust-operator-root} revokes nothing, so it is never announced. A channel
+	 * that already has the message for that root and time gets no second one, also after a restart
+	 * or a failover. Only the Hub calls this.
+	 */
+	void announceOsRecoveries() {
+		OperatorTrustAnchor.State trust;
+		try {
+			trust = OperatorTrustAnchor.read(dataDirPath);
+		} catch (RuntimeException e) {
+			return;
+		}
+		List<OperatorTrustAnchor.Ended> ends = trust.previous().stream()
+				.filter(e -> OperatorTrustAnchor.OS_RECOVERY.equals(e.endReason())).toList();
+		if (ends.isEmpty())
+			return;
+		// The console reads the status often: a write transaction only when a channel lacks the message.
+		try (Connection conn = openConnection()) {
+			boolean missing = false;
+			for (var e : ends)
+				missing |= isAnnouncedReset(conn, e) && !channelsWithoutReset(conn, e).isEmpty();
+			if (!missing)
+				return;
+		} catch (SQLException e) {
+			LOG.error("Cannot read the operator reset messages: " + e.getMessage());
+			return;
+		}
+		List<StoreMutation> emitted = new ArrayList<>();
+		synchronized (writeLock) {
+			try (var tx = beginWrite()) {
+				var conn = tx.connection;
+				for (var e : ends) {
+					if (!isAnnouncedReset(conn, e))
+						continue;
+					String text = "Creator key " + OperatorEnrollment.fingerprint16(e.rootKeyId())
+							+ " was reset on the Hub with --reset-operator. Every operator key is revoked.";
+					Map<String, Object> operator = new LinkedHashMap<>();
+					operator.put("generation", e.rootGeneration());
+					operator.put("nextRootKeyId", "");
+					operator.put("reason", "os-recovery");
+					operator.put("endedRootKeyId", e.rootKeyId());
+					operator.put("endedMs", e.endedMs());
+					operator.put("fingerprint16", OperatorEnrollment.fingerprint16(e.rootKeyId()));
+					for (String channel : channelsWithoutReset(conn, e))
+						emitted.add(new StoreMutation(
+								insertEvent(conn, channel, EventType.MESSAGE_POSTED, TigerTeamModel.OPERATOR_ACTOR,
+										null, text, operatorDetails(OperatorEnrollment.RESET, text, operator, null),
+										List.of(), Instant.now().toString()),
+								false, null));
+				}
+				tx.commitHubChange();
+			} catch (SQLException e) {
+				LOG.error("Cannot tell the channels about the operator reset: " + e.getMessage());
+				return;
+			}
+		}
+		fireMutations(emitted);
+	}
+
+	/** Whether {@code e} is a {@code --reset-operator}: the root was revoked by it at that time. */
+	private static boolean isAnnouncedReset(Connection conn, OperatorTrustAnchor.Ended e) throws SQLException {
+		var root = OperatorKeys.find(conn, e.rootKeyId());
+		return root != null && OperatorKeys.OS_RECOVERY.equals(root.revokedByKeyId()) && root.revokedMs() != null
+				&& root.revokedMs() == e.endedMs();
+	}
+
+	private static List<String> channelsWithoutReset(Connection conn, OperatorTrustAnchor.Ended e) throws SQLException {
+		List<String> out = new ArrayList<>();
+		try (PreparedStatement ps = conn.prepareStatement("""
+				SELECT name FROM channels c WHERE NOT EXISTS (
+					SELECT 1 FROM channel_events WHERE channel=c.name AND actor_id=? AND event_type='MESSAGE_POSTED'
+					AND json_extract(details_json,'$.eventType')=?
+					AND json_extract(details_json,'$.operator.endedRootKeyId')=?
+					AND json_extract(details_json,'$.operator.endedMs')=?)
+				ORDER BY name
+				""")) {
+			ps.setString(1, TigerTeamModel.OPERATOR_ACTOR);
+			ps.setString(2, OperatorEnrollment.RESET);
+			ps.setString(3, e.rootKeyId());
+			ps.setLong(4, e.endedMs());
+			try (ResultSet rs = ps.executeQuery()) {
+				while (rs.next())
+					out.add(rs.getString(1));
+			}
+		}
+		return out;
 	}
 
 	/** §2.1.2: runs after every change of the key rows and at every start. */
@@ -719,6 +1477,24 @@ public class TigerTeamStore implements AutoCloseable {
 		} catch (RuntimeException e) {
 			// Never fatal: an unreadable anchor counts as locked (see operatorLocked).
 			LOG.error("Cannot reconcile the trusted operator root: " + e.getMessage());
+		}
+	}
+
+	/** The epoch that a grant of an approval gets on this Hub. */
+	long approvalEpoch() {
+		try (Connection conn = openConnection()) {
+			return ApprovalStore.epoch(conn);
+		} catch (SQLException e) {
+			throw new IllegalStateException("Cannot read the Hub epoch", e);
+		}
+	}
+
+	/** {@link #operatorLocked()} as the given write transaction sees it. */
+	boolean operatorLockedInTx(Connection conn) {
+		try {
+			return OperatorTrustAnchor.read(dataDirPath).locksWrites() || OperatorKeys.anyActive(conn);
+		} catch (RuntimeException | SQLException e) {
+			return true;
 		}
 	}
 
@@ -749,25 +1525,28 @@ public class TigerTeamStore implements AutoCloseable {
 	void requireReaderSchema(int version) {
 		synchronized (writeLock) {
 			try (var tx = beginWrite()) {
-				var conn = tx.connection;
-				try (PreparedStatement ps = conn.prepareStatement(
-						"""
-								UPDATE cluster_meta
-								SET schema_version = MAX(schema_version, ?), min_reader_schema_version = MAX(min_reader_schema_version, ?)
-								WHERE id = 1 AND (schema_version < ? OR min_reader_schema_version < ?)
-								""")) {
-					for (int i = 1; i <= 4; i++)
-						ps.setInt(i, version);
-					ps.executeUpdate();
-				}
-				try (Statement st = conn.createStatement(); ResultSet rs = st.executeQuery("PRAGMA user_version")) {
-					if (rs.next() && rs.getInt(1) < version)
-						st.execute("PRAGMA user_version = " + version);
-				}
+				requireReaderSchemaInTx(tx.connection, version);
 				tx.finish();
 			} catch (SQLException e) {
 				throw new IllegalStateException("Cannot raise the schema version", e);
 			}
+		}
+	}
+
+	static void requireReaderSchemaInTx(Connection conn, int version) throws SQLException {
+		try (PreparedStatement ps = conn.prepareStatement(
+				"""
+						UPDATE cluster_meta
+						SET schema_version = MAX(schema_version, ?), min_reader_schema_version = MAX(min_reader_schema_version, ?)
+						WHERE id = 1 AND (schema_version < ? OR min_reader_schema_version < ?)
+						""")) {
+			for (int i = 1; i <= 4; i++)
+				ps.setInt(i, version);
+			ps.executeUpdate();
+		}
+		try (Statement st = conn.createStatement(); ResultSet rs = st.executeQuery("PRAGMA user_version")) {
+			if (rs.next() && rs.getInt(1) < version)
+				st.execute("PRAGMA user_version = " + version);
 		}
 	}
 
@@ -1252,9 +2031,7 @@ public class TigerTeamStore implements AutoCloseable {
 		boolean pending;
 		synchronized (writeLock) {
 			try (var tx = beginWrite()) {
-				if (!ownsVoters(tx.connection))
-					throw new IllegalStateException("Another Hub keeps the list of machines now. Try again there.");
-				pending = voters().forget(tx.connection, voterStorageId, nowMs);
+				pending = forgetVoterInTx(tx.connection, voterStorageId, nowMs);
 				tx.commitHubChange();
 			} catch (SQLException e) {
 				throw new IllegalStateException("Failed to forget the machine", e);
@@ -2470,7 +3247,7 @@ public class TigerTeamStore implements AutoCloseable {
 			return null;
 		}
 		try (PreparedStatement ps = conn.prepareStatement("""
-				SELECT request_id, op, channel, target_id, result_version, created_ms
+				SELECT request_id, op, channel, target_id, result_version, created_ms, claims_sha256
 				FROM processed_requests
 				WHERE request_id = ?
 				""")) {
@@ -2483,7 +3260,8 @@ public class TigerTeamStore implements AutoCloseable {
 								+ "' already used for different operation '" + existingOp + "'");
 					}
 					return new ProcessedRequestRecord(rs.getString("request_id"), existingOp, rs.getString("channel"),
-							rs.getString("target_id"), rs.getLong("result_version"), rs.getLong("created_ms"));
+							rs.getString("target_id"), rs.getLong("result_version"), rs.getLong("created_ms"),
+							rs.getString("claims_sha256"));
 				}
 			}
 		}
@@ -2513,6 +3291,72 @@ public class TigerTeamStore implements AutoCloseable {
 			ins.setString(4, targetId != null ? targetId : "");
 			ins.setLong(5, resultVersion);
 			ins.setLong(6, nowMs);
+			ins.executeUpdate();
+		}
+	}
+
+	/** How far {@code claims.ts} may be from the Hub's clock (TT-12c §2.1.3). */
+	static final long SIGNED_REQUEST_SKEW_MS = 300_000L;
+	/** How long a receipt is kept: longer than any accepted skew, so a replay always finds it. */
+	static final long RECEIPT_RETENTION_MS = 900_000L;
+
+	/** Another request with the same {@code requestId}: a different action or other claims. */
+	static final class ReceiptConflict extends Exception {
+		private static final long serialVersionUID = 1L;
+
+		ReceiptConflict(String message) {
+			super(message);
+		}
+	}
+
+	/**
+	 * The receipt of a signed request, for a replay. Call it only after the claims, key chain,
+	 * level and proof were verified (auth before replay), so an unverified request never learns
+	 * whether a request ID was used.
+	 *
+	 * @return null if the request ID is new
+	 * @throws ReceiptConflict
+	 *             if the ID was used for another action or other claims (409)
+	 */
+	static ProcessedRequestRecord findSignedReceiptInTx(
+		Connection conn, String requestId, String op, String claimsSha256) throws SQLException, ReceiptConflict {
+		ProcessedRequestRecord r;
+		try {
+			r = findProcessedRequestInTx(conn, requestId, op);
+		} catch (IllegalArgumentException otherOp) {
+			throw new ReceiptConflict(otherOp.getMessage());
+		}
+		if (r != null && !r.claimsSha256().equals(claimsSha256))
+			throw new ReceiptConflict("Request ID '" + requestId + "' was already used with other claims");
+		return r;
+	}
+
+	/**
+	 * A compact receipt: the action, its target and the hash of the claims, never a response body,
+	 * so nothing secret is stored (for {@code pairStart} neither). The whole answer is rebuilt from
+	 * the tables on replay.
+	 */
+	static void recordSignedReceiptInTx(
+		Connection conn, String requestId, String op, String claimsSha256, String channel, String targetId,
+		long resultVersion, long nowMs) throws SQLException {
+		if (requestId == null || requestId.isBlank() || claimsSha256 == null || !claimsSha256.matches("[0-9a-f]{64}"))
+			throw new IllegalArgumentException("A signed receipt needs a request ID and the SHA-256 of its claims");
+		try (PreparedStatement del = conn.prepareStatement("DELETE FROM processed_requests WHERE created_ms < ?")) {
+			del.setLong(1, nowMs - RECEIPT_RETENTION_MS);
+			del.executeUpdate();
+		}
+		try (PreparedStatement ins = conn.prepareStatement("""
+				INSERT INTO processed_requests (
+					request_id, op, channel, target_id, result_version, response_json, created_ms, claims_sha256
+				) VALUES (?, ?, ?, ?, ?, '', ?, ?)
+				""")) {
+			ins.setString(1, requestId);
+			ins.setString(2, op);
+			ins.setString(3, channel != null ? channel : "");
+			ins.setString(4, targetId != null ? targetId : "");
+			ins.setLong(5, resultVersion);
+			ins.setLong(6, nowMs);
+			ins.setString(7, claimsSha256);
 			ins.executeUpdate();
 		}
 	}
@@ -2677,7 +3521,7 @@ public class TigerTeamStore implements AutoCloseable {
 							"UPDATE OF operator_addresses")),
 			Map.entry(ApprovalStore.REQUESTS, EVERY_CHANGE), Map.entry(ApprovalStore.POLICY, EVERY_CHANGE),
 			Map.entry(ApprovalStore.EXACT, EVERY_CHANGE), Map.entry(CarriedItems.TABLE, EVERY_CHANGE),
-			Map.entry(OperatorKeys.TABLE, EVERY_CHANGE));
+			Map.entry(OperatorKeys.TABLE, EVERY_CHANGE), Map.entry(OperatorNamesStore.TABLE, EVERY_CHANGE));
 
 	private static String staleTrigger(String table, String operation) {
 		return "stale_" + table + "_" + operation.replace(' ', '_');
@@ -2703,7 +3547,7 @@ public class TigerTeamStore implements AutoCloseable {
 				"voter_generation_INSERT", "voter_generation_DELETE", "voter_generation_CHANGE", ReservedMembers.TABLE,
 				ClusterHistory.TABLE, ClusterHistory.COPIES, ClusterHistory.SOURCE_TRIGGER, HistoryResets.TABLE,
 				SavedHistories.TABLE, ApprovalStore.REQUESTS, ApprovalStore.POLICY, ApprovalStore.EXACT,
-				CarriedItems.TABLE, CarryOver.TABLE, CarriedTasks.STAGING, OperatorKeys.TABLE,
+				CarriedItems.TABLE, CarryOver.TABLE, CarriedTasks.STAGING, OperatorKeys.TABLE, OperatorNamesStore.TABLE,
 				"idx_paired_operator_keys_device", "idx_paired_operator_keys_gen")))
 			return false;
 		if (!hasColumn(st.getConnection(), "channel_members", "last_tool_call_at")
@@ -2877,6 +3721,7 @@ public class TigerTeamStore implements AutoCloseable {
 				ensureColumn(conn, "processed_requests", "channel", "TEXT NOT NULL DEFAULT ''");
 				ensureColumn(conn, "processed_requests", "target_id", "TEXT NOT NULL DEFAULT ''");
 				ensureColumn(conn, "processed_requests", "result_version", "INTEGER NOT NULL DEFAULT 0");
+				ensureColumn(conn, "processed_requests", "claims_sha256", "TEXT NOT NULL DEFAULT ''");
 
 				// Local hints only. Never export, import or use them for membership or voting.
 				st.execute("""
@@ -3031,6 +3876,7 @@ public class TigerTeamStore implements AutoCloseable {
 				CarryOver.init(conn);
 				CarriedTasks.init(conn);
 				OperatorKeys.init(conn);
+				OperatorNamesStore.createSchema(conn);
 				// Persistent guards also run for older binaries sharing this file.
 				for (var entry : STALE_OPERATIONS.entrySet()) {
 					String table = entry.getKey();
@@ -3562,6 +4408,15 @@ public class TigerTeamStore implements AutoCloseable {
 						effectiveReconnectToken = TigerTeamTlsAndAuth.randomHex(24);
 						effectiveTokenHash = sha256Hex(effectiveReconnectToken.getBytes(StandardCharsets.UTF_8));
 					}
+
+					// Somebody who is a member already keeps the names it has.
+					String shownName = existing != null ? displayName
+							: nonBlankOr(displayName, reserved != null ? reserved.displayName() : null);
+					var operator = operatorName(conn);
+					if (operator != null)
+						OperatorNames.validateJoin(operator.operatorName(), operator.operatorAlias(),
+								existing != null ? null : agentId,
+								existing != null && existing.displayName().equals(shownName) ? null : shownName);
 
 					// Also drops a leftover: an older Hub admits a new member without looking at reservations.
 					ReservedMembers.delete(conn, channel, agentId);
@@ -4177,7 +5032,7 @@ public class TigerTeamStore implements AutoCloseable {
 	/**
 	 * The answer to a release. There is no member any more, and older Spokes expect a member entry.
 	 */
-	private static ChannelMember releasedMember(ChannelEvent released) {
+	static ChannelMember releasedMember(ChannelEvent released) {
 		String displayName = Objects.toString(released.details().get("displayName"), "");
 		return new ChannelMember(released.channel(), released.targetId(),
 				displayName.isEmpty() ? released.targetId() : displayName, ChannelRole.COLLABORATOR,
@@ -4230,15 +5085,7 @@ public class TigerTeamStore implements AutoCloseable {
 			try {
 				var conn = writer();
 				try (var tx = new WriteTransaction(conn)) {
-					requireChannelSummary(conn, channel);
-					ReplicatedReservedMember reserved = ReservedMembers.find(conn, channel, target);
-					if (reserved == null || findMember(conn, channel, target) != null || !TigerTeamTlsAndAuth
-							.agentGuidForTokenHash(reserved.sessionTokenHash()).equals(expectedGuid)) {
-						throw new IllegalArgumentException(
-								"The reservation of '" + target + "' has changed. Refresh and try again.");
-					}
-					result = releasedMember(releaseReservationInTx(conn, reserved, TigerTeamModel.OPERATOR_ACTOR,
-							reason, Instant.now().toString(), emitted));
+					result = releasedMember(releaseNameInTx(conn, emitted, channel, target, reason, expectedGuid));
 					tx.commitHubChange();
 				}
 			} catch (SQLException e) {
@@ -4247,6 +5094,21 @@ public class TigerTeamStore implements AutoCloseable {
 		}
 		fireMutations(emitted);
 		return result;
+	}
+
+	/** The body of {@link #releaseReservedMember}, inside the caller's write transaction. */
+	ChannelEvent releaseNameInTx(
+		Connection conn, List<StoreMutation> emitted, String channel, String target, String reason, String expectedGuid)
+			throws SQLException {
+		requireChannelSummary(conn, channel);
+		ReplicatedReservedMember reserved = ReservedMembers.find(conn, channel, target);
+		if (reserved == null || findMember(conn, channel, target) != null
+				|| !TigerTeamTlsAndAuth.agentGuidForTokenHash(reserved.sessionTokenHash()).equals(expectedGuid)) {
+			throw new IllegalArgumentException(
+					"The reservation of '" + target + "' has changed. Refresh and try again.");
+		}
+		return releaseReservationInTx(conn, reserved, TigerTeamModel.OPERATOR_ACTOR, reason, Instant.now().toString(),
+				emitted);
 	}
 
 	/**
@@ -4311,37 +5173,7 @@ public class TigerTeamStore implements AutoCloseable {
 								released.seq(), System.currentTimeMillis());
 						tx.commitHubChange();
 					} else {
-						try (PreparedStatement ps = conn.prepareStatement("""
-								UPDATE channel_members
-								SET session_token_hash = '', presence = 'OFFLINE', persistent_session = 0,
-								    lease_expires_ms = 0, waiting_until_ms = 0, last_seen_at = ?
-								WHERE channel = ? AND agent_id = ?
-								""")) {
-							ps.setString(1, now);
-							ps.setString(2, channel);
-							ps.setString(3, targetAgentId);
-							ps.executeUpdate();
-						}
-						touchChannel(conn, channel, now);
-
-						Map<String, Object> details = new LinkedHashMap<>();
-						details.put("sessionTokenReset", true);
-						details.put("resetBy", actorId);
-						if (!target.agentGuid().isEmpty()) {
-							details.put("previousAgentGuid", target.agentGuid());
-						}
-						if (reason != null && !reason.isBlank()) {
-							details.put("reason", reason.trim());
-						}
-						ChannelEvent ev = insertEvent(conn, channel, EventType.MEMBER_STATUS_UPDATED, actorId,
-								targetAgentId,
-								actorId + " reset session reconnect token for " + targetAgentId + " in #" + channel,
-								details, List.of(targetAgentId), now);
-						emitted.add(new StoreMutation(ev, false, null));
-						ReservedMembers.delete(conn, channel, targetAgentId);
-						endIdentityInTx(conn, channel, targetAgentId, "reset", actorId, now, emitted);
-						clampLocksOfOfflineOwnerInTx(conn, channel, targetAgentId, now, emitted);
-						approvals.endOrphans(conn, channel, System.currentTimeMillis(), emitted);
+						ChannelEvent ev = resetSessionInTx(conn, emitted, channel, target, actorId, reason, now);
 						updated = findMember(conn, channel, targetAgentId);
 						recordProcessedRequestInTx(conn, "resetMemberSessionToken", channel, targetAgentId, ev.seq(),
 								System.currentTimeMillis());
@@ -4356,6 +5188,95 @@ public class TigerTeamStore implements AutoCloseable {
 
 		fireMutations(emitted);
 		return updated;
+	}
+
+	/**
+	 * Ends the session of a member that is still in the channel, inside the caller's transaction.
+	 */
+	ChannelEvent resetSessionInTx(
+		Connection conn, List<StoreMutation> emitted, String channel, ChannelMember target, String actorId,
+		String reason, String now) throws SQLException {
+		String targetAgentId = target.agentId();
+		try (PreparedStatement ps = conn.prepareStatement("""
+				UPDATE channel_members
+				SET session_token_hash = '', presence = 'OFFLINE', persistent_session = 0,
+				    lease_expires_ms = 0, waiting_until_ms = 0, last_seen_at = ?
+				WHERE channel = ? AND agent_id = ?
+				""")) {
+			ps.setString(1, now);
+			ps.setString(2, channel);
+			ps.setString(3, targetAgentId);
+			ps.executeUpdate();
+		}
+		touchChannel(conn, channel, now);
+
+		Map<String, Object> details = new LinkedHashMap<>();
+		details.put("sessionTokenReset", true);
+		details.put("resetBy", actorId);
+		if (!target.agentGuid().isEmpty()) {
+			details.put("previousAgentGuid", target.agentGuid());
+		}
+		if (reason != null && !reason.isBlank()) {
+			details.put("reason", reason.trim());
+		}
+		ChannelEvent ev = insertEvent(conn, channel, EventType.MEMBER_STATUS_UPDATED, actorId, targetAgentId,
+				actorId + " reset session reconnect token for " + targetAgentId + " in #" + channel, details,
+				List.of(targetAgentId), now);
+		emitted.add(new StoreMutation(ev, false, null));
+		ReservedMembers.delete(conn, channel, targetAgentId);
+		endIdentityInTx(conn, channel, targetAgentId, "reset", actorId, now, emitted);
+		clampLocksOfOfflineOwnerInTx(conn, channel, targetAgentId, now, emitted);
+		approvals.endOrphans(conn, channel, System.currentTimeMillis(), emitted);
+		return ev;
+	}
+
+	/** A signed removeMember: the operator removes an offline collaborator. */
+	ChannelEvent signedRemoveMemberInTx(
+		Connection conn, List<StoreMutation> emitted, String channel, String agentId, String expectedGuid,
+		String reason) throws SQLException {
+		requireChannelSummary(conn, channel);
+		ChannelEvent ev = removeOfflineInTx(conn, channel, agentId, TigerTeamModel.OPERATOR_ACTOR, reason, false,
+				expectedGuid, Instant.now().toString(), emitted);
+		taskHub.reconcile(conn, channel, emitted);
+		return ev;
+	}
+
+	/**
+	 * A signed resetSession. A removed member's name is released with releaseName, which signs its
+	 * GUID.
+	 */
+	ChannelMember signedResetSessionInTx(
+		Connection conn, List<StoreMutation> emitted, String channel, String agentId, String reason)
+			throws OperatorRefusal, SQLException {
+		requireChannelSummary(conn, channel);
+		ChannelMember target = findMember(conn, channel, agentId);
+		if (target == null)
+			throw new OperatorRefusal(404, "unknown_member",
+					ReservedMembers.find(conn, channel, agentId) != null
+							? "'" + agentId + "' was removed; release the name with releaseName."
+							: "Agent '" + agentId + "' is not a member of #" + channel + ".");
+		resetSessionInTx(conn, emitted, channel, target, TigerTeamModel.OPERATOR_ACTOR, reason,
+				Instant.now().toString());
+		taskHub.reconcile(conn, channel, emitted);
+		return findMember(conn, channel, agentId);
+	}
+
+	/**
+	 * forgetMachine, signed or (before enrollment) not. Call {@link #votersChanged()} after the
+	 * commit.
+	 */
+	boolean forgetVoterInTx(Connection conn, String voterStorageId, long nowMs) throws SQLException {
+		// §4: it writes no event, so the guard in insertEvent does not see it.
+		if (OperatorAuth.unsignedRequest() && operatorLockedInTx(conn))
+			throw new SecurityException(
+					OperatorRoutes.SIGNATURE_REQUIRED + ": " + OperatorRoutes.SIGNATURE_REQUIRED_TEXT);
+		if (!ownsVoters(conn))
+			throw new IllegalStateException("Another Hub keeps the list of machines now. Try again there.");
+		return voters().forget(conn, voterStorageId, nowMs);
+	}
+
+	void votersChanged() {
+		taskHub.votersChanged();
 	}
 
 	/**
@@ -4383,102 +5304,7 @@ public class TigerTeamStore implements AutoCloseable {
 						ChannelState prev = buildChannelState(conn, channel, viewAs, 20);
 						return prev;
 					}
-					ChannelSummary summary = requireChannelSummary(conn, channel);
-					String previousCoordinator = summary.coordinatorId();
-
-					if (!TigerTeamModel.OPERATOR_ACTOR.equals(actorId)) {
-						ChannelMember actor = findMember(conn, channel, actorId);
-						if (actor == null) {
-							throw new SecurityException(
-									"Agent '" + actorId + "' must join channel '" + channel + "' first");
-						}
-						boolean isCurrentCoordinator = actor.role() == ChannelRole.COORDINATOR;
-						boolean coordinatorVacant = previousCoordinator == null;
-						if (!isCurrentCoordinator && !coordinatorVacant && !config.allowAgentCoordinatorClaim()) {
-							throw new SecurityException(
-									"Coordinator reassignment by collaborators is disabled; ask the current coordinator ('"
-											+ previousCoordinator + "') or use the localhost Operator UI");
-						}
-					}
-
-					String now = Instant.now().toString();
-					ChannelMember target = findMember(conn, channel, newCoordinatorId);
-					if (target == null) {
-						if (!TigerTeamModel.OPERATOR_ACTOR.equals(actorId)) {
-							throw new IllegalArgumentException("Target coordinator '" + newCoordinatorId
-									+ "' has not joined channel '" + channel + "' yet");
-						}
-						if (ReservedMembers.find(conn, channel, newCoordinatorId) != null) {
-							throw new IllegalArgumentException("'" + newCoordinatorId + "' in #" + channel
-									+ " is reserved for the member that was removed. Release the name first, or wait"
-									+ " until that member has joined again");
-						}
-						// Operator pre-assigning coordinator before the agent joins: register seat now (OFFLINE until agent connects).
-						try (PreparedStatement ps = conn.prepareStatement(
-								"""
-										INSERT INTO channel_members (
-											channel, agent_id, display_name, role, presence, owner_node_id,
-											persistent_session, lease_expires_ms, harness, model, effort, os, arch,
-											worktree, branch, status, active_milestone, files_touched, joined_at, last_seen_at
-										) VALUES (?, ?, ?, ?, 'OFFLINE', '', 0, 0, ?, '', '', '', '', '', '', 'PREASSIGNED', '', '', ?, ?)
-										""")) {
-							ps.setString(1, channel);
-							ps.setString(2, newCoordinatorId);
-							ps.setString(3, newCoordinatorId);
-							ps.setString(4, ChannelRole.COORDINATOR.name());
-							ps.setString(5, "pending");
-							ps.setString(6, now);
-							ps.setString(7, now);
-							ps.executeUpdate();
-						}
-					}
-
-					try (PreparedStatement demote = conn.prepareStatement("""
-							UPDATE channel_members SET role = ?, last_seen_at=CASE WHEN presence='OFFLINE'
-							  THEN ? ELSE last_seen_at END WHERE channel = ? AND role = ?
-							""")) {
-						demote.setString(1, ChannelRole.COLLABORATOR.name());
-						demote.setString(2, now);
-						demote.setString(3, channel);
-						demote.setString(4, ChannelRole.COORDINATOR.name());
-						demote.executeUpdate();
-					}
-					try (PreparedStatement promote = conn.prepareStatement(
-							"UPDATE channel_members SET role = ?, last_seen_at = ? WHERE channel = ? AND agent_id = ?")) {
-						promote.setString(1, ChannelRole.COORDINATOR.name());
-						promote.setString(2, now);
-						promote.setString(3, channel);
-						promote.setString(4, newCoordinatorId);
-						promote.executeUpdate();
-					}
-					updateChannelCoordinator(conn, channel, newCoordinatorId, now);
-					touchChannel(conn, channel, now);
-
-					Map<String, Object> details = new LinkedHashMap<>();
-					details.put("previousCoordinator", previousCoordinator);
-					details.put("newCoordinator", newCoordinatorId);
-					details.put("changedBy", actorId);
-					if (reason != null && !reason.isBlank()) {
-						details.put("reason", reason.trim());
-					}
-					List<String> mentions = new ArrayList<>();
-					mentions.add(newCoordinatorId);
-					if (previousCoordinator != null && !previousCoordinator.equals(newCoordinatorId)) {
-						mentions.add(previousCoordinator);
-					}
-					String msg = "Coordinator for #" + channel + " is now " + newCoordinatorId
-							+ (previousCoordinator != null && !previousCoordinator.equals(newCoordinatorId)
-									? " (was " + previousCoordinator + ")" : "")
-							+ " — PLAN.md write ownership transferred";
-					ChannelEvent ev = insertEvent(conn, channel, EventType.COORDINATOR_CHANGED, actorId,
-							newCoordinatorId, msg, details, mentions, now);
-					emitted.add(new StoreMutation(ev, false, TigerTeamModel.PLAN_DOC));
-
-					taskHub.reconcile(conn, channel, emitted);
-					String viewAs = TigerTeamModel.OPERATOR_ACTOR.equals(actorId) ? newCoordinatorId : actorId;
-					state = buildChannelState(conn, channel, viewAs, 20);
-					recordProcessedRequestInTx(conn, "setCoordinator", channel, newCoordinatorId, ev.seq(),
-							System.currentTimeMillis());
+					state = setCoordinatorInTx(conn, emitted, channel, newCoordinatorId, actorId, reason);
 					tx.commitHubChange();
 				}
 			} catch (SQLException e) {
@@ -4487,6 +5313,115 @@ public class TigerTeamStore implements AutoCloseable {
 		}
 
 		fireMutations(emitted);
+		return state;
+	}
+
+	/** The body of {@link #setCoordinator}, inside the caller's write transaction. */
+	ChannelState setCoordinatorInTx(
+		Connection conn, List<StoreMutation> emitted, String channel, String newCoordinatorId, String actorId,
+		String reason) throws SQLException {
+		ChannelState state;
+		ChannelSummary summary = requireChannelSummary(conn, channel);
+		String previousCoordinator = summary.coordinatorId();
+
+		if (!TigerTeamModel.OPERATOR_ACTOR.equals(actorId)) {
+			ChannelMember actor = findMember(conn, channel, actorId);
+			if (actor == null) {
+				throw new SecurityException("Agent '" + actorId + "' must join channel '" + channel + "' first");
+			}
+			boolean isCurrentCoordinator = actor.role() == ChannelRole.COORDINATOR;
+			boolean coordinatorVacant = previousCoordinator == null;
+			// T-10 #4: with a Creator key, only the coordinator or the signed Creator moves the seat.
+			if (!isCurrentCoordinator && operatorLockedInTx(conn))
+				throw new SecurityException("Only the coordinator ('" + previousCoordinator
+						+ "') or the Creator key in the console can choose the coordinator of #" + channel);
+			if (!isCurrentCoordinator && !coordinatorVacant && !config.allowAgentCoordinatorClaim()) {
+				throw new SecurityException(
+						"Coordinator reassignment by collaborators is disabled; ask the current coordinator ('"
+								+ previousCoordinator + "') or use the localhost Operator UI");
+			}
+		}
+
+		String now = Instant.now().toString();
+		ChannelMember target = findMember(conn, channel, newCoordinatorId);
+		if (target == null) {
+			if (!TigerTeamModel.OPERATOR_ACTOR.equals(actorId)) {
+				throw new IllegalArgumentException(
+						"Target coordinator '" + newCoordinatorId + "' has not joined channel '" + channel + "' yet");
+			}
+			if (ReservedMembers.find(conn, channel, newCoordinatorId) != null) {
+				throw new IllegalArgumentException("'" + newCoordinatorId + "' in #" + channel
+						+ " is reserved for the member that was removed. Release the name first, or wait"
+						+ " until that member has joined again");
+			}
+			var name = operatorName(conn);
+			if (name != null)
+				OperatorNames.validateJoin(name.operatorName(), name.operatorAlias(), newCoordinatorId, null);
+			// Operator pre-assigning coordinator before the agent joins: register seat now (OFFLINE until agent connects).
+			try (PreparedStatement ps = conn.prepareStatement("""
+					INSERT INTO channel_members (
+						channel, agent_id, display_name, role, presence, owner_node_id,
+						persistent_session, lease_expires_ms, harness, model, effort, os, arch,
+						worktree, branch, status, active_milestone, files_touched, joined_at, last_seen_at
+					) VALUES (?, ?, ?, ?, 'OFFLINE', '', 0, 0, ?, '', '', '', '', '', '', 'PREASSIGNED', '', '', ?, ?)
+					""")) {
+				ps.setString(1, channel);
+				ps.setString(2, newCoordinatorId);
+				ps.setString(3, newCoordinatorId);
+				ps.setString(4, ChannelRole.COORDINATOR.name());
+				ps.setString(5, "pending");
+				ps.setString(6, now);
+				ps.setString(7, now);
+				ps.executeUpdate();
+			}
+		}
+
+		try (PreparedStatement demote = conn.prepareStatement("""
+				UPDATE channel_members SET role = ?, last_seen_at=CASE WHEN presence='OFFLINE'
+				  THEN ? ELSE last_seen_at END WHERE channel = ? AND role = ?
+				""")) {
+			demote.setString(1, ChannelRole.COLLABORATOR.name());
+			demote.setString(2, now);
+			demote.setString(3, channel);
+			demote.setString(4, ChannelRole.COORDINATOR.name());
+			demote.executeUpdate();
+		}
+		try (PreparedStatement promote = conn.prepareStatement(
+				"UPDATE channel_members SET role = ?, last_seen_at = ? WHERE channel = ? AND agent_id = ?")) {
+			promote.setString(1, ChannelRole.COORDINATOR.name());
+			promote.setString(2, now);
+			promote.setString(3, channel);
+			promote.setString(4, newCoordinatorId);
+			promote.executeUpdate();
+		}
+		updateChannelCoordinator(conn, channel, newCoordinatorId, now);
+		touchChannel(conn, channel, now);
+
+		Map<String, Object> details = new LinkedHashMap<>();
+		details.put("previousCoordinator", previousCoordinator);
+		details.put("newCoordinator", newCoordinatorId);
+		details.put("changedBy", actorId);
+		if (reason != null && !reason.isBlank()) {
+			details.put("reason", reason.trim());
+		}
+		List<String> mentions = new ArrayList<>();
+		mentions.add(newCoordinatorId);
+		if (previousCoordinator != null && !previousCoordinator.equals(newCoordinatorId)) {
+			mentions.add(previousCoordinator);
+		}
+		String msg = "Coordinator for #" + channel + " is now " + newCoordinatorId
+				+ (previousCoordinator != null && !previousCoordinator.equals(newCoordinatorId)
+						? " (was " + previousCoordinator + ")" : "")
+				+ " — PLAN.md write ownership transferred";
+		ChannelEvent ev = insertEvent(conn, channel, EventType.COORDINATOR_CHANGED, actorId, newCoordinatorId, msg,
+				details, mentions, now);
+		emitted.add(new StoreMutation(ev, false, TigerTeamModel.PLAN_DOC));
+
+		taskHub.reconcile(conn, channel, emitted);
+		String viewAs = TigerTeamModel.OPERATOR_ACTOR.equals(actorId) ? newCoordinatorId : actorId;
+		state = buildChannelState(conn, channel, viewAs, 20);
+		recordProcessedRequestInTx(conn, "setCoordinator", channel, newCoordinatorId, ev.seq(),
+				System.currentTimeMillis());
 		return state;
 	}
 
@@ -4756,76 +5691,14 @@ public class TigerTeamStore implements AutoCloseable {
 			try {
 				var conn = writer();
 				try (var tx = new WriteTransaction(conn)) {
+					// A transport retry is answered here and rolled back: nothing is committed.
 					ProcessedRequestRecord dup = findProcessedRequestInTx(conn, activeRequestId(), "writeDocument");
 					if (dup != null) {
-						DocumentSummary prev = reconstructDocumentSummaryAtVersionInTx(conn, channel, docName,
-								dup.resultVersion(), actorId);
-						return prev;
+						return reconstructDocumentSummaryAtVersionInTx(conn, channel, docName, dup.resultVersion(),
+								actorId);
 					}
-					requireChannelSummary(conn, channel);
-					ChannelMember actorMember = TigerTeamModel.OPERATOR_ACTOR.equals(actorId) ? null
-							: findMember(conn, channel, actorId);
-					if (!TigerTeamModel.OPERATOR_ACTOR.equals(actorId) && actorMember == null) {
-						throw new SecurityException(
-								"Agent '" + actorId + "' must join channel '" + channel + "' before writing documents");
-					}
-
-					RawDocRow existing = findRawDoc(conn, channel, docName);
-					if (existing != null) {
-						Map<String, AccessLevel> overrides = loadAgentOverrides(conn, channel, docName);
-						AccessLevel access = computeEffectiveAccess(existing, overrides, actorId, actorMember);
-						if (!access.canWrite()) {
-							String hint = TigerTeamModel.PLAN_DOC.equals(docName)
-									? " (PLAN.md is owned by the COORDINATOR role)" : "";
-							throw new SecurityException("Write denied on '" + docName + "' in channel '" + channel
-									+ "' for '" + actorId + "' (effective access: " + access + ")" + hint);
-						}
-					} else if (TigerTeamModel.PLAN_DOC.equals(docName) && !TigerTeamModel.OPERATOR_ACTOR.equals(actorId)
-							&& (actorMember == null || actorMember.role() != ChannelRole.COORDINATOR)) {
-						throw new SecurityException("Only the COORDINATOR may initialize PLAN.md");
-					}
-
-					AccessLevel coordAcc = existing != null ? existing.coordinatorAccess
-							: (rawCoordinatorAccess != null && !rawCoordinatorAccess.isBlank()
-									? AccessLevel.parse(rawCoordinatorAccess) : AccessLevel.READ_WRITE);
-					AccessLevel collabAcc = existing != null ? existing.collaboratorAccess
-							: (rawCollaboratorAccess != null && !rawCollaboratorAccess.isBlank()
-									? AccessLevel.parse(rawCollaboratorAccess) : AccessLevel.READ);
-					if (TigerTeamModel.PLAN_DOC.equals(docName) && coordAcc != AccessLevel.READ_WRITE) {
-						throw new IllegalArgumentException("PLAN.md must always retain COORDINATOR READ_WRITE access");
-					}
-
-					Map<String, AccessLevel> effectiveGrants = null;
-					if (existing == null) {
-						effectiveGrants = new LinkedHashMap<>();
-						if (initialAgentGrants != null) {
-							for (Map.Entry<String, AccessLevel> entry : initialAgentGrants.entrySet()) {
-								if (entry.getKey() != null) {
-									effectiveGrants.put(validateAgentId(entry.getKey(), false), entry.getValue());
-								}
-							}
-						}
-						if (actorMember != null && !TigerTeamModel.PLAN_DOC.equals(docName)) {
-							AccessLevel roleAcc = actorMember.role() == ChannelRole.COORDINATOR ? coordAcc : collabAcc;
-							if (roleAcc != AccessLevel.READ_WRITE && !effectiveGrants.containsKey(actorId)) {
-								effectiveGrants.put(actorId, AccessLevel.READ_WRITE);
-							}
-						}
-					}
-
-					String now = Instant.now().toString();
-					summary = upsertDocumentInternal(conn, channel, docName,
-							existing != null ? existing.mimeType : defaultMimeTypeFor(docName), body, expectedVersion,
-							coordAcc, collabAcc, effectiveGrants, actorId,
-							nonBlankOr(changeSummary, existing == null ? "Created " + docName : "Updated " + docName),
-							now, emitted);
-					touchChannel(conn, channel, now);
-					if (actorMember != null) {
-						touchMemberSeen(conn, channel, actorId, now);
-					}
-					recordProcessedRequestInTx(conn, "writeDocument", channel, docName, summary.version(),
-							System.currentTimeMillis());
-					taskHub.reconcile(conn, channel, emitted);
+					summary = writeDocumentInTx(conn, emitted, channel, docName, actorId, body, expectedVersion,
+							changeSummary, rawCoordinatorAccess, rawCollaboratorAccess, initialAgentGrants);
 					tx.commitHubChange();
 				}
 			} catch (SQLException e) {
@@ -4834,6 +5707,80 @@ public class TigerTeamStore implements AutoCloseable {
 		}
 
 		fireMutations(emitted);
+		return summary;
+	}
+
+	/** The body of {@link #writeDocument}, inside the caller's write transaction. */
+	DocumentSummary writeDocumentInTx(
+		Connection conn, List<StoreMutation> emitted, String channel, String docName, String actorId, String body,
+		Long expectedVersion, String changeSummary, String rawCoordinatorAccess, String rawCollaboratorAccess,
+		Map<String, AccessLevel> initialAgentGrants) throws SQLException {
+		DocumentSummary summary;
+		requireChannelSummary(conn, channel);
+		ChannelMember actorMember = TigerTeamModel.OPERATOR_ACTOR.equals(actorId) ? null
+				: findMember(conn, channel, actorId);
+		if (!TigerTeamModel.OPERATOR_ACTOR.equals(actorId) && actorMember == null) {
+			throw new SecurityException(
+					"Agent '" + actorId + "' must join channel '" + channel + "' before writing documents");
+		}
+
+		RawDocRow existing = findRawDoc(conn, channel, docName);
+		if (existing != null) {
+			Map<String, AccessLevel> overrides = loadAgentOverrides(conn, channel, docName);
+			AccessLevel access = computeEffectiveAccess(existing, overrides, actorId, actorMember);
+			if (!access.canWrite()) {
+				String hint = TigerTeamModel.PLAN_DOC.equals(docName) ? " (PLAN.md is owned by the COORDINATOR role)"
+						: "";
+				throw new SecurityException("Write denied on '" + docName + "' in channel '" + channel + "' for '"
+						+ actorId + "' (effective access: " + access + ")" + hint);
+			}
+		} else if (TigerTeamModel.PLAN_DOC.equals(docName) && !TigerTeamModel.OPERATOR_ACTOR.equals(actorId)
+				&& (actorMember == null || actorMember.role() != ChannelRole.COORDINATOR)) {
+			throw new SecurityException("Only the COORDINATOR may initialize PLAN.md");
+		}
+
+		AccessLevel coordAcc = existing != null ? existing.coordinatorAccess
+				: (rawCoordinatorAccess != null && !rawCoordinatorAccess.isBlank()
+						? AccessLevel.parse(rawCoordinatorAccess) : AccessLevel.READ_WRITE);
+		AccessLevel collabAcc = existing != null ? existing.collaboratorAccess
+				: (rawCollaboratorAccess != null && !rawCollaboratorAccess.isBlank()
+						? AccessLevel.parse(rawCollaboratorAccess) : AccessLevel.READ);
+		if (TigerTeamModel.PLAN_DOC.equals(docName) && coordAcc != AccessLevel.READ_WRITE) {
+			throw new IllegalArgumentException("PLAN.md must always retain COORDINATOR READ_WRITE access");
+		}
+
+		Map<String, AccessLevel> effectiveGrants = null;
+		if (existing == null) {
+			effectiveGrants = new LinkedHashMap<>();
+			if (initialAgentGrants != null) {
+				for (Map.Entry<String, AccessLevel> entry : initialAgentGrants.entrySet()) {
+					if (entry.getKey() != null) {
+						effectiveGrants.put(validateAgentId(entry.getKey(), false), entry.getValue());
+					}
+				}
+			}
+			if (actorMember != null && !TigerTeamModel.PLAN_DOC.equals(docName)) {
+				AccessLevel roleAcc = actorMember.role() == ChannelRole.COORDINATOR ? coordAcc : collabAcc;
+				if (roleAcc != AccessLevel.READ_WRITE && !effectiveGrants.containsKey(actorId)) {
+					effectiveGrants.put(actorId, AccessLevel.READ_WRITE);
+				}
+			}
+		}
+
+		String now = Instant.now().toString();
+		summary = upsertDocumentInternal(conn, channel, docName,
+				existing != null ? existing.mimeType : defaultMimeTypeFor(docName), body, expectedVersion, coordAcc,
+				collabAcc, effectiveGrants, actorId,
+				OperatorAuth.signing() ? changeSummary
+						: nonBlankOr(changeSummary, existing == null ? "Created " + docName : "Updated " + docName),
+				now, emitted);
+		touchChannel(conn, channel, now);
+		if (actorMember != null) {
+			touchMemberSeen(conn, channel, actorId, now);
+		}
+		recordProcessedRequestInTx(conn, "writeDocument", channel, docName, summary.version(),
+				System.currentTimeMillis());
+		taskHub.reconcile(conn, channel, emitted);
 		return summary;
 	}
 
@@ -5112,6 +6059,7 @@ public class TigerTeamStore implements AutoCloseable {
 			try {
 				var conn = writer();
 				try (var tx = new WriteTransaction(conn)) {
+					// A transport retry is answered here and rolled back: nothing is committed.
 					ProcessedRequestRecord dup = findProcessedRequestInTx(conn, activeRequestId(), "postMessage");
 					if (dup != null) {
 						ChannelEvent prev = findEventBySeqInTx(conn, dup.resultVersion());
@@ -5119,103 +6067,8 @@ public class TigerTeamStore implements AutoCloseable {
 							return prev;
 						}
 					}
-					ChannelSummary summary = requireChannelSummary(conn, channel);
-					if (!TigerTeamModel.OPERATOR_ACTOR.equals(actorId)) {
-						ChannelMember member = findMember(conn, channel, actorId);
-						if (member == null) {
-							throw new SecurityException("Agent '" + actorId + "' must join channel '" + channel
-									+ "' before posting messages");
-						}
-					}
-
-					ChannelEvent parent = null;
-					ChannelEvent rootEvent = null;
-					long rootSeq = 0L;
-					if (replyToSeq != null) {
-						parent = findEventBySeqInTx(conn, replyToSeq);
-						if (parent == null || !channel.equals(parent.channel())) {
-							throw new IllegalArgumentException(
-									"replyToSeq " + replyToSeq + " does not exist in channel '" + channel + "'");
-						}
-						if (parent.type() != EventType.MESSAGE_POSTED) {
-							throw new IllegalArgumentException("Can only reply to a MESSAGE_POSTED event (seq "
-									+ replyToSeq + " is " + parent.type() + ")");
-						}
-						rootSeq = parent.threadSeq() > 0L ? parent.threadSeq() : parent.seq();
-						rootEvent = (rootSeq == parent.seq()) ? parent : findEventBySeqInTx(conn, rootSeq);
-						if (rootEvent == null || !channel.equals(rootEvent.channel())
-								|| rootEvent.type() != EventType.MESSAGE_POSTED) {
-							throw new IllegalArgumentException("Canonical thread root " + rootSeq
-									+ " is missing or not a MESSAGE_POSTED event in channel '" + channel + "'");
-						}
-					}
-
-					String now = Instant.now().toString();
-					Set<String> channelMembers = listChannelMemberIds(conn, channel);
-					Set<String> mentions = new LinkedHashSet<>(
-							resolveExtractedMentions(parsedMentions, explicitMentions, channelMembers));
-					List<String> autoMentions = new ArrayList<>();
-
-					if (replyToSeq != null) {
-						if (!TigerTeamModel.OPERATOR_ACTOR.equals(actorId)) {
-							addAutoMention(mentions, autoMentions, actorId, channelMembers, rootEvent.actorId());
-							if (parent.seq() != rootEvent.seq()) {
-								addAutoMention(mentions, autoMentions, actorId, channelMembers, parent.actorId());
-							}
-						} else {
-							List<String> priorReplyActors = listThreadReplyActorIdsInTx(conn, channel, rootSeq);
-							List<String> operatorAuto = computeOperatorReplyAutoMentions(summary, rootEvent,
-									priorReplyActors, channelMembers, mentions);
-							for (String target : operatorAuto) {
-								mentions.add(target);
-								autoMentions.add(target);
-							}
-						}
-					}
-
-					if (kind == MessageKind.PERMISSION_REQUEST && !TigerTeamModel.OPERATOR_ACTOR.equals(actorId)) {
-						String coordId = summary.coordinatorId();
-						if (coordId != null && !coordId.isBlank() && !actorId.equalsIgnoreCase(coordId)
-								&& !containsIgnoreCase(mentions, "coordinator")
-								&& !containsIgnoreCase(mentions, coordId)) {
-							mentions.add("coordinator");
-							autoMentions.add("coordinator");
-						}
-					}
-
-					Map<String, Object> details = new LinkedHashMap<>();
-					details.put("kind", kind.name());
-					if (subject != null && !subject.isBlank()) {
-						details.put("subject", subject.trim());
-					}
-					details.put("body", body);
-					if (replyToSeq != null) {
-						details.put("threadSeq", rootSeq);
-						if (replyToSeq.longValue() != rootSeq) {
-							details.put("replyToSeq", replyToSeq.longValue());
-						}
-						if (effectiveBroadcast) {
-							details.put("broadcast", true);
-						}
-					}
-					if (!autoMentions.isEmpty()) {
-						details.put("autoMentions", List.copyOf(autoMentions));
-					}
-
-					String tag = replyToSeq != null
-							? "[" + kind + (effectiveBroadcast ? " broadcast" : "") + " thread:" + rootSeq + "] "
-							: "[" + kind + "] ";
-					String preview = (subject != null && !subject.isBlank()) ? tag + subject.trim()
-							: tag + firstLinePreview(body, 110);
-					event = insertEvent(conn, channel, EventType.MESSAGE_POSTED, actorId, null,
-							actorId + ": " + preview, details, new ArrayList<>(mentions), now);
-					touchChannel(conn, channel, now);
-					if (!TigerTeamModel.OPERATOR_ACTOR.equals(actorId)) {
-						touchMemberSeen(conn, channel, actorId, now);
-					}
-					emitted.add(new StoreMutation(event, false, null));
-					recordProcessedRequestInTx(conn, "postMessage", channel, Long.toString(event.seq()), event.seq(),
-							System.currentTimeMillis());
+					event = postMessageInTx(conn, emitted, channel, actorId, kind, subject, body, explicitMentions,
+							replyToSeq, effectiveBroadcast, parsedMentions);
 					tx.commitHubChange();
 				}
 			} catch (SQLException e) {
@@ -5225,6 +6078,125 @@ public class TigerTeamStore implements AutoCloseable {
 
 		fireMutations(emitted);
 		return event;
+	}
+
+	/** The body of {@link #postMessage}, inside the caller's write transaction. */
+	ChannelEvent postMessageInTx(
+		Connection conn, List<StoreMutation> emitted, String channel, String actorId, MessageKind kind, String subject,
+		String body, List<String> explicitMentions, Long replyToSeq, boolean effectiveBroadcast,
+		ParsedMarkdownMentions parsedMentions) throws SQLException {
+		ChannelEvent event;
+		ChannelSummary summary = requireChannelSummary(conn, channel);
+		if (!TigerTeamModel.OPERATOR_ACTOR.equals(actorId)) {
+			ChannelMember member = findMember(conn, channel, actorId);
+			if (member == null) {
+				throw new SecurityException(
+						"Agent '" + actorId + "' must join channel '" + channel + "' before posting messages");
+			}
+		}
+
+		ChannelEvent parent = null;
+		ChannelEvent rootEvent = null;
+		long rootSeq = 0L;
+		if (replyToSeq != null) {
+			parent = findEventBySeqInTx(conn, replyToSeq);
+			if (parent == null || !channel.equals(parent.channel())) {
+				throw new IllegalArgumentException(
+						"replyToSeq " + replyToSeq + " does not exist in channel '" + channel + "'");
+			}
+			if (parent.type() != EventType.MESSAGE_POSTED) {
+				throw new IllegalArgumentException(
+						"Can only reply to a MESSAGE_POSTED event (seq " + replyToSeq + " is " + parent.type() + ")");
+			}
+			rootSeq = parent.threadSeq() > 0L ? parent.threadSeq() : parent.seq();
+			rootEvent = (rootSeq == parent.seq()) ? parent : findEventBySeqInTx(conn, rootSeq);
+			if (rootEvent == null || !channel.equals(rootEvent.channel())
+					|| rootEvent.type() != EventType.MESSAGE_POSTED) {
+				throw new IllegalArgumentException("Canonical thread root " + rootSeq
+						+ " is missing or not a MESSAGE_POSTED event in channel '" + channel + "'");
+			}
+		}
+
+		String now = Instant.now().toString();
+		Set<String> channelMembers = listChannelMemberIds(conn, channel);
+		Set<String> mentions = new LinkedHashSet<>(resolveExtractedMentions(parsedMentions, explicitMentions,
+				channelMembers, operatorTokens(conn, channel)));
+		List<String> autoMentions = new ArrayList<>();
+
+		if (replyToSeq != null) {
+			if (!TigerTeamModel.OPERATOR_ACTOR.equals(actorId)) {
+				addAutoMention(mentions, autoMentions, actorId, channelMembers, rootEvent.actorId());
+				if (parent.seq() != rootEvent.seq()) {
+					addAutoMention(mentions, autoMentions, actorId, channelMembers, parent.actorId());
+				}
+			} else {
+				List<String> priorReplyActors = listThreadReplyActorIdsInTx(conn, channel, rootSeq);
+				List<String> operatorAuto = computeOperatorReplyAutoMentions(summary, rootEvent, priorReplyActors,
+						channelMembers, mentions);
+				for (String target : operatorAuto) {
+					mentions.add(target);
+					autoMentions.add(target);
+				}
+			}
+		}
+
+		if (kind == MessageKind.PERMISSION_REQUEST && !TigerTeamModel.OPERATOR_ACTOR.equals(actorId)) {
+			String coordId = summary.coordinatorId();
+			if (coordId != null && !coordId.isBlank() && !actorId.equalsIgnoreCase(coordId)
+					&& !containsIgnoreCase(mentions, "coordinator") && !containsIgnoreCase(mentions, coordId)) {
+				mentions.add("coordinator");
+				autoMentions.add("coordinator");
+			}
+		}
+
+		Map<String, Object> details = new LinkedHashMap<>();
+		details.put("kind", kind.name());
+		if (subject != null && !subject.isBlank()) {
+			details.put("subject", subject.trim());
+		}
+		details.put("body", body);
+		if (replyToSeq != null) {
+			details.put("threadSeq", rootSeq);
+			if (replyToSeq.longValue() != rootSeq) {
+				details.put("replyToSeq", replyToSeq.longValue());
+			}
+			if (effectiveBroadcast) {
+				details.put("broadcast", true);
+			}
+		}
+		if (!autoMentions.isEmpty()) {
+			details.put("autoMentions", List.copyOf(autoMentions));
+		}
+
+		String tag = replyToSeq != null
+				? "[" + kind + (effectiveBroadcast ? " broadcast" : "") + " thread:" + rootSeq + "] "
+				: "[" + kind + "] ";
+		String preview = (subject != null && !subject.isBlank()) ? tag + subject.trim()
+				: tag + firstLinePreview(body, 110);
+		event = insertEvent(conn, channel, EventType.MESSAGE_POSTED, actorId, null, actorId + ": " + preview, details,
+				new ArrayList<>(mentions), now);
+		touchChannel(conn, channel, now);
+		if (!TigerTeamModel.OPERATOR_ACTOR.equals(actorId)) {
+			touchMemberSeen(conn, channel, actorId, now);
+		}
+		emitted.add(new StoreMutation(event, false, null));
+		recordProcessedRequestInTx(conn, "postMessage", channel, Long.toString(event.seq()), event.seq(),
+				System.currentTimeMillis());
+		return event;
+	}
+
+	/** Which mentions mean the operator in this channel (TT-12d §2.6). */
+	private Predicate<String> operatorTokens(Connection conn, String channel) throws SQLException {
+		var name = operatorName(conn);
+		String alias = name == null ? "" : name.operatorAlias();
+		var members = alias.isEmpty() ? Set.<String> of() : OperatorNames.memberKeys(OperatorNamesStore.holders(conn, 0)
+				.stream().filter(holder -> holder.channel().equals(channel)).toList());
+		return token -> OperatorNames.meansOperator(token, alias, members);
+	}
+
+	/** True if nobody except the operator is mentioned. */
+	private static boolean mentionsNoAgent(Collection<String> mentions) {
+		return mentions == null || mentions.stream().allMatch(TigerTeamModel.OPERATOR_ACTOR::equalsIgnoreCase);
 	}
 
 	private static boolean containsIgnoreCase(Collection<String> items, String candidate) {
@@ -5313,8 +6285,8 @@ public class TigerTeamStore implements AutoCloseable {
 			}
 		}
 
-		if ((existingMentions == null || existingMentions.isEmpty()) && result.isEmpty()
-				&& summary.coordinatorId() != null && !summary.coordinatorId().isBlank()) {
+		if (mentionsNoAgent(existingMentions) && result.isEmpty() && summary.coordinatorId() != null
+				&& !summary.coordinatorId().isBlank()) {
 			result.add("coordinator");
 		}
 		return List.copyOf(result);
@@ -5745,14 +6717,13 @@ public class TigerTeamStore implements AutoCloseable {
 	}
 
 	/**
-	 * A top-level message the operator wrote without naming anybody, such as a quick "Hi" from the
-	 * console. The coordinator answers for the channel, so it is woken. Messages the server writes
-	 * under the operator's name are housekeeping and wake nobody.
+	 * A top-level message the operator wrote without naming any agent, such as a quick "Hi" from
+	 * the console. The coordinator answers for the channel, so it is woken. Messages the server
+	 * writes under the operator's name are housekeeping and wake nobody.
 	 */
 	static boolean isUnaddressedOperatorMessage(ChannelEvent ev) {
 		return ev.type() == EventType.MESSAGE_POSTED && TigerTeamModel.OPERATOR_ACTOR.equals(ev.actorId())
-				&& (ev.mentions() == null || ev.mentions().isEmpty()) && ev.threadSeq() <= 0L
-				&& !ClusterHistory.housekeeping(ev)
+				&& mentionsNoAgent(ev.mentions()) && ev.threadSeq() <= 0L && !ClusterHistory.housekeeping(ev)
 				&& !(ev.details() != null && "TASK".equals(ev.details().get("kind")));
 	}
 
@@ -6631,8 +7602,8 @@ public class TigerTeamStore implements AutoCloseable {
 			}
 			try (PreparedStatement ps = conn.prepareStatement("""
 					INSERT OR REPLACE INTO processed_requests (
-						request_id, op, channel, target_id, result_version, response_json, created_ms
-					) VALUES (?, ?, ?, ?, ?, '', ?)
+						request_id, op, channel, target_id, result_version, response_json, created_ms, claims_sha256
+					) VALUES (?, ?, ?, ?, ?, '', ?, ?)
 					""")) {
 				ps.setString(1, pr.requestId());
 				ps.setString(2, pr.op() != null ? pr.op() : "");
@@ -6640,6 +7611,7 @@ public class TigerTeamStore implements AutoCloseable {
 				ps.setString(4, pr.targetId() != null ? pr.targetId() : "");
 				ps.setLong(5, pr.resultVersion());
 				ps.setLong(6, pr.createdAtMs());
+				ps.setString(7, pr.claimsSha256());
 				ps.executeUpdate();
 			}
 		}
@@ -6648,11 +7620,11 @@ public class TigerTeamStore implements AutoCloseable {
 	private static List<ProcessedRequestRecord> readProcessedRequestsInTx(Connection conn) throws SQLException {
 		List<ProcessedRequestRecord> out = new ArrayList<>();
 		try (PreparedStatement ps = conn.prepareStatement(
-				"SELECT request_id, op, channel, target_id, result_version, created_ms FROM processed_requests");
+				"SELECT request_id, op, channel, target_id, result_version, created_ms, claims_sha256 FROM processed_requests");
 				ResultSet rs = ps.executeQuery()) {
 			while (rs.next()) {
 				out.add(new ProcessedRequestRecord(rs.getString(1), rs.getString(2), rs.getString(3), rs.getString(4),
-						rs.getLong(5), rs.getLong(6)));
+						rs.getLong(5), rs.getLong(6), rs.getString(7)));
 			}
 		}
 		return out;
@@ -6708,8 +7680,16 @@ public class TigerTeamStore implements AutoCloseable {
 	private void createChannelInternal(
 		Connection conn, String channel, String description, String creator, String initialPlanContent,
 		List<StoreMutation> emitted) throws SQLException {
+		createChannelInternal(conn, channel, description, creator, initialPlanContent, emitted, false);
+	}
+
+	/** {@code verbatimPlan}: a signed plan is stored as it is, without trimming. */
+	private void createChannelInternal(
+		Connection conn, String channel, String description, String creator, String initialPlanContent,
+		List<StoreMutation> emitted, boolean verbatimPlan) throws SQLException {
 		String now = Instant.now().toString();
-		String desc = nonBlankOr(description, "Multi-agent collaboration channel #" + channel);
+		String desc = verbatimPlan ? description
+				: nonBlankOr(description, "Multi-agent collaboration channel #" + channel);
 		try (PreparedStatement ps = conn.prepareStatement("""
 				INSERT INTO channels (name, description, coordinator_id, created_at, updated_at)
 				VALUES (?, ?, NULL, ?, ?)
@@ -6725,8 +7705,8 @@ public class TigerTeamStore implements AutoCloseable {
 				"Created channel #" + channel, Map.of("description", desc), List.of(), now);
 		emitted.add(new StoreMutation(createdEv, true, null));
 
-		String seedPlan = nonBlankOr(initialPlanContent, "# " + channel + " — Master Coordination Plan\n\n"
-				+ "- **Channel:** `" + channel + "`\n"
+		String seedPlan = verbatimPlan ? initialPlanContent : nonBlankOr(initialPlanContent, "# " + channel
+				+ " — Master Coordination Plan\n\n" + "- **Channel:** `" + channel + "`\n"
 				+ "- **Owner Role:** `COORDINATOR` (write authority moves automatically when the coordinator changes)\n\n"
 				+ "## Goals & Milestones\n\n" + "_Owned and maintained by the active channel coordinator._\n");
 		upsertDocumentInternal(conn, channel, TigerTeamModel.PLAN_DOC, "text/markdown", seedPlan, 0L,
@@ -7116,8 +8096,13 @@ public class TigerTeamStore implements AutoCloseable {
 		Map<String, Object> details, List<String> mentions, String now, boolean housekeeping) throws SQLException {
 		Map<String, Object> stored = details != null ? new LinkedHashMap<>(details) : new LinkedHashMap<>();
 		// The server also uses the operator's name for what it does by itself.
-		if (TigerTeamModel.OPERATOR_ACTOR.equals(actorId) && !housekeeping)
+		if (TigerTeamModel.OPERATOR_ACTOR.equals(actorId) && !housekeeping) {
 			OperatorAuth.mark(stored);
+			// §4: whatever path an unsigned operator write took, it is refused once a Creator key exists.
+			if (OperatorAuth.unsigned(stored) && operatorLockedInTx(conn))
+				throw new SecurityException(
+						OperatorRoutes.SIGNATURE_REQUIRED + ": " + OperatorRoutes.SIGNATURE_REQUIRED_TEXT);
+		}
 		String detailsJson = toJson(stored);
 		String mentionsJson = toJson(mentions != null ? mentions : List.of());
 		long seq;
@@ -7400,7 +8385,8 @@ public class TigerTeamStore implements AutoCloseable {
 	}
 
 	static Set<String> extractMentions(String body, List<String> explicit, Set<String> knownChannelMembers) {
-		return resolveExtractedMentions(parseMarkdownMentionCandidates(body), explicit, knownChannelMembers);
+		return resolveExtractedMentions(parseMarkdownMentionCandidates(body), explicit, knownChannelMembers,
+				token -> OperatorNames.meansOperator(token, "", Set.of()));
 	}
 
 	static ParsedMarkdownMentions parseMarkdownMentionCandidates(String body) {
@@ -7423,7 +8409,8 @@ public class TigerTeamStore implements AutoCloseable {
 	}
 
 	private static Set<String> resolveExtractedMentions(
-		ParsedMarkdownMentions parsed, List<String> explicit, Set<String> knownChannelMembers) {
+		ParsedMarkdownMentions parsed, List<String> explicit, Set<String> knownChannelMembers,
+		Predicate<String> meansOperator) {
 		Map<String, String> canonicalByLower = new HashMap<>();
 		for (String reserved : RESERVED_MENTION_TARGETS) {
 			canonicalByLower.put(reserved, reserved);
@@ -7442,8 +8429,9 @@ public class TigerTeamStore implements AutoCloseable {
 			for (String m : explicit) {
 				if (m != null && !m.isBlank()) {
 					String cleaned = m.trim().startsWith("@") ? m.trim().substring(1) : m.trim();
-					if (AGENT_ID_PATTERN.matcher(cleaned).matches()
-							&& !TigerTeamModel.OPERATOR_ACTOR.equalsIgnoreCase(cleaned)) {
+					if (meansOperator.test(cleaned)) {
+						out.add(TigerTeamModel.OPERATOR_ACTOR);
+					} else if (AGENT_ID_PATTERN.matcher(cleaned).matches()) {
 						String canonical = canonicalByLower.get(cleaned.toLowerCase(Locale.ROOT));
 						out.add(canonical != null ? canonical : cleaned);
 					}
@@ -7460,23 +8448,22 @@ public class TigerTeamStore implements AutoCloseable {
 				continue;
 			}
 			String raw = c.rawToken();
-			if (!TigerTeamModel.OPERATOR_ACTOR.equalsIgnoreCase(raw)) {
-				String exactKnown = canonicalByLower.get(raw.toLowerCase(Locale.ROOT));
-				if (exactKnown != null) {
-					out.add(exactKnown);
-					lastAcceptedMentionEnd = c.rawEnd();
-					continue;
-				}
+			String exactKnown = meansOperator.test(raw) ? TigerTeamModel.OPERATOR_ACTOR
+					: canonicalByLower.get(raw.toLowerCase(Locale.ROOT));
+			if (exactKnown != null) {
+				out.add(exactKnown);
+				lastAcceptedMentionEnd = c.rawEnd();
+				continue;
 			}
 			String trimmed = raw;
 			while (trimmed.endsWith(".")) {
 				trimmed = trimmed.substring(0, trimmed.length() - 1);
 			}
-			if (trimmed.isEmpty() || !AGENT_ID_PATTERN.matcher(trimmed).matches()
-					|| TigerTeamModel.OPERATOR_ACTOR.equalsIgnoreCase(trimmed)) {
+			if (trimmed.isEmpty() || !AGENT_ID_PATTERN.matcher(trimmed).matches()) {
 				continue;
 			}
-			String canonical = canonicalByLower.get(trimmed.toLowerCase(Locale.ROOT));
+			String canonical = meansOperator.test(trimmed) ? TigerTeamModel.OPERATOR_ACTOR
+					: canonicalByLower.get(trimmed.toLowerCase(Locale.ROOT));
 			String accepted = null;
 			if (canonical != null) {
 				accepted = canonical;
@@ -7493,11 +8480,10 @@ public class TigerTeamStore implements AutoCloseable {
 
 		// P2-1 Option (a): accept standalone `@<target>` inline code spans ONLY when they name a member or reserved target.
 		for (String inlineToken : parsed.inlineCodeSingleMentions()) {
-			if (!TigerTeamModel.OPERATOR_ACTOR.equalsIgnoreCase(inlineToken)) {
-				String canonical = canonicalByLower.get(inlineToken.toLowerCase(Locale.ROOT));
-				if (canonical != null) {
-					out.add(canonical);
-				}
+			String canonical = meansOperator.test(inlineToken) ? TigerTeamModel.OPERATOR_ACTOR
+					: canonicalByLower.get(inlineToken.toLowerCase(Locale.ROOT));
+			if (canonical != null) {
+				out.add(canonical);
 			}
 		}
 		return out;
@@ -8638,14 +9624,14 @@ public class TigerTeamStore implements AutoCloseable {
 
 				List<ProcessedRequestRecord> processedReqs = new ArrayList<>();
 				try (PreparedStatement ps = conn.prepareStatement("""
-						SELECT request_id, op, channel, target_id, result_version, created_ms
+						SELECT request_id, op, channel, target_id, result_version, created_ms, claims_sha256
 						FROM processed_requests
 						ORDER BY created_ms DESC
 						LIMIT 4096
 						"""); ResultSet rs = ps.executeQuery()) {
 					while (rs.next()) {
 						processedReqs.add(new ProcessedRequestRecord(rs.getString(1), rs.getString(2), rs.getString(3),
-								rs.getString(4), rs.getLong(5), rs.getLong(6)));
+								rs.getString(4), rs.getLong(5), rs.getLong(6), rs.getString(7)));
 					}
 				}
 
@@ -8653,6 +9639,17 @@ public class TigerTeamStore implements AutoCloseable {
 				List<ReplicatedReservedMember> reserved = ReservedMembers.list(conn);
 				var approvalRows = ApprovalStore.export(conn, request == null ? null : request.version());
 				var carriedRows = CarriedItems.export(conn, request == null ? null : request.version());
+				// TT-12c §2.1.5: all key rows in a snapshot. A delta always names the digest, and brings
+				// the rows only to a replica that reported another one. A replica older than TT-12c gets none.
+				String operatorDigest = OperatorKeys.digest(conn);
+				var operatorRows = request == null
+						|| request.operatorDigest() != null && !request.operatorDigest().equals(operatorDigest)
+								? OperatorKeys.all(conn) : null;
+				// The names in the same way, but without a digest in the answer.
+				var operatorNames = OperatorNamesStore.exportRows(conn);
+				if (request != null && (request.namesDigest() == null
+						|| request.namesDigest().equals(OperatorNamesStore.digest(operatorNames))))
+					operatorNames = null;
 				// Terms change only with the epoch. A replica that names ours has them all.
 				var terms = request != null && request.term() != null ? null : ClusterHistory.export(conn, hubEpoch);
 
@@ -8669,7 +9666,8 @@ public class TigerTeamStore implements AutoCloseable {
 							omitTasks ? null : taskState.ancestors(), replica.version(), replica.error(), reserved,
 							request.version(), request.seq(), omitTasks, List.copyOf(changed.keySet()),
 							ReplicaDelta.digest(conn), terms, replica.quietProgress(), approvalRows.records(),
-							approvalRows.sessions(), approvalRows.policies(), approvalRows.ids(), carriedRows);
+							approvalRows.sessions(), approvalRows.policies(), approvalRows.ids(), carriedRows,
+							operatorRows, operatorDigest, operatorNames);
 				}
 				return new ClusterSnapshot(hubNodeId, hubEpoch, maxSeq, dataDirPath.toString(), exportedClusterId,
 						exportedStorageId, channels, members, memberTokenHashes, documents, events, voters,
@@ -8678,7 +9676,7 @@ public class TigerTeamStore implements AutoCloseable {
 						taskState.stamp().taskRevision(), taskState.stamp().taskDigest(), taskState.history(),
 						taskState.ancestors(), replica.version(), replica.error(), reserved, terms,
 						replica.quietProgress(), approvalRows.records(), approvalRows.sessions(),
-						approvalRows.policies(), carriedRows);
+						approvalRows.policies(), carriedRows, operatorRows, operatorNames);
 			} finally {
 				conn.rollback();
 			}
@@ -8697,6 +9695,30 @@ public class TigerTeamStore implements AutoCloseable {
 	 * already-current replicas from rejected stale leaders.
 	 */
 	public SnapshotImportOutcome importClusterSnapshotWithOutcome(ClusterSnapshot snapshot) {
+		var outcome = importSnapshotRows(snapshot);
+		if (outcome == SnapshotImportOutcome.APPLIED || outcome == SnapshotImportOutcome.ALREADY_CURRENT)
+			afterOperatorImport(snapshot.operatorKeys());
+		return outcome;
+	}
+
+	/**
+	 * S-1: the rows are committed first, then the trust file follows them. A failure here leaves
+	 * the import in place, and the next start or import tries again.
+	 */
+	private void afterOperatorImport(List<OperatorKeys.PairedOperatorKey> rows) {
+		if (rows == null || rows.isEmpty())
+			return;
+		try {
+			var out = reconcileOperatorTrust();
+			if (out.keyConflict())
+				LOG.warn("More than one operator root is active in this cluster. This machine trusts none of them, "
+						+ "and operator writes stay locked until one root is chosen.");
+		} catch (RuntimeException e) {
+			LOG.error("Cannot reconcile the trusted operator root after an import: " + e.getMessage());
+		}
+	}
+
+	private SnapshotImportOutcome importSnapshotRows(ClusterSnapshot snapshot) {
 		if (snapshot == null) {
 			return SnapshotImportOutcome.REJECTED_STALE;
 		}
@@ -8896,6 +9918,8 @@ public class TigerTeamStore implements AutoCloseable {
 						ReservedMembers.replace(conn, snapshot.reservedMembers());
 						ApprovalStore.install(conn, snapshot.approvalRows());
 						CarriedItems.install(conn, snapshot.carriedItems());
+						mergeOperatorKeys(conn, snapshot.operatorKeys(), snapshot.clusterId());
+						mergeOperatorNames(conn, snapshot.operatorNames(), snapshot.clusterId());
 						var mirrors = mirrorHashes(conn);
 						var installed = finishImport(conn, snapshot, incomplete, true);
 						tx.finish();
@@ -8938,6 +9962,9 @@ public class TigerTeamStore implements AutoCloseable {
 					installSmallTables(conn, snapshot, keptIdentities);
 					ApprovalStore.install(conn, snapshot.approvalRows());
 					CarriedItems.install(conn, snapshot.carriedItems());
+					// Never deleted with the other tables: a snapshot only adds keys and revocations.
+					mergeOperatorKeys(conn, snapshot.operatorKeys(), snapshot.clusterId());
+					mergeOperatorNames(conn, snapshot.operatorNames(), snapshot.clusterId());
 
 					long importedMaxSeq = ordered.isEmpty() ? 0L : ordered.get(ordered.size() - 1).seq();
 					boolean seqVerified = (importedMaxSeq == snapshot.globalLastSeq());
@@ -9013,6 +10040,13 @@ public class TigerTeamStore implements AutoCloseable {
 	}
 
 	Outcome importDelta(ClusterDelta delta, ReplicaDelta.Request sent) throws SQLException {
+		var outcome = importDeltaRows(delta, sent);
+		if (outcome == Outcome.APPLIED)
+			afterOperatorImport(delta.operatorKeys());
+		return outcome;
+	}
+
+	private Outcome importDeltaRows(ClusterDelta delta, ReplicaDelta.Request sent) throws SQLException {
 		if (delta.hubEpoch() != sent.epoch() || delta.sinceSeq() != sent.seq() || delta.sinceVersion() != sent.version()
 				|| delta.stateVersion() <= sent.version() || delta.globalLastSeq() < sent.seq()
 				|| storageInstanceId.equals(delta.hubStorageInstanceId()) || delta.events() == null
@@ -9088,6 +10122,9 @@ public class TigerTeamStore implements AutoCloseable {
 				if (!ApprovalStore.install(conn, delta.approvalRows()))
 					return Outcome.FULL;
 				CarriedItems.install(conn, delta.carriedItems());
+				mergeOperatorKeys(conn, delta.operatorKeys(), null);
+				mergeOperatorNames(conn, delta.operatorNames(), null);
+				operatorDigestMatches(conn, delta);
 				boolean replace = action == TigerTeamTaskReplication.Import.REPLACE;
 				boolean tasksFollow = replace || keptTasksFollow(conn, local, rows);
 				if (replace)
@@ -9118,6 +10155,29 @@ public class TigerTeamStore implements AutoCloseable {
 			}
 		}
 	}
+
+	/**
+	 * A replica that keeps a revocation its Hub has not, or a row the Hub lost, cannot match. A
+	 * snapshot would not change that, because import never takes rows away. So it only warns, once
+	 * for each pair of digests.
+	 */
+	private void operatorDigestMatches(Connection conn, ClusterDelta delta) throws SQLException {
+		if (delta.operatorDigest() == null)
+			return;
+		String local = OperatorKeys.digest(conn);
+		if (local.equals(delta.operatorDigest()))
+			return;
+		String pair = local + "/" + delta.operatorDigest();
+		if (!pair.equals(lastOperatorDigestWarning)) {
+			lastOperatorDigestWarning = pair;
+			LOG.warnf(
+					"The operator keys of this machine differ from those of the Hub at epoch %d (local %s, Hub %s). "
+							+ "This machine keeps every key and revocation it has seen.",
+					delta.hubEpoch(), local, delta.operatorDigest());
+		}
+	}
+
+	private volatile String lastOperatorDigestWarning;
 
 	private static boolean keptTasksFollow(
 		Connection conn, TigerTeamTaskReplication.State local, ClusterSnapshot snapshot) throws SQLException {

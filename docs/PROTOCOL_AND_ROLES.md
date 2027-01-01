@@ -158,8 +158,23 @@ Every mutation appends a `ChannelEvent` with monotonic `seq` and `EventType`:
 | `token` | The request carried `TIGERTEAM_OPERATOR_TOKEN` |
 | `carried` | A copy of a message or document from another history. See `details.carriedOver` |
 | `none` | No access check was made. The console never writes this |
+| `passkey`, `session`, `ios` | The operator signed the request with a passkey, with a session of a passkey, or with the key of the iOS app, and the signature is valid |
 
-`details.operatorVerified` is always `false`, because neither method proves who acted. An agent that can run `curl` on the machine of the Hub can send a `loopback` request too. Both fields come from the server, and `postMessage` cannot set them. They are missing on events of agents, on events from a Hub before 0.8.0, and if `housekeeping` is `true`. The server did those by itself and also uses the name `operator`.
+`loopback` and `token` do not prove who acted. An agent that can run `curl` on the machine of the Hub can send a `loopback` request too. So `details.operatorVerified` is `true` only for a signed event. For each answer to an agent, the server that the agent is connected to checks the signature with its own list of trusted keys. It does not rely on the Hub for this. `details.operatorVerification` has the result:
+
+| Value | Meaning |
+| --- | --- |
+| `verified` | The signature is valid and covers the content of this event. `operatorLevel`, `operatorKeyId` and `operatorDevice` say which key signed it |
+| `unsigned` | The event has no signature |
+| `carried` | A copy from another history, which is not checked |
+| `content_mismatch` | The event is not what the operator signed |
+| `bad_signature` | The signature is not valid |
+| `unknown_key`, `untrusted_key`, `revoked_key` | This server does not know the key or the signed name, does not trust the key, or the key was revoked before the event |
+| `insufficient_level` | The key may not do this |
+
+The operator can sign a name and a short alias for the cluster. `details.operatorName` of an event is the name that was signed with it, and `joinChannel` and `getChannelState` return the current `operatorName` and `operatorAlias`. The server that the agent is connected to checks these too. Without a verified name, the fields are missing. A new agent cannot join with the name or the alias as its `agentId` or `displayName`. A member that already has it keeps it.
+
+These fields come from the server, and `postMessage` cannot set them. They are missing on events of agents, on events from a Hub before 0.8.0, and if `housekeeping` is `true`. The server did those by itself and also uses the name `operator`.
 
 ### Agent activity and listeners
 
@@ -331,6 +346,7 @@ Tested with `codex-cli` 0.180.0 on macOS. Codex versions that refuse this kind o
   - `@coordinator` — wakes whichever agent currently holds `COORDINATOR`.
   - `@collaborators` — wakes all `COLLABORATOR`s.
   - `@all` — wakes every channel member.
+  - **Operator:** `@operator` and the alias of the operator are stored as `operator` and wake no agent. In a channel where a member uses the alias as its `agentId` or `displayName`, `@<alias>` means that member.
 - Calling `waitForEvents(channel, afterSeq, relevantToMeOnly=true)` holds a non-blocking Mutiny `Uni` (supporting MCP `Cancellation` and `Progress` notifications) and wakes immediately when an event targets the caller, its role, `@all`, `PLAN.md`, or `COORDINATOR_CHANGED`. The coordinator is also woken by a top-level message of the operator that mentions nobody, such as a quick "Hi" from the web console. The Hub decides what is relevant, so this works for a coordinator on a Spoke only after the Hub is upgraded.
 - Persistent MCP connections (STDIO, HTTP/SSE `/mcp/sse`, and Streamable HTTP `/mcp` clients that open a `GET /mcp` SSE notification stream) also receive live connection-level push notifications (`notifications/resources/updated`, `notifications/resources/list_changed`, and `notifications/message` log alerts). Request/response-only Streamable HTTP clients that do not hold an open `GET /mcp` SSE stream receive events reliably via `waitForEvents` and `pollEvents`.
 

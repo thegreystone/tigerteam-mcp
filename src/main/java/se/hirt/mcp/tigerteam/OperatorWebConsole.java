@@ -68,6 +68,8 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * Zero-dependency localhost Slack-style Operator Workspace ({@code http://127.0.0.1:8089/}) and
@@ -89,16 +91,57 @@ public class OperatorWebConsole {
 
 	static final String WORKSPACE_ROOT_HTML_MARKER = "id=\"paneThread\"";
 
-	private static final String CONSOLE_CSP = "default-src 'self'; style-src 'unsafe-inline'; "
-			+ "script-src 'unsafe-inline'; img-src 'self'; connect-src 'self'; "
-			+ "frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
-
 	private record ConsoleIconAsset(String contentType, byte[] bytes) {
 	}
 
 	private static final String INDEX_HTML = loadConsoleIndexHtml();
 
+	private static final Pattern INLINE_SCRIPT = Pattern.compile("<script(\\s[^>]*)?>(.*?)</script>",
+			Pattern.DOTALL | Pattern.CASE_INSENSITIVE);
+
+	/**
+	 * TT-12c §2.3.1: scripts only from this origin and the console's own inline script, named by
+	 * its hash, so a script that an attacker gets into the page does not run.
+	 */
+	static final String CONSOLE_CSP = "default-src 'self'; style-src 'unsafe-inline'; script-src 'self'"
+			+ inlineScriptHashes(INDEX_HTML) + "; img-src 'self'; connect-src 'self'; "
+			+ "frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
+
+	/**
+	 * {@code 'sha256-…'} for each inline script, each preceded by a space. A browser turns CRLF and
+	 * CR into LF before it hashes a script, and the page of a Windows checkout has CRLF (T-103).
+	 */
+	static String inlineScriptHashes(String html) {
+		StringBuilder out = new StringBuilder();
+		Matcher m = INLINE_SCRIPT.matcher(html);
+		while (m.find()) {
+			String attributes = m.group(1) == null ? "" : m.group(1).toLowerCase(Locale.ROOT);
+			if (attributes.contains("src="))
+				continue;
+			String script = m.group(2).replace("\r\n", "\n").replace('\r', '\n');
+			byte[] hash = TigerTeamTaskReplication.sha().digest(script.getBytes(StandardCharsets.UTF_8));
+			out.append(" 'sha256-").append(Base64.getEncoder().encodeToString(hash)).append('\'');
+		}
+		return out.toString();
+	}
+
 	private static final Map<String, ConsoleIconAsset> CONSOLE_ICONS = loadConsoleIcons();
+	/** The console's own scripts (#5355). One that this build does not have is not served. */
+	static final List<String> CONSOLE_SCRIPT_NAMES = List.of("/operator-auth.js", "/operator-notifications.js",
+			"/operator-pairing.js");
+	private static final Map<String, byte[]> CONSOLE_SCRIPTS = loadConsoleScripts();
+
+	private static Map<String, byte[]> loadConsoleScripts() {
+		Map<String, byte[]> out = new LinkedHashMap<>();
+		for (String name : CONSOLE_SCRIPT_NAMES)
+			try (InputStream in = OperatorWebConsole.class.getResourceAsStream(name)) {
+				if (in != null)
+					out.put(name, in.readAllBytes());
+			} catch (IOException e) {
+				throw new IllegalStateException("Failed to load " + name, e);
+			}
+		return Map.copyOf(out);
+	}
 
 	private static String loadConsoleIndexHtml() {
 		return new String(loadClasspathBytes("/tigerteam-console.html"), StandardCharsets.UTF_8);
@@ -147,13 +190,59 @@ public class OperatorWebConsole {
 	@Inject
 	ObjectMapper mapper;
 
+	@Inject
+	OperatorLoopback loopback;
+
+	@Inject
+	OperatorRoutes operatorRoutes;
+
 	void registerRoutes(
 		@Observes
 		Router router) {
-		BodyHandler bodyHandler = BodyHandler.create().setBodyLimit(4L * 1024L * 1024L);
+		mount(router, false);
+	}
 
+	/**
+	 * The console's routes for a paired phone, on the TLS listener (c1d-3c-2, #5558 item 3). The
+	 * page, its scripts and icons, and the retry of a copy on this machine stay on loopback. Every
+	 * request here is marked first, so a route that the gate does not cover refuses it.
+	 */
+	void mountPhone(Router router) {
+		router.route().handler(ctx -> {
+			ctx.put(OperatorRoutes.PHONE_SURFACE, Boolean.TRUE);
+			ctx.next();
+		});
+		// Three routes: Vert.x reads the body only in a route of its own, after the limit and before the check.
+		router.routeWithRegex(PHONE_PATHS).handler(operatorRoutes::phoneLimit);
+		router.routeWithRegex(PHONE_PATHS).handler(BodyHandler.create().setBodyLimit(OperatorRoutes.MAX_PHONE_BODY));
+		router.routeWithRegex(PHONE_PATHS).handler(operatorRoutes::phoneRead);
+		mount(router, true);
+		operatorRoutes.mountPhone(router);
+	}
+
+	/** The paths of the phone's surface, each checked once by the gate. */
+	static final String PHONE_PATHS = "^/api/(channels(/.*)?|agents|events/stream|machines/[^/]+/forget"
+			+ "|operator/(status|devices|devices/revoke|name))$";
+
+	private void mount(Router router, boolean phone) {
+		BodyHandler bodyHandler = BodyHandler.create().setBodyLimit(4L * 1024L * 1024L);
+		if (!phone)
+			mountPage(router);
+		mountApi(router, bodyHandler, phone);
+	}
+
+	private void mountPage(Router router) {
 		router.get("/").handler(ctx -> {
 			if (!authorizeOperator(ctx, false)) {
+				return;
+			}
+			String location = localhostRedirect(ctx.request().getHeader("Host"), ctx.request().query(),
+					loopback.passkeysAllowed() ? loopback.port() : 0);
+			if (location != null) {
+				// R-4 #4: a passkey belongs to localhost, so the page is used only there.
+				ctx.response().setStatusCode(307).putHeader("Location", location).putHeader("Cache-Control", "no-store")
+						.putHeader("X-Content-Type-Options", "nosniff").putHeader("Referrer-Policy", "no-referrer")
+						.end();
 				return;
 			}
 			ctx.response().putHeader("Content-Type", "text/html; charset=utf-8").putHeader("X-Frame-Options", "DENY")
@@ -171,6 +260,17 @@ public class OperatorWebConsole {
 					.putHeader("Content-Security-Policy", CONSOLE_CSP).end(Buffer.buffer(asset.bytes()));
 		}));
 
+		CONSOLE_SCRIPTS.forEach((routePath, bytes) -> router.get(routePath).handler(ctx -> {
+			if (!authorizeOperator(ctx, false)) {
+				return;
+			}
+			ctx.response().putHeader("Content-Type", "text/javascript; charset=utf-8")
+					.putHeader("Cache-Control", "no-cache").putHeader("X-Content-Type-Options", "nosniff")
+					.putHeader("Referrer-Policy", "no-referrer").end(Buffer.buffer(bytes));
+		}));
+	}
+
+	private void mountApi(Router router, BodyHandler bodyHandler, boolean phone) {
 		router.get("/api/channels").handler(ctx -> {
 			if (!authorizeOperator(ctx, false)) {
 				return;
@@ -212,6 +312,9 @@ public class OperatorWebConsole {
 			if (!authorizeOperator(ctx, true)) {
 				return;
 			}
+			if (operatorRoutes.handleSigned(ctx, "createChannel", null)) {
+				return;
+			}
 			runBlocking(ctx, () -> {
 				requireLocalHubForOperatorWrite();
 				Map<String, Object> body = parseBody(ctx);
@@ -230,12 +333,15 @@ public class OperatorWebConsole {
 				int recentLimit = parseNonNegativeBoundedIntParam(ctx.request().getParam("recentEventLimit"),
 						"recentEventLimit", 60, 200);
 				ChannelState state = store.getChannelState(channel, TigerTeamModel.OPERATOR_ACTOR, recentLimit);
-				writeJson(ctx, 200, state);
+				writeJson(ctx, 200, store.forConsole(state));
 			});
 		});
 
 		router.post("/api/channels/:channel/coordinator").handler(bodyHandler).handler(ctx -> {
 			if (!authorizeOperator(ctx, true)) {
+				return;
+			}
+			if (operatorRoutes.handleSigned(ctx, "setCoordinator", ctx.pathParam("channel"))) {
 				return;
 			}
 			runBlocking(ctx, () -> {
@@ -244,12 +350,16 @@ public class OperatorWebConsole {
 				Map<String, Object> body = parseBody(ctx);
 				ChannelState state = store.setCoordinator(channel, str(body.get("agentId")),
 						TigerTeamModel.OPERATOR_ACTOR, str(body.get("reason")));
-				writeJson(ctx, 200, state);
+				writeJson(ctx, 200, store.forConsole(state));
 			});
 		});
 
 		router.post("/api/channels/:channel/members/:agentId/remove").handler(bodyHandler).handler(ctx -> {
 			if (!authorizeOperator(ctx, true)) {
+				return;
+			}
+			if (operatorRoutes.handleSigned(ctx, "removeMember", ctx.pathParam("channel"),
+					Map.of("agentId", ctx.pathParam("agentId")))) {
 				return;
 			}
 			runBlocking(ctx, () -> {
@@ -259,12 +369,16 @@ public class OperatorWebConsole {
 						TigerTeamModel.OPERATOR_ACTOR, null, str(body.get("reason")),
 						str(body.get("expectedAgentGuid")));
 				eventHub.unbindDepartedSession(event);
-				writeJson(ctx, 200, event);
+				writeJson(ctx, 200, store.forConsole(event));
 			});
 		});
 
 		router.post("/api/channels/:channel/members/:agentId/reset-session").handler(bodyHandler).handler(ctx -> {
 			if (!authorizeOperator(ctx, true)) {
+				return;
+			}
+			if (operatorRoutes.handleSigned(ctx, "resetSession", ctx.pathParam("channel"),
+					Map.of("agentId", ctx.pathParam("agentId")))) {
 				return;
 			}
 			runBlocking(ctx, () -> {
@@ -284,6 +398,10 @@ public class OperatorWebConsole {
 			if (!authorizeOperator(ctx, true)) {
 				return;
 			}
+			if (operatorRoutes.handleSigned(ctx, "forgetMachine", "",
+					Map.of("storageInstanceId", ctx.pathParam("storageId")))) {
+				return;
+			}
 			runBlocking(ctx, () -> {
 				requireLocalHubForOperatorWrite();
 				String storage = ctx.pathParam("storageId");
@@ -293,17 +411,21 @@ public class OperatorWebConsole {
 		});
 
 		// The copy and its job are on this machine, so this one does not need the Hub.
-		router.post("/api/history-copies/retry").handler(bodyHandler).handler(ctx -> {
-			if (!authorizeOperator(ctx, true)) {
-				return;
-			}
-			runBlocking(ctx, () -> {
-				String file = str(parseBody(ctx).get("file"));
-				if (file == null || !cluster.carryOver().retry(file))
-					throw new IllegalArgumentException("No failed carry-over for this copy on this machine");
-				writeJson(ctx, 200, Map.of("file", file, "carryOver", CarryOver.WAITING));
+		if (!phone)
+			router.post("/api/history-copies/retry").handler(bodyHandler).handler(ctx -> {
+				if (!authorizeOperator(ctx, true)) {
+					return;
+				}
+				if (operatorRoutes.handleSignedRetry(ctx)) {
+					return;
+				}
+				runBlocking(ctx, () -> {
+					String file = str(parseBody(ctx).get("file"));
+					if (file == null || !cluster.carryOver().retry(file))
+						throw new IllegalArgumentException("No failed carry-over for this copy on this machine");
+					writeJson(ctx, 200, Map.of("file", file, "carryOver", CarryOver.WAITING));
+				});
 			});
-		});
 
 		router.get("/api/channels/:channel/reserved-members").handler(ctx -> {
 			if (!authorizeOperator(ctx, false)) {
@@ -315,6 +437,10 @@ public class OperatorWebConsole {
 
 		router.post("/api/channels/:channel/members/:agentId/release").handler(bodyHandler).handler(ctx -> {
 			if (!authorizeOperator(ctx, true)) {
+				return;
+			}
+			if (operatorRoutes.handleSigned(ctx, "releaseName", ctx.pathParam("channel"),
+					Map.of("agentId", ctx.pathParam("agentId")))) {
 				return;
 			}
 			runBlocking(ctx, () -> {
@@ -361,6 +487,9 @@ public class OperatorWebConsole {
 
 		router.post("/api/channels/:channel/locks/force-release").handler(bodyHandler).handler(ctx -> {
 			if (!authorizeOperator(ctx, true)) {
+				return;
+			}
+			if (operatorRoutes.handleSigned(ctx, "forceReleaseLock", ctx.pathParam("channel"))) {
 				return;
 			}
 			runBlocking(ctx, () -> {
@@ -452,6 +581,9 @@ public class OperatorWebConsole {
 			if (!authorizeOperator(ctx, true)) {
 				return;
 			}
+			if (operatorRoutes.handleSigned(ctx, "writeDocument", ctx.pathParam("channel"))) {
+				return;
+			}
 			runBlocking(ctx, () -> {
 				requireLocalHubForOperatorWrite();
 				String channel = ctx.pathParam("channel");
@@ -503,7 +635,7 @@ public class OperatorWebConsole {
 					resp.put("hasMore", page.hasMore());
 					resp.put("count", events.size());
 					resp.put("replicaLocal", cluster.mode() == ClusterMode.SPOKE);
-					resp.put("events", events);
+					resp.put("events", store.forConsole(events));
 					writeJson(ctx, 200, resp);
 				} else {
 					long afterSeq = parseNonNegativeLongParam(afterRaw, "afterSeq", 0L);
@@ -534,7 +666,7 @@ public class OperatorWebConsole {
 					resp.put("lastChannelSeq", lastChannelSeq);
 					resp.put("count", trimmed.size());
 					resp.put("hasMore", hasMore);
-					resp.put("events", trimmed);
+					resp.put("events", store.forConsole(trimmed));
 					writeJson(ctx, 200, resp);
 				}
 			});
@@ -542,6 +674,9 @@ public class OperatorWebConsole {
 
 		router.post("/api/channels/:channel/messages").handler(bodyHandler).handler(ctx -> {
 			if (!authorizeOperator(ctx, true)) {
+				return;
+			}
+			if (operatorRoutes.handleSigned(ctx, "postMessage", ctx.pathParam("channel"))) {
 				return;
 			}
 			runBlocking(ctx, () -> {
@@ -556,7 +691,7 @@ public class OperatorWebConsole {
 						: (replyToSeq != null ? "COMMENT" : "DIRECTIVE");
 				ChannelEvent ev = store.postMessage(channel, TigerTeamModel.OPERATOR_ACTOR, effectiveKind,
 						str(body.get("subject")), str(body.get("body")), mentions, replyToSeq, broadcast);
-				writeJson(ctx, 200, ev);
+				writeJson(ctx, 200, store.forConsole(ev));
 			});
 		});
 
@@ -582,7 +717,7 @@ public class OperatorWebConsole {
 				long afterSeq = parseNonNegativeLongParam(ctx.request().getParam("afterSeq"), "afterSeq", 0L);
 				int limit = parsePositiveBoundedIntParam(ctx.request().getParam("limit"), "limit", 200, 500);
 				ThreadView view = store.getThread(channel, threadSeq, afterSeq, limit);
-				writeJson(ctx, 200, view);
+				writeJson(ctx, 200, store.forConsole(view));
 			});
 		});
 
@@ -595,7 +730,16 @@ public class OperatorWebConsole {
 		}
 		String channelFilter = ctx.request().getParam("channel");
 		HttpServerResponse resp = ctx.response();
+		// c1d-3c-2: a phone's stream ends when its key is revoked or the root is reset.
+		String reader = ctx.get(OperatorRoutes.PHONE_READER);
+		Runnable recheck = reader == null ? () -> {
+		} : () -> ctx.vertx().executeBlocking(() -> cluster.operatorDispatcher().stillValid(reader), false)
+				.onSuccess(valid -> {
+					if (!valid && !finished(resp))
+						resp.end();
+				});
 		resp.setChunked(true);
+		resp.putHeader("X-Content-Type-Options", "nosniff");
 		resp.putHeader("Content-Type", "text/event-stream; charset=utf-8");
 		resp.putHeader("Cache-Control", "no-cache");
 
@@ -606,20 +750,33 @@ public class OperatorWebConsole {
 					&& !ev.channel().equalsIgnoreCase(channelFilter.trim())) {
 				return;
 			}
-			if (resp.closed()) {
+			if (finished(resp)) {
 				return;
 			}
 			try {
-				String payload = mapper.writeValueAsString(ev);
+				String payload = mapper.writeValueAsString(shown(ev));
 				resp.write("id: " + ev.seq() + "\nevent: tigerteam\ndata: " + payload + "\n\n");
 			} catch (Exception ignored) {
 			}
+			// After the event, which tells the phone why its stream ends.
+			Object type = ev.details() == null ? null : ev.details().get("eventType");
+			if (TigerTeamStore.DEVICE_REVOKED.equals(type) || OperatorEnrollment.RESET.equals(type))
+				recheck.run();
 		});
 		Runnable forgetResets = eventHub.subscribeResets(counter -> writeResets(resp, counter));
+		// Also without an event, as when the keys arrive in a copy of the Hub's state.
+		long timer = reader == null ? -1 : ctx.vertx().setPeriodic(PHONE_STREAM_RECHECK_MS, id -> recheck.run());
+		var ended = new java.util.concurrent.atomic.AtomicBoolean();
 		Runnable end = () -> {
+			if (!ended.compareAndSet(false, true))
+				return;
 			unsubscribe.run();
 			forgetResets.run();
+			if (timer >= 0)
+				ctx.vertx().cancelTimer(timer);
 		};
+		// claude-windows #5716: a revoked phone's stream ends, but its connection can stay open.
+		resp.endHandler(v -> end.run());
 		resp.closeHandler(v -> end.run());
 		resp.exceptionHandler(t -> end.run());
 		if (resp.closed()) {
@@ -632,12 +789,39 @@ public class OperatorWebConsole {
 			writeResets(resp, eventHub.appliedResets());
 	}
 
+	/** If the keys cannot be read now, the page still gets the event, but not as the operator's. */
+	private ChannelEvent shown(ChannelEvent event) {
+		try {
+			return store.forConsole(event);
+		} catch (RuntimeException e) {
+			return OperatorEventMatcher.project(event, OperatorEventMatcher.Proof.failed(OperatorIdentity.UNKNOWN_KEY),
+					true);
+		}
+	}
+
+	/** How often a phone's stream checks its key without an event. */
+	static final long PHONE_STREAM_RECHECK_MS = 15_000;
+
+	/** The stream was ended here or its connection closed: nothing more is written to it. */
+	private static boolean finished(HttpServerResponse resp) {
+		return resp.ended() || resp.closed();
+	}
+
 	private static void writeResets(HttpServerResponse resp, long counter) {
-		if (!resp.closed())
+		if (!finished(resp))
 			resp.write("event: history\ndata: {\"historyResets\":" + counter + "}\n\n");
 	}
 
 	private boolean authorizeOperator(RoutingContext ctx, boolean stateChanging) {
+		if (OperatorRoutes.onPhone(ctx)) {
+			// c1d-3c-2: a read was signed in its headers; a write goes on to its signed path or 401.
+			if (!stateChanging && ctx.get(OperatorRoutes.PHONE_READER) == null) {
+				OperatorRoutes.refuseOnPhone(ctx);
+				return false;
+			}
+			cluster.alone().demand();
+			return true;
+		}
 		String remoteIp = ctx.request().remoteAddress() != null ? ctx.request().remoteAddress().hostAddress() : null;
 		Optional<String> configuredOpToken = config.operatorToken().map(String::trim).filter(s -> !s.isEmpty());
 		OperatorAuthDecision decision = evaluateOperatorAccess(remoteIp, ctx.request().getHeader("Host"),
@@ -755,6 +939,10 @@ public class OperatorWebConsole {
 	private void approvalRoute(RoutingContext ctx, String action, List<String> fields) {
 		if (!authorizeOperator(ctx, true))
 			return;
+		String approvalId = ctx.pathParam("approvalId");
+		if (operatorRoutes.handleSigned(ctx, action.equals("resolve") ? "resolveApproval" : "setApprovalPolicy",
+				ctx.pathParam("channel"), approvalId == null ? Map.of() : Map.of("approvalId", approvalId)))
+			return;
 		runBlocking(ctx, () -> {
 			var body = parseBody(ctx);
 			Map<String, Object> args = new LinkedHashMap<>();
@@ -781,6 +969,19 @@ public class OperatorWebConsole {
 	private void taskRoute(RoutingContext ctx, String op, boolean mutation) {
 		if (!authorizeOperator(ctx, mutation))
 			return;
+		if (mutation) {
+			String action = switch (op) {
+			case "createTask" -> "task.create";
+			case "updateTask" -> "task.update";
+			case "transferTask" -> "task.transfer";
+			case "reorderTasks" -> "task.reorder";
+			default -> "task.useHub";
+			};
+			String id = ctx.pathParam("id");
+			if (operatorRoutes.handleSigned(ctx, action, ctx.pathParam("channel"),
+					id == null ? Map.of() : Map.of("taskId", id)))
+				return;
+		}
 		runBlocking(ctx, () -> {
 			if (mutation)
 				requireLocalHubForOperatorWrite();
@@ -846,7 +1047,18 @@ public class OperatorWebConsole {
 
 	private void runBlocking(RoutingContext ctx, ThrowingRunnable action) {
 		String method = ctx.get(OperatorAuth.METHOD_FIELD);
+		if (OperatorRoutes.onPhone(ctx) && ctx.get(OperatorRoutes.PHONE_READER) == null) {
+			// The phone's surface runs only signed writes, which never come here.
+			OperatorRoutes.refuseOnPhone(ctx);
+			return;
+		}
 		ctx.vertx().executeBlocking(() -> OperatorAuth.with(method, () -> {
+			// §4: a locked route takes an unsigned body only until the cluster has a Creator key.
+			if (OperatorRoutes.unsignedWrite(ctx) && store.operatorLocked()) {
+				writeJson(ctx, 401, Map.of("error", OperatorRoutes.SIGNATURE_REQUIRED_TEXT, "code",
+						OperatorRoutes.SIGNATURE_REQUIRED));
+				return null;
+			}
 			action.run();
 			return null;
 		})).onFailure(err -> {
@@ -868,12 +1080,24 @@ public class OperatorWebConsole {
 		if (ctx.response().ended()) {
 			return;
 		}
+		ctx.response().putHeader("X-Content-Type-Options", "nosniff");
 		try {
 			String json = mapper.writeValueAsString(payload);
 			ctx.response().setStatusCode(status).putHeader("Content-Type", "application/json; charset=utf-8").end(json);
 		} catch (Exception e) {
 			ctx.response().setStatusCode(500).end("{\"error\":\"serialization failed\"}");
 		}
+	}
+
+	/**
+	 * Where {@code GET /} goes when it was asked for by address ({@code 127.0.0.1} or
+	 * {@code [::1]}): {@code http://localhost:<port>/} with the same query, or null to serve the
+	 * page. {@code port} is 0 while this process does not own both loopback addresses.
+	 */
+	static String localhostRedirect(String hostHeader, String query, int port) {
+		if (port <= 0 || hostHeader == null || !OperatorLoopback.byAddress(extractHostPart(hostHeader)))
+			return null;
+		return "http://localhost:" + port + "/" + (query == null || query.isEmpty() ? "" : "?" + query);
 	}
 
 	private static String str(Object o) {

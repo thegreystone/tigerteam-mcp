@@ -55,9 +55,29 @@ final class ReplicaDelta {
 		APPLIED, ALREADY_CURRENT, RETRY, RETRY_TASKS, FULL, GAP, DIGEST_MISMATCH, LOCAL_HUB
 	}
 
-	record Request(long version, long seq, long epoch, String history, Long revision, String digest, String term) {
+	/**
+	 * @param operatorDigest
+	 *            the replica's {@code operatorDigest} (TT-12c §2.1.5), or null from a store older
+	 *            than TT-12c. The Hub sends its key rows only when it differs.
+	 * @param namesDigest
+	 *            the same for the names of the operator (TT-12d §2.3)
+	 */
+	record Request(long version, long seq, long epoch, String history, Long revision, String digest, String term,
+			String operatorDigest, String namesDigest) {
 		Request(long version, long seq, long epoch, String history, Long revision, String digest) {
 			this(version, seq, epoch, history, revision, digest, null);
+		}
+
+		Request(long version, long seq, long epoch, String history, Long revision, String digest, String term) {
+			this(version, seq, epoch, history, revision, digest, term, null, null);
+		}
+
+		Request withOperatorDigest(String operatorDigest) {
+			return new Request(version, seq, epoch, history, revision, digest, term, operatorDigest, namesDigest);
+		}
+
+		Request withNamesDigest(String namesDigest) {
+			return new Request(version, seq, epoch, history, revision, digest, term, operatorDigest, namesDigest);
 		}
 
 		Request {
@@ -72,7 +92,8 @@ final class ReplicaDelta {
 			var r = query.apply("taskRevision");
 			return new Request(Long.parseLong(query.apply("sinceVersion")), Long.parseLong(query.apply("sinceSeq")),
 					Long.parseLong(query.apply("sinceEpoch")), query.apply("taskHistory"),
-					r == null ? null : Long.valueOf(r), query.apply("taskDigest"), query.apply("term"));
+					r == null ? null : Long.valueOf(r), query.apply("taskDigest"), query.apply("term"),
+					query.apply("operatorDigest"), query.apply("namesDigest"));
 		}
 
 		static Request from(TigerTeamStore.ReplicaHead h, boolean stamp) {
@@ -84,6 +105,10 @@ final class ReplicaDelta {
 			String path = PATH + "?sinceVersion=" + version + "&sinceSeq=" + seq + "&sinceEpoch=" + epoch;
 			if (term != null)
 				path += "&term=" + URLEncoder.encode(term, StandardCharsets.UTF_8);
+			if (operatorDigest != null)
+				path += "&operatorDigest=" + URLEncoder.encode(operatorDigest, StandardCharsets.UTF_8);
+			if (namesDigest != null)
+				path += "&namesDigest=" + URLEncoder.encode(namesDigest, StandardCharsets.UTF_8);
 			return revision == null ? path : path + "&taskHistory=" + URLEncoder.encode(history, StandardCharsets.UTF_8)
 					+ "&taskRevision=" + revision + "&taskDigest=" + URLEncoder.encode(digest, StandardCharsets.UTF_8);
 		}

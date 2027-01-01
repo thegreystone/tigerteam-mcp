@@ -345,27 +345,37 @@ final class ApprovalStore {
 		String approvalId = trimmed(rawId);
 		String decision = decision(rawDecision, Set.of("ALLOW", "DENY"));
 		String why = note(reason);
+		return change("decide", (conn, now, emitted) -> operatorResolveInTx(conn, now, emitted, channel, approvalId,
+				decision, why, expectedFingerprint, addToList, via, hubEpoch));
+	}
+
+	/**
+	 * The body of {@link #operatorResolve}, inside the caller's write transaction. A signed
+	 * decision (§2.4.2) counts as much as one with the operator token.
+	 */
+	ApprovalRecord operatorResolveInTx(
+		Connection conn, long now, List<StoreMutation> emitted, String channel, String approvalId, String decision,
+		String why, String expectedFingerprint, boolean addToList, String via, Long hubEpoch) throws SQLException {
 		String actor = TigerTeamModel.OPERATOR_ACTOR;
-		return change("decide", (conn, now, emitted) -> {
-			Row earlier = replay(conn, channel, approvalId, actor, decision);
-			if (earlier != null)
-				return earlier.view();
-			requireGeneration(conn, decision, hubEpoch);
-			settleDue(conn, now, emitted);
-			Row row = require(conn, channel, approvalId);
-			requirePending(row);
-			if (decision.equals("ALLOW") && row.action()) {
-				requireFingerprint(row, expectedFingerprint);
-				if (store.config.approvalAllowRequiresOperatorToken() && !"console-token".equals(via))
-					throw new SecurityException(
-							"This server allows a tool call only with the operator token (TIGERTEAM_OPERATOR_TOKEN)");
-				if (addToList)
-					addExact(conn, row, now);
-			} else if (addToList)
-				throw new IllegalArgumentException("Only an allowed tool call can be added to the coordinator's list");
-			decide(conn, row, decision, actor, via, why, addToList, now, emitted);
-			return recorded(conn, channel, approvalId, actor, decision, now);
-		});
+		Row earlier = replay(conn, channel, approvalId, actor, decision);
+		if (earlier != null)
+			return earlier.view();
+		requireGeneration(conn, decision, hubEpoch);
+		settleDue(conn, now, emitted);
+		Row row = require(conn, channel, approvalId);
+		requirePending(row);
+		if (decision.equals("ALLOW") && row.action()) {
+			requireFingerprint(row, expectedFingerprint);
+			if (store.config.approvalAllowRequiresOperatorToken() && !"console-token".equals(via)
+					&& !OperatorAuth.signing())
+				throw new SecurityException(
+						"This server allows a tool call only with the operator token (TIGERTEAM_OPERATOR_TOKEN)");
+			if (addToList)
+				addExact(conn, row, now);
+		} else if (addToList)
+			throw new IllegalArgumentException("Only an allowed tool call can be added to the coordinator's list");
+		decide(conn, row, decision, actor, via, why, addToList, now, emitted);
+		return recorded(conn, channel, approvalId, actor, decision, now);
 	}
 
 	/**
@@ -493,44 +503,58 @@ final class ApprovalStore {
 		String mode = rawMode == null ? "" : rawMode.trim().toUpperCase(Locale.ROOT);
 		if (!Set.of(OPERATOR_ONLY, EXACT_LIST, COORDINATOR_ANY).contains(mode))
 			throw new IllegalArgumentException("mode must be OPERATOR_ONLY, EXACT_LIST or COORDINATOR_ANY");
-		return change("set the approval policy", (conn, now, emitted) -> {
-			store.requireChannelSummary(conn, channel);
-			String target = mode + "|" + (revision == null ? "" : revision.trim());
-			var dup = store.findProcessedRequestInTx(conn, TigerTeamStore.activeRequestId(), "setApprovalPolicy");
-			if (dup != null) {
-				if (!channel.equals(dup.channel()) || !target.equals(dup.targetId()))
-					throw new IllegalArgumentException("Request ID already used for another policy change");
-				return policy(conn, channel);
-			}
-			if (!mode.equals(OPERATOR_ONLY)
-					&& !policy(conn, channel).revision().equals(revision == null ? "" : revision.trim()))
-				throw new IllegalStateException("The approval policy or the Hub has changed since you read the policy."
-						+ " Read it again and then confirm the change");
-			String at = iso(now);
-			execute(conn,
-					"INSERT OR REPLACE INTO approval_policy(channel,mode,confirmed_epoch,updated_at) VALUES(?,?,?,?)",
-					channel, mode, epoch(conn), at);
-			for (String fingerprint : remove == null ? List.<String> of() : remove)
-				execute(conn, "DELETE FROM approval_policy_exact WHERE channel=? AND fingerprint=?", channel,
-						fingerprint);
-			String text = switch (mode) {
-			case OPERATOR_ONLY -> "Only the operator can allow tool calls. The coordinator can deny them.";
-			case EXACT_LIST -> "The coordinator can allow the exact tool calls on the operator's list.";
-			default -> "The coordinator can allow any tool call of another agent.";
-			};
-			Map<String, Object> details = new LinkedHashMap<>();
-			details.put("kind", "DECISION");
-			details.put("subject", "Approval policy: " + mode);
-			details.put("body", text);
-			details.put("approvalPolicy", Map.of("mode", mode, "resolvedVia", via, "confirmedEpoch", epoch(conn),
-					"removed", remove == null ? List.of() : List.copyOf(remove)));
-			var event = store.insertEvent(conn, channel, EventType.MESSAGE_POSTED, TigerTeamModel.OPERATOR_ACTOR, null,
-					"operator: [DECISION] Approval policy: " + mode, details, List.of("coordinator"), at);
-			store.touchChannel(conn, channel, at);
-			emitted.add(new StoreMutation(event, false, null));
-			TigerTeamStore.recordProcessedRequestInTx(conn, "setApprovalPolicy", channel, target, event.seq(), now);
+		return change("set the approval policy",
+				(conn, now, emitted) -> setPolicyInTx(conn, now, emitted, channel, mode, remove, revision, via));
+	}
+
+	/** The body of {@link #setPolicy}, inside the caller's write transaction. */
+	ApprovalPolicy setPolicyInTx(
+		Connection conn, long now, List<StoreMutation> emitted, String channel, String mode, List<String> remove,
+		String revision, String via) throws SQLException {
+		store.requireChannelSummary(conn, channel);
+		String target = mode + "|" + (revision == null ? "" : revision.trim());
+		var dup = store.findProcessedRequestInTx(conn, TigerTeamStore.activeRequestId(), "setApprovalPolicy");
+		if (dup != null) {
+			if (!channel.equals(dup.channel()) || !target.equals(dup.targetId()))
+				throw new IllegalArgumentException("Request ID already used for another policy change");
 			return policy(conn, channel);
-		});
+		}
+		if (!mode.equals(OPERATOR_ONLY)
+				&& !policy(conn, channel).revision().equals(revision == null ? "" : revision.trim()))
+			throw new IllegalStateException("The approval policy or the Hub has changed since you read the policy."
+					+ " Read it again and then confirm the change");
+		String at = iso(now);
+		execute(conn, "INSERT OR REPLACE INTO approval_policy(channel,mode,confirmed_epoch,updated_at) VALUES(?,?,?,?)",
+				channel, mode, epoch(conn), at);
+		for (String fingerprint : remove == null ? List.<String> of() : remove)
+			execute(conn, "DELETE FROM approval_policy_exact WHERE channel=? AND fingerprint=?", channel, fingerprint);
+		String text = switch (mode) {
+		case OPERATOR_ONLY -> "Only the operator can allow tool calls. The coordinator can deny them.";
+		case EXACT_LIST -> "The coordinator can allow the exact tool calls on the operator's list.";
+		default -> "The coordinator can allow any tool call of another agent.";
+		};
+		Map<String, Object> details = new LinkedHashMap<>();
+		details.put("kind", "DECISION");
+		details.put("subject", "Approval policy: " + mode);
+		details.put("body", text);
+		details.put("approvalPolicy", Map.of("mode", mode, "resolvedVia", via, "confirmedEpoch", epoch(conn), "removed",
+				remove == null ? List.of() : List.copyOf(remove)));
+		var event = store.insertEvent(conn, channel, EventType.MESSAGE_POSTED, TigerTeamModel.OPERATOR_ACTOR, null,
+				"operator: [DECISION] Approval policy: " + mode, details, List.of("coordinator"), at);
+		store.touchChannel(conn, channel, at);
+		emitted.add(new StoreMutation(event, false, null));
+		TigerTeamStore.recordProcessedRequestInTx(conn, "setApprovalPolicy", channel, target, event.seq(), now);
+		return policy(conn, channel);
+	}
+
+	/** What a signed setApprovalPolicy answers again for a copy of it. */
+	ApprovalPolicy policyInTx(Connection conn, String channel) throws SQLException {
+		return policy(conn, channel);
+	}
+
+	/** What a signed resolveApproval answers again for a copy of it. */
+	ApprovalRecord recordInTx(Connection conn, String channel, String approvalId) throws SQLException {
+		return require(conn, channel, approvalId).view();
 	}
 
 	private ApprovalPolicy policy(Connection conn, String channel) throws SQLException {
@@ -874,6 +898,9 @@ final class ApprovalStore {
 		if (!v.resolvedVia().isEmpty()) {
 			approval.put("resolvedBy", v.resolvedBy());
 			approval.put("resolvedVia", v.resolvedVia());
+			// What a signed decision is compared with (OperatorEventMatcher): the reason as given.
+			if (!v.resolutionReason().isEmpty())
+				approval.put("reason", v.resolutionReason());
 		}
 		if (v.grantEpoch() > 0) {
 			approval.put("grantEpoch", v.grantEpoch());

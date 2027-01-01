@@ -155,6 +155,10 @@ class JoinAnswerAndOperatorWakeTest {
 				{"type":"MESSAGE_POSTED","actorId":"operator","mentions":[],"details":{"kind":"CHAT"}}""");
 		assertTrue(TigerTeamWatch.legacyRelevant(hi, "MESSAGE_POSTED", "gemini", "gemini"));
 		assertFalse(TigerTeamWatch.legacyRelevant(hi, "MESSAGE_POSTED", "claude", "gemini"));
+		JsonNode own = mapper.readTree("""
+				{"type":"MESSAGE_POSTED","actorId":"operator","mentions":["operator"],"details":{"kind":"CHAT"}}""");
+		assertTrue(TigerTeamWatch.legacyRelevant(own, "MESSAGE_POSTED", "gemini", "gemini"));
+		assertFalse(TigerTeamWatch.legacyRelevant(own, "MESSAGE_POSTED", "claude", "gemini"));
 		JsonNode reply = mapper.readTree("""
 				{"type":"MESSAGE_POSTED","actorId":"operator","mentions":[],"details":{"threadSeq":4}}""");
 		assertFalse(TigerTeamWatch.legacyRelevant(reply, "MESSAGE_POSTED", "gemini", "gemini"));

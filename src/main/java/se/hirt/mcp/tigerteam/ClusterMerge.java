@@ -73,11 +73,15 @@ final class ClusterMerge {
 	 * and reports the version of the rows it holds, see {@link ClusterVoters}. 3: as Hub, it also
 	 * takes over the messages and documents of a history that gave way, see {@link CarryOver}. 4:
 	 * and its tasks, see {@link CarriedTasks}. 5: it reports its machine key and operator addresses
-	 * in heartbeats, see {@link MachineIdentityKey}. Any value is enough for a round.
+	 * in heartbeats, see {@link MachineIdentityKey}. 6: it replicates the operator's paired keys
+	 * and checks signed operator requests, see {@link OperatorKeys}. Any value is enough for a
+	 * round.
 	 */
-	static final int SUPPORT = ClusterMerge.OPERATOR_KEYS;
+	static final int SUPPORT = ClusterMerge.PAIRED_OPERATOR_KEYS;
 	/** See {@link #SUPPORT}. */
 	static final int OPERATOR_KEYS = 5;
+	/** See {@link #SUPPORT}. */
+	static final int PAIRED_OPERATOR_KEYS = 6;
 	static final String PATH = "/api/cluster/reconcile";
 	static final String EXCHANGE = "EXCHANGE", PREPARE = "PREPARE", YIELD = "YIELD", GRANT = "GRANT", HINT = "HINT";
 	/**

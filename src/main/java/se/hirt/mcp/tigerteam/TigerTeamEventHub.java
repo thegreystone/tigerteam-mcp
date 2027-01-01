@@ -409,6 +409,11 @@ public class TigerTeamEventHub {
 		return validatedExplicit;
 	}
 
+	/** How many event streams are subscribed now. */
+	int sseSubscriberCount() {
+		return sseSubscribers.size();
+	}
+
 	public Runnable subscribeSse(Consumer<ChannelEvent> subscriber) {
 		sseSubscribers.add(subscriber);
 		return () -> sseSubscribers.remove(subscriber);
@@ -824,7 +829,7 @@ public class TigerTeamEventHub {
 								"Live membership, coordinator role, documents, and recent events for #" + channel)
 						.setMimeType("application/json").setHandler(args -> {
 							String viewer = resolveViewerId(null, args.connection(), channel);
-							ChannelState state = store.getChannelState(channel, viewer, 30);
+							ChannelState state = store.forAgents(store.getChannelState(channel, viewer, 30));
 							return new ResourceResponse(TextResourceContents.create(uri, toPrettyJson(state)));
 						}).register();
 			} catch (Exception e) {
@@ -842,7 +847,8 @@ public class TigerTeamEventHub {
 				return resourceManager.newResource(uri).setUri(uri).setTitle("#" + channel + " Event Stream")
 						.setDescription("Recent collaboration events for #" + channel).setMimeType("application/json")
 						.setHandler(args -> {
-							List<ChannelEvent> events = store.pollEvents(channel, 0L, 100, Set.of(), null);
+							List<ChannelEvent> events = store
+									.forAgents(store.pollEvents(channel, 0L, 100, Set.of(), null));
 							return new ResourceResponse(TextResourceContents.create(uri, toPrettyJson(events)));
 						}).register();
 			} catch (Exception e) {
@@ -902,8 +908,18 @@ public class TigerTeamEventHub {
 		}
 	}
 
-	private void pushMcpLogNotification(ChannelEvent ev) {
+	private void pushMcpLogNotification(ChannelEvent stored) {
 		reapClosedSessions();
+		if (sessionsByKey.isEmpty())
+			return;
+		ChannelEvent ev;
+		try {
+			// The stored summary is not signed. This makes it again from what the operator signed.
+			ev = store.forAgents(List.of(stored)).getFirst();
+		} catch (RuntimeException e) {
+			LOG.debugf(e, "No log notification for event %d", stored.seq());
+			return;
+		}
 		String mentionSuffix = (ev.mentions() != null && !ev.mentions().isEmpty() && !ev.summary().contains("@"))
 				? " (mentions: @" + String.join(", @", ev.mentions()) + ")" : "";
 		String messageText = "[tigerteam #%s seq=%d %s] %s%s".formatted(ev.channel(), ev.seq(), ev.type(), ev.summary(),

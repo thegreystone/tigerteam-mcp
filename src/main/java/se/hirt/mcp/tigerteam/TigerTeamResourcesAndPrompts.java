@@ -68,7 +68,7 @@ public class TigerTeamResourcesAndPrompts {
 		String channel, RequestUri uri, McpConnection connection) throws Exception {
 		String viewer = eventHub.resolveViewerId(null, connection, channel);
 		String json = mapper.writerWithDefaultPrettyPrinter()
-				.writeValueAsString(store.getChannelState(channel, viewer, 30));
+				.writeValueAsString(store.forAgents(store.getChannelState(channel, viewer, 30)));
 		return TextResourceContents.create(uri.value(), json);
 	}
 
@@ -77,7 +77,7 @@ public class TigerTeamResourcesAndPrompts {
 		@ResourceTemplateArg(name = "channel")
 		String channel, RequestUri uri) throws Exception {
 		String json = mapper.writerWithDefaultPrettyPrinter()
-				.writeValueAsString(store.pollEvents(channel, 0L, 100, Set.of(), null));
+				.writeValueAsString(store.forAgents(store.pollEvents(channel, 0L, 100, Set.of(), null)));
 		return TextResourceContents.create(uri.value(), json);
 	}
 

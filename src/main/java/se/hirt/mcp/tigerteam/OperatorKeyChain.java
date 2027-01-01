@@ -186,6 +186,24 @@ final class OperatorKeyChain {
 	}
 
 	/**
+	 * Whether {@code leaf}'s revocation counts here, an {@code os-recovery} of this machine
+	 * included.
+	 */
+	boolean revocationCounts(PairedOperatorKey leaf) {
+		return leaf.revokedMs() != null && revocationIsGenuine(leaf, 0, Set.of());
+	}
+
+	/**
+	 * Whether {@code leaf}'s revocation is signed by an {@code APPROVE} key of its chain that was
+	 * allowed to sign then (§2.1.4). An unsigned {@code os-recovery} never counts here: it is valid
+	 * only on the machine that recovered, never as a row that another machine sends.
+	 */
+	boolean signedRevocationIsGenuine(PairedOperatorKey leaf) {
+		return leaf.revokedMs() != null && !OperatorKeys.OS_RECOVERY.equals(leaf.revokedByKeyId())
+				&& revocationIsGenuine(leaf, 0, Set.of());
+	}
+
+	/**
 	 * The root that {@code key} descends from, by parent IDs of its own generation; null if none.
 	 */
 	private PairedOperatorKey rootOf(PairedOperatorKey key) {

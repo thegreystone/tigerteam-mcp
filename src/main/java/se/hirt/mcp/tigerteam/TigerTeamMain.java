@@ -77,6 +77,16 @@ public final class TigerTeamMain {
 			System.exit(TigerTeamApprovalHook.run(args, System.in, System.out, System.err));
 			return;
 		}
+		// TT-12c §2.3.2: polkit runs this as the same user to show the fingerprint; it touches nothing.
+		if (java.util.Arrays.asList(args).contains(VERIFY_ENROLL)) {
+			System.exit(verifyEnrollExitCode(args));
+			return;
+		}
+		// TT-12c §2.3.3: opens only the database and the trust file, never a server.
+		if (OperatorRecoveryCli.handles(args)) {
+			System.exit(OperatorRecoveryCli.run(args, System.getenv(), System.out, System.err));
+			return;
+		}
 		// Before anything opens the data directory. A question must not start a server.
 		String answer = answerOnly(args);
 		if (answer != null) {
@@ -117,12 +127,27 @@ public final class TigerTeamMain {
 			  --watch --codex         start turns in a Codex thread
 			  --approval-hook         ask the channel to approve a tool call
 
+			If every passkey of the Creator key is lost:
+			  --reset-operator        on the Hub: revoke every operator key, so a new one can be enrolled
+			  --trust-operator-root=KEY_ID
+			                          on any machine: trust this Creator key from now on
+
 			  -h, --help              show this text
 			  -V, --version           show the version
 
 			Other local users can see the arguments of a process. TIGERTEAM_AUTH_TOKEN and
 			TIGERTEAM_OPERATOR_TOKEN set the two secrets without that.
 			""";
+
+	static final String VERIFY_ENROLL = "--internal-verify-enroll";
+
+	/**
+	 * 0 for exactly {@code --internal-verify-enroll --key=<16 hex digits>}, else 2. The command
+	 * line is what pkexec shows, so the key comes last (R-2) and nothing else is accepted.
+	 */
+	static int verifyEnrollExitCode(String[] args) {
+		return OperatorOsEnrollmentGate.startedByPolkit(args) ? 0 : 2;
+	}
 
 	/** The text for --help or --version, or null if the server has to start. */
 	static String answerOnly(String[] args) {

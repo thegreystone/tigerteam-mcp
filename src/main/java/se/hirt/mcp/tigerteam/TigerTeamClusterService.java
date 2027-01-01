@@ -59,6 +59,7 @@ import jakarta.enterprise.event.ObservesAsync;
 import jakarta.enterprise.inject.Instance;
 import jakarta.inject.Inject;
 import org.jboss.logging.Logger;
+import se.hirt.mcp.tigerteam.TigerTeamStore.OperatorRefusal;
 import se.hirt.mcp.tigerteam.TigerTeamMdnsService.AdvertisedHub;
 import se.hirt.mcp.tigerteam.TigerTeamMdnsService.DiscoveredPeer;
 import se.hirt.mcp.tigerteam.TigerTeamModel.AccessLevel;
@@ -121,6 +122,7 @@ import java.security.GeneralSecurityException;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import java.util.HashSet;
@@ -168,7 +170,7 @@ public class TigerTeamClusterService {
 			"resetMemberSessionToken", "removeOfflineAgent", "setCoordinator", "updateMemberStatus", "writeDocument",
 			"setDocumentPermissions", "deleteDocument", "postMessage", "postThreadedMessage", "acquireLock",
 			"renewLock", "releaseLock", "forceReleaseLock", "requestApproval", "matchOrCreateActionApproval",
-			"resolveApproval", "consumeApproval", "operatorApprovalAction");
+			"resolveApproval", "consumeApproval", "operatorApprovalAction", "operatorSignedAction");
 	private static final Set<String> APPROVAL_OPS = Set.of("requestApproval", "matchOrCreateActionApproval",
 			"resolveApproval", "consumeApproval", "operatorApprovalAction", "getApproval", "listApprovals");
 
@@ -302,6 +304,10 @@ public class TigerTeamClusterService {
 
 	@Inject
 	Instance<HttpServer> quarkusHttpServer;
+
+	/** The console's routes for a phone on the TLS listener; the console needs this service too. */
+	@Inject
+	Instance<OperatorWebConsole> phoneConsole;
 
 	@org.eclipse.microprofile.config.inject.ConfigProperty(name = "quarkus.application.version", defaultValue = "")
 	String applicationVersion;
@@ -502,6 +508,12 @@ public class TigerTeamClusterService {
 	private volatile ClusterMode mode = ClusterMode.SPOKE;
 	private volatile long epoch = 1L;
 	private volatile long activeHubEpoch = 0L;
+
+	/** The epoch of the Hub that this Spoke follows. */
+	long activeHubEpoch() {
+		return activeHubEpoch;
+	}
+
 	private volatile String activeHubNodeId = "";
 	private volatile String activeHubUrl = "";
 	private volatile boolean verifiedReplicaReady = false;
@@ -697,9 +709,10 @@ public class TigerTeamClusterService {
 			out.put("mode", mode.name());
 			out.put("tls", tlsServer);
 			out.putAll(machineHello(clusterId, nonce, tlsServer));
-			// TT-12c fills these in when an operator enrolls.
-			out.put("operatorEnrolled", false);
-			out.put("rootKeySha256", "");
+			// The same as GET /api/operator/status: a phone compares the Creator key with the one it paired with.
+			var trust = OperatorTrustAnchor.read(store.dataDirPath());
+			out.put("operatorEnrolled", store.operatorLocked());
+			out.put("rootKeySha256", trust.current() == null ? "" : trust.current().rootKeyId());
 			return out;
 		}, false).onSuccess(out -> {
 			if (out == null) {
@@ -971,6 +984,15 @@ public class TigerTeamClusterService {
 					.onSuccess(res -> writeJson(ctx, 200, res)).onFailure(err -> writeError(ctx, err));
 		});
 
+		router.post(OperatorKeyPush.PATH).handler(bodyHandler).handler(ctx -> {
+			if (!authorizeClusterRequest(ctx, tlsServer, true) || !requireActiveHubForClusterEndpoint(ctx))
+				return;
+			ctx.vertx()
+					.executeBlocking(() -> takeOperatorKeys(
+							mapper.readValue(ctx.body().asString(), OperatorKeyPush.Request.class)), false)
+					.onSuccess(res -> writeJson(ctx, 200, res)).onFailure(err -> writeError(ctx, err));
+		});
+
 		router.post("/api/cluster/announce-leader").handler(bodyHandler).handler(ctx -> {
 			if (!authorizeClusterRequest(ctx, tlsServer, true)) {
 				return;
@@ -1044,7 +1066,8 @@ public class TigerTeamClusterService {
 
 		if (isLanModeEnabled()) {
 			startLanTlsServer();
-		} else if (operatorTlsMode() == OperatorTls.ON) {
+		} else if (operatorTlsMode() == OperatorTls.ON || operatorTlsMode() == OperatorTls.AUTO && hasPairedPhone()) {
+			// auto (C-9): a phone that was paired must find its machines again after a restart.
 			operatorOnly = true;
 			startOperatorTlsServer();
 		}
@@ -1547,6 +1570,11 @@ public class TigerTeamClusterService {
 			lanRouter.get("/api/operator/hello").handler(ctx -> operatorHello(ctx, true));
 		else
 			mountClusterRoutes(lanRouter, true);
+		// TT-12e §4.4: a phone pairs only over TLS, and needs no cluster token for it.
+		mountPhonePairingRoutes(lanRouter);
+		// c1d-3c-2 (#5558 item 3): the console's routes for a paired phone, each signed, last.
+		if (phoneConsole != null && phoneConsole.isResolvable())
+			phoneConsole.get().mountPhone(lanRouter);
 		HttpServerOptions opts = new HttpServerOptions().setHost(host).setPort(port).setSsl(true)
 				// Two processes must never share the port without noticing each other.
 				.setReusePort(false)
@@ -1878,6 +1906,65 @@ public class TigerTeamClusterService {
 				}
 			}, store, mapper);
 		return carryOver;
+	}
+
+	/**
+	 * Key rows that a Spoke has and this Hub has not (#4638). Only rows that prove themselves stay.
+	 */
+	private OperatorKeyPush.Reply takeOperatorKeys(OperatorKeyPush.Request request) {
+		if (merge().holding())
+			merge().awaitOutcome();
+		if (mode != ClusterMode.HUB)
+			throw new IllegalStateException(nodeId + " is not a Hub");
+		if (request == null || !store.clusterId().equals(request.clusterId()))
+			throw new IllegalArgumentException("The operator keys belong to another cluster");
+		var rows = request.operatorKeys() == null ? List.<OperatorKeys.PairedOperatorKey> of() : request.operatorKeys();
+		if (rows.size() > OperatorKeyPush.MAX_ROWS)
+			throw new IllegalArgumentException("Too many operator key rows");
+		return store.acceptPushedOperatorKeys(rows);
+	}
+
+	/** The pages of operator keys sent to the current Hub. */
+	private final OperatorKeyPush.Pager operatorPush = new OperatorKeyPush.Pager();
+
+	/**
+	 * After an import that brought the Hub's key rows: sends the Hub one page of the rows that it
+	 * lacks, once for each Hub, epoch and state of both sides (#4638). When the Hub takes rows, its
+	 * next delta differs and the next page follows; a page that it refuses, such as a second root
+	 * (#4082), is not sent again, and its rows wait until the Hub takes another row (T-81).
+	 */
+	private void offerOperatorKeys(ReplicaSync.Leader leader, List<OperatorKeys.PairedOperatorKey> hubRows) {
+		if (hubRows == null || !isRemotePeerUrl(leader.url()))
+			return;
+		String hub = leader.node() + "@" + leader.epoch();
+		List<OperatorKeys.PairedOperatorKey> page;
+		try {
+			page = operatorPush.next(hub, OperatorKeyPush.missingAt(store.operatorKeys(), hubRows),
+					store.operatorDigest(), OperatorKeys.digest(hubRows));
+		} catch (RuntimeException e) {
+			LOG.debug("Cannot compare the operator keys with the Hub: " + e.getMessage());
+			return;
+		}
+		if (page.isEmpty())
+			return;
+		var request = new OperatorKeyPush.Request(store.clusterId(), nodeId, List.copyOf(page));
+		clusterScheduler.execute(() -> {
+			try {
+				var response = sendClusterRequest(leader.url(), "POST", OperatorKeyPush.PATH,
+						mapper.writeValueAsBytes(request), Duration.ofSeconds(10), HttpResponse.BodyHandlers.ofString(),
+						leader.node(), leader.epoch(), Map.of("Content-Type", "application/json"));
+				if (response.statusCode() != 200)
+					throw new IOException("HTTP " + response.statusCode());
+				var reply = mapper.readValue(response.body(), OperatorKeyPush.Reply.class);
+				operatorPush.answered(hub, page, reply);
+				LOG.infof("The Hub %s took %d of %d operator key rows from this machine", leader.node(),
+						reply.accepted(), reply.offered());
+			} catch (Exception e) {
+				// Try again with the next import.
+				operatorPush.failed(hub);
+				LOG.debugf("Cannot send operator keys to the Hub %s: %s", leader.node(), e.getMessage());
+			}
+		});
 	}
 
 	/** During a merge round, it waits like every other change. */
@@ -2217,7 +2304,8 @@ public class TigerTeamClusterService {
 	 * The caller listens at this node, so this node adds the commands and not the Hub. The join is
 	 * saved already, and only this answer has the token. So a problem here must not lose it.
 	 */
-	private JoinResult withWatchCommands(JoinResult res) {
+	private JoinResult withWatchCommands(JoinResult joined) {
+		var res = withCheckedEvents(joined);
 		if (res.member() == null || res.state() == null || res.state().channel() == null)
 			return res;
 		var member = res.member();
@@ -2235,6 +2323,20 @@ public class TigerTeamClusterService {
 			LOG.warnf(e, "No commands for a listener in the answer to %s", member.agentId());
 			return res;
 		}
+	}
+
+	/** Without the events, if they cannot be checked. The answer has the only copy of the token. */
+	private JoinResult withCheckedEvents(JoinResult res) {
+		var state = res.state();
+		if (state == null || state.recentEvents() == null)
+			return res;
+		try {
+			state = store.forAgents(state);
+		} catch (RuntimeException e) {
+			LOG.warnf(e, "No recent events in the answer to %s", res.member() == null ? "" : res.member().agentId());
+			state = TigerTeamEventView.withEvents(state, List.of());
+		}
+		return new JoinResult(res.createdChannel(), res.member(), state, res.reconnectToken(), res.workerLoopHint());
 	}
 
 	/**
@@ -2334,7 +2436,7 @@ public class TigerTeamClusterService {
 	public ChannelState setCoordinator(String channel, String newCoordinatorId, String actorId, String reason) {
 		awaitChangesAllowed();
 		if (mode == ClusterMode.HUB) {
-			return store.setCoordinator(channel, newCoordinatorId, actorId, reason);
+			return store.forAgents(store.setCoordinator(channel, newCoordinatorId, actorId, reason));
 		}
 		Map<String, Object> args = new LinkedHashMap<>();
 		args.put("channel", channel);
@@ -2346,7 +2448,7 @@ public class TigerTeamClusterService {
 		}, reqId -> runIdempotentLocal(reqId, "setCoordinator", new TypeReference<>() {
 		}, () -> store.setCoordinator(channel, newCoordinatorId, actorId, reason)));
 
-		return res;
+		return store.forAgents(res);
 	}
 
 	public ChannelMember updateMemberStatus(
@@ -2398,17 +2500,18 @@ public class TigerTeamClusterService {
 	ChannelState getChannelState(String channel, String viewerId, int recentEventLimit, TigerTeamEventView view) {
 		awaitBootstrappedForOperation();
 		if (mode == ClusterMode.HUB) {
-			return view.apply(store.getChannelState(channel, viewerId, recentEventLimit), recentEventLimit);
+			return view.apply(store.forAgents(store.getChannelState(channel, viewerId, recentEventLimit)),
+					recentEventLimit);
 		}
 		Map<String, Object> args = new LinkedHashMap<>();
 		args.put("channel", channel);
 		args.put("viewerId", viewerId);
 		args.put("recentEventLimit", recentEventLimit);
 		attachAgentToken(args, channel, viewerId);
-		view.addArguments(args);
+		// The Hub sends whole events, because this node checks the operator's signature and then shortens them.
 		ChannelState state = callHubRpc("getChannelState", args, new TypeReference<>() {
 		}, id -> store.getChannelState(channel, viewerId, recentEventLimit));
-		return view.apply(state, recentEventLimit);
+		return view.apply(store.forAgents(state), recentEventLimit);
 	}
 
 	public List<DocumentSummary> listDocuments(String channel, String viewerId) {
@@ -2612,8 +2715,8 @@ public class TigerTeamClusterService {
 		Long threadSeq, boolean includeThreadReplies, TigerTeamEventView view) {
 		awaitBootstrappedForOperation();
 		if (mode == ClusterMode.HUB) {
-			return view.apply(store.pollEventsWithCursor(channel, afterSeq, limit, typeFilter, mentionTargetAgentId,
-					threadSeq, includeThreadReplies));
+			return view.apply(store.forAgents(store.pollEventsWithCursor(channel, afterSeq, limit, typeFilter,
+					mentionTargetAgentId, threadSeq, includeThreadReplies)));
 		}
 		boolean needsThreadedOp = (threadSeq != null) || !includeThreadReplies;
 		Map<String, Object> args = new LinkedHashMap<>();
@@ -2632,7 +2735,7 @@ public class TigerTeamClusterService {
 		}
 		// A mention filter narrows a public event stream. It never needs a member credential.
 		try {
-			view.addArguments(args);
+			// Whole events, as in getChannelState.
 			String opName = needsThreadedOp ? "pollEventsThreaded" : "pollEventsWithCursor";
 			String hub = leaderStorage;
 			long hubEpoch = activeHubEpoch;
@@ -2640,12 +2743,12 @@ public class TigerTeamClusterService {
 					afterSeq, limit, typeFilter, mentionTargetAgentId, threadSeq, includeThreadReplies));
 			if (poll.scannedThroughSeq() > afterSeq && hubEpoch == activeHubEpoch && Objects.equals(hub, leaderStorage))
 				store.delivered(hub, hubEpoch, poll.scannedThroughSeq());
-			return view.apply(poll);
+			return view.apply(store.forAgents(poll));
 		} catch (LegacyHubUnsupportedException e) {
 			// An older Hub without locks or threads emits neither lock events nor thread replies, so
 			// the local replica gives the exact answer without advancing past unseen remote events.
-			return view.apply(store.pollEventsWithCursor(channel, afterSeq, limit, typeFilter, mentionTargetAgentId,
-					threadSeq, includeThreadReplies));
+			return view.apply(store.forAgents(store.pollEventsWithCursor(channel, afterSeq, limit, typeFilter,
+					mentionTargetAgentId, threadSeq, includeThreadReplies)));
 		}
 	}
 
@@ -2838,6 +2941,10 @@ public class TigerTeamClusterService {
 	}
 
 	private Object operatorApprovalAction(Map<String, Object> args) {
+		// §4: the RPC twin of the locked approval routes. A Spoke's console signs once locked.
+		if (store.operatorLocked())
+			throw new SecurityException(
+					OperatorRoutes.SIGNATURE_REQUIRED + ": " + OperatorRoutes.SIGNATURE_REQUIRED_TEXT);
 		String expected = config.operatorToken().map(String::trim).orElse("");
 		String given = args.get("operatorToken") == null ? "" : args.get("operatorToken").toString().trim();
 		if (expected.isEmpty())
@@ -4165,6 +4272,15 @@ public class TigerTeamClusterService {
 		} catch (RuntimeException e) {
 			LOG.warnf(e, "This Hub could not announce itself on this machine");
 		}
+		// Gemini #5609: a paired phone finds this machine again after a failover, not only after a restart.
+		if (!isLanModeEnabled() && operatorTlsMode() == OperatorTls.AUTO && lanTlsServer == null && hasPairedPhone())
+			Thread.ofVirtual().name("tigerteam-operator-tls").start(() -> {
+				try {
+					startOperatorListenerForPairing();
+				} catch (RuntimeException e) {
+					LOG.warnf(e, "The operator TLS listener did not start after the promotion");
+				}
+			});
 	}
 
 	/** Saves what a new Hub changes in the rows of the previous one. It can run again. */
@@ -5408,6 +5524,8 @@ public class TigerTeamClusterService {
 				|| req.merge() == null && !eligibleVoters(req) || req.merge() != null && preview) {
 			return voteReply(false, false, "NOT_A_VOTER");
 		}
+		if (refusesOlderCandidate(req.reconcile()))
+			return voteReply(false, false, OPERATOR_KEYS_NEEDED);
 		if (req.merge() != null)
 			return mergeVote(req);
 		// No network I/O under electionLock. Verify the candidate itself, not
@@ -5505,6 +5623,601 @@ public class TigerTeamClusterService {
 				.collect(Collectors.toSet());
 		return members.contains(store.storageInstanceId()) && members.contains(req.candidateStorageId())
 				&& !req.candidateStorageId().equals(store.storageInstanceId());
+	}
+
+	/** The support level of each Hub this Spoke asked, by node and epoch. */
+	private final Map<String, Integer> hubSupport = new ConcurrentHashMap<>();
+	private volatile String olderHubWarning;
+
+	/**
+	 * TT-12c #4638: a machine that trusts an operator root copies nothing from a Hub that cannot
+	 * check signed requests. Its own keys and trust file stay as they are, and it keeps following
+	 * that Hub, so a minority does not start elections against a majority.
+	 */
+	private void refuseOlderHubWhenLocked(ReplicaSync.Leader leader) throws IOException {
+		if (!store.operatorLocked())
+			return;
+		String key = leader.node() + "@" + leader.epoch();
+		Integer support = hubSupport.get(key);
+		if (support == null) {
+			HubHealth h = health(leader.url(), 1200);
+			if (h == null || h.mode() != ClusterMode.HUB || !Objects.equals(h.nodeId(), leader.node()))
+				throw new IOException("The Hub " + leader.node() + " did not say which version it runs");
+			support = h.reconcile() == null ? 0 : h.reconcile().version();
+			if (hubSupport.size() > 64)
+				hubSupport.clear();
+			hubSupport.put(key, support);
+		}
+		if (checksOperatorRequests(support))
+			return;
+		String message = "This machine trusts an operator root, but the Hub " + leader.node()
+				+ " runs a TigerTeam that cannot check signed operator requests. Nothing is copied from it "
+				+ "until it runs TigerTeam 0.8.0 or later.";
+		if (!key.equals(olderHubWarning)) {
+			olderHubWarning = key;
+			LOG.warn(message);
+		}
+		throw new IOException(message);
+	}
+
+	/** The node that this machine follows, or itself as Hub; empty while unknown. */
+	String activeHubNodeId() {
+		return mode == ClusterMode.HUB ? nodeId : activeHubNodeId;
+	}
+
+	/** The warning for the console banner, or null while the Hub can check signed requests. */
+	String olderHubWarning() {
+		String key = olderHubWarning;
+		if (key == null || mode != ClusterMode.SPOKE || !key.equals(activeHubNodeId + "@" + activeHubEpoch))
+			return null;
+		return "The Hub " + activeHubNodeId + " needs TigerTeam 0.8.0 or later before this machine copies from it.";
+	}
+
+	// ── TT-12c §2.4.2: signed operator requests ────────────────────────────
+
+	private volatile OperatorCommandDispatcher operatorDispatcher;
+	/**
+	 * §2.3.4: the one passkey of a second browser that waits for the operator, in this Hub's
+	 * memory.
+	 */
+	private final OperatorPasskeyPairingService passkeys = new OperatorPasskeyPairingService(
+			java.time.InstantSource.system(), () -> mode == ClusterMode.HUB ? activeHubEpoch : -1);
+
+	/** TT-12e: the one QR pairing of a phone, in this Hub's memory. */
+	private final OperatorPairingService pairings = new OperatorPairingService(java.time.InstantSource.system(),
+			new java.security.SecureRandom(), () -> mode == ClusterMode.HUB ? activeHubEpoch : -1);
+
+	OperatorCommandDispatcher operatorDispatcher() {
+		var d = operatorDispatcher;
+		if (d == null)
+			operatorDispatcher = d = new OperatorCommandDispatcher(store, System::currentTimeMillis, passkeys, pairings,
+					new OperatorCommandDispatcher.PairingNetwork() {
+						@Override
+						public void prepare() {
+							startOperatorListenerForPairing();
+						}
+
+						@Override
+						public List<ClusterVoter> voters() {
+							return pairingVoters();
+						}
+					});
+		return d;
+	}
+
+	/** For tests, which have no listener for phones: the machines for the QR code. */
+	private volatile java.util.function.Supplier<List<ClusterVoter>> pairingVotersForTests;
+
+	void usePairingVoters(java.util.function.Supplier<List<ClusterVoter>> voters) {
+		pairingVotersForTests = voters;
+	}
+
+	private volatile java.util.function.UnaryOperator<String> operatorPeerForTests;
+
+	/**
+	 * For tests: the address that the phone's routes on the TLS listener take a request to come
+	 * from.
+	 */
+	void useOperatorPeerForTests(java.util.function.UnaryOperator<String> peer) {
+		operatorPeerForTests = peer;
+	}
+
+	/**
+	 * §1.1.3: whether a request from {@code peer} may reach the phone's routes on the TLS listener.
+	 * The same filter as hello and the pairing routes: private and local addresses, and the ones
+	 * the user named.
+	 */
+	boolean isAllowedOperatorPeer(String peer) {
+		var forTests = operatorPeerForTests;
+		return NetworkAddressFilter.isAllowedOperatorSource(forTests == null ? peer : forTests.apply(peer),
+				namedOperatorSources());
+	}
+
+	/** The port of the TLS listener, or 0 without one. */
+	int operatorTlsPort() {
+		var listener = lanTlsServer;
+		return listener == null ? 0 : listener.actualPort();
+	}
+
+	/** A phone's key that is not revoked: the phone needs the listener. */
+	private boolean hasPairedPhone() {
+		try {
+			return store.operatorKeys().stream()
+					.anyMatch(k -> k.revokedMs() == null && OperatorPairingService.PHONE_KEY_TYPE.equals(k.keyType()));
+		} catch (RuntimeException e) {
+			// A store that cannot be read yet: the first pairing starts the listener.
+			return false;
+		}
+	}
+
+	/**
+	 * §1.1.3 step 5: with {@code operator-tls=auto} the listener for phones starts with the first
+	 * pairing. With a cluster token it runs already, and with {@code off} there is none.
+	 */
+	void startOperatorListenerForPairing() {
+		if (isLanModeEnabled() || operatorTlsMode() != OperatorTls.AUTO || lanTlsServer != null)
+			return;
+		operatorOnly = true;
+		startOperatorTlsServer();
+	}
+
+	/**
+	 * The machines for the QR code. This machine's own addresses are taken from its listener, which
+	 * may have started just now, before a heartbeat could report them.
+	 */
+	List<ClusterVoter> pairingVoters() {
+		var forTests = pairingVotersForTests;
+		if (forTests != null)
+			return forTests.get();
+		var voters = store.listClusterVoters();
+		String self = store.storageInstanceId();
+		String key = machineKeyForHeartbeat();
+		List<String> own = operatorAddresses();
+		List<ClusterVoter> out = new ArrayList<>();
+		boolean seen = false;
+		for (ClusterVoter v : voters == null ? List.<ClusterVoter> of() : voters) {
+			if (v != null && self.equals(v.storageInstanceId())) {
+				seen = true;
+				v = new ClusterVoter(v.storageInstanceId(), v.nodeId(), v.clusterUrl(), v.updatedAt(), v.reconcile(),
+						v.change(), v.lastContactMs(), key, own);
+				// The Hub is the machine that has the pairing, so it comes first.
+				out.add(0, v);
+				continue;
+			}
+			out.add(v);
+		}
+		if (!seen && key != null)
+			out.add(0, new ClusterVoter(self, nodeId, localBaseUrl, null, null, null, null, key, own));
+		return out;
+	}
+
+	// ── TT-12e §4.4: the phone's requests, on the TLS listener only ──
+
+	private static final int MAX_PHONE_PAIRING_BODY = 8 * 1024;
+	/** How the phone checks the answer of {@code pair/result}. */
+	static final String PAIR_MAC_HEADER = "X-TigerTeam-Pair-Mac";
+	private final OperatorRateLimiter phonePairingLimit = new OperatorRateLimiter(System::nanoTime);
+	private static final Map<String, Set<String>> PHONE_FIELDS = Map.of("claim",
+			Set.of("pairId", "signKey", "approveKey", "deviceName", "commit", "mac"), "reveal",
+			Set.of("pairId", "phoneNonce", "signKeySignature", "approveKeySignature"), "result",
+			Set.of("pairId", "mac"));
+
+	private void mountPhonePairingRoutes(Router router) {
+		for (String op : PHONE_FIELDS.keySet())
+			router.post("/api/operator/pair/" + op)
+					.handler(io.vertx.ext.web.handler.BodyHandler.create().setBodyLimit(MAX_PHONE_PAIRING_BODY))
+					.handler(ctx -> phonePairing(ctx, op));
+	}
+
+	private void phonePairing(RoutingContext ctx, String op) {
+		SocketAddress remote = ctx.request().remoteAddress();
+		String peer = remote == null ? null : remote.hostAddress();
+		if (!NetworkAddressFilter.isAllowedOperatorSource(peer, namedOperatorSources())) {
+			writeJson(ctx, 403, Map.of("ok", false, "error", "Operator routes are not served to this address"));
+			return;
+		}
+		long wait = phonePairingLimit.tryAcquire("result".equals(op) ? OperatorRateLimiter.Limit.PAIR_RESULT
+				: OperatorRateLimiter.Limit.PAIR_CLAIM_REVEAL, peer);
+		if (wait > 0) {
+			ctx.response().putHeader("Retry-After", Long.toString(wait));
+			writeJson(ctx, 429, Map.of("ok", false, "error", "Too many requests", "retryAfterSeconds", wait));
+			return;
+		}
+		String body = ctx.body() == null ? null : ctx.body().asString();
+		ctx.vertx().executeBlocking(() -> operatorPairPhone(op, body), false).onSuccess(answer -> {
+			ctx.response().putHeader("Cache-Control", "no-store");
+			if (!Boolean.TRUE.equals(answer.get("ok"))) {
+				Map<String, Object> out = new LinkedHashMap<>(answer);
+				out.remove("status");
+				writeJson(ctx, answer.get("status") instanceof Number n ? n.intValue() : 500, out);
+			} else if ("result".equals(op)) {
+				// Exactly the bytes that the MAC covers.
+				ctx.response().setStatusCode(200).putHeader("Content-Type", "application/json; charset=utf-8")
+						.putHeader(PAIR_MAC_HEADER, str(answer.get("mac")))
+						.end(Buffer.buffer(Base64.getUrlDecoder().decode(str(answer.get("body")))));
+			} else {
+				writeJson(ctx, 200, answer.get("result"));
+			}
+		}).onFailure(err -> writeError(ctx, err));
+	}
+
+	/**
+	 * A phone's {@code claim}, {@code reveal} or {@code result}. Only the Hub has the pairing, so a
+	 * Spoke passes it on. None changes the database, and the same request again gets the same
+	 * answer, so these are not in {@link #MUTATING_RPC_OPS}.
+	 */
+	Map<String, Object> operatorPairPhone(String op, String bodyJson) {
+		if (mode == ClusterMode.HUB)
+			return pairPhoneLocally(op, bodyJson);
+		if (!checksOperatorRequests(activeHubSupport()))
+			return refusalAnswer(new OperatorRefusal(409, "hub_too_old", "The Hub " + activeHubNodeId
+					+ " runs a TigerTeam that cannot pair a phone. Update it to 0.8.0 or later."));
+		Map<String, Object> args = new LinkedHashMap<>();
+		args.put("op", op);
+		args.put("body", bodyJson);
+		return callHubRpc("operatorPairPhone", args, MAP_OBJ_TYPE, id -> pairPhoneLocally(op, bodyJson));
+	}
+
+	private Map<String, Object> pairPhoneLocally(String op, String bodyJson) {
+		try {
+			if (mode != ClusterMode.HUB)
+				throw new OperatorPairingService.EndedException();
+			JsonNode body = phoneBody(op, bodyJson);
+			String pairId = body.path("pairId").asString();
+			Map<String, Object> out = new LinkedHashMap<>();
+			out.put("ok", true);
+			switch (op) {
+			case "claim" -> {
+				var claimed = pairings.claim(pairId, bytes(body, "signKey"), bytes(body, "approveKey"),
+						body.path("deviceName").asString(), bytes(body, "commit"), bytes(body, "mac"));
+				out.put("result", Map.of("deviceId", claimed.deviceId(), "serverNonce",
+						Base64.getUrlEncoder().withoutPadding().encodeToString(claimed.serverNonce())));
+			}
+			case "reveal" -> {
+				pairings.reveal(pairId, bytes(body, "phoneNonce"), bytes(body, "signKeySignature"),
+						bytes(body, "approveKeySignature"));
+				out.put("result", Map.of("ok", true));
+			}
+			default -> {
+				var answer = pairings.poll(pairId, bytes(body, "mac"), state -> phoneResult(pairId, state));
+				var b64u = Base64.getUrlEncoder().withoutPadding();
+				out.put("body", b64u.encodeToString(answer.body()));
+				out.put("mac", b64u.encodeToString(answer.mac()));
+			}
+			}
+			return out;
+		} catch (OperatorRefusal r) {
+			return refusalAnswer(r);
+		} catch (OperatorPairingService.EndedException e) {
+			return refusalAnswer(new OperatorRefusal(410, "pairing_ended", e.getMessage()));
+		} catch (SecurityException e) {
+			return refusalAnswer(new OperatorRefusal(403, "forbidden", e.getMessage()));
+		} catch (IllegalStateException e) {
+			return refusalAnswer(new OperatorRefusal(409, "conflict", e.getMessage()));
+		} catch (IllegalArgumentException e) {
+			return refusalAnswer(new OperatorRefusal(400, "bad_request", e.getMessage()));
+		}
+	}
+
+	/** Strict, with exactly the fields of the request, each a text. */
+	private static JsonNode phoneBody(String op, String bodyJson) throws OperatorRefusal {
+		JsonNode body;
+		try {
+			body = OperatorProofs.parseStrict(
+					bodyJson == null ? new byte[0] : bodyJson.getBytes(java.nio.charset.StandardCharsets.UTF_8),
+					MAX_PHONE_PAIRING_BODY, "body");
+		} catch (OperatorProofs.ProofException e) {
+			throw new OperatorRefusal(400, "bad_request", e.getMessage());
+		}
+		Set<String> fields = PHONE_FIELDS.get(op);
+		if (fields == null || body == null || !body.isObject())
+			throw new OperatorRefusal(400, "bad_request", "The body must be a JSON object.");
+		var names = new java.util.HashSet<String>();
+		body.propertyNames().forEach(names::add);
+		if (!names.equals(fields))
+			throw new OperatorRefusal(400, "bad_request", "pair/" + op + " has exactly the fields " + fields);
+		for (String f : fields)
+			if (!body.get(f).isString())
+				throw new OperatorRefusal(400, "bad_request", f + " must be a text");
+		return body;
+	}
+
+	private static byte[] bytes(JsonNode body, String field) throws OperatorRefusal {
+		try {
+			return OperatorProofs.b64uDecode(body.path(field).asString(), field);
+		} catch (OperatorProofs.ProofException e) {
+			throw new OperatorRefusal(400, "bad_request", e.getMessage());
+		}
+	}
+
+	/**
+	 * What the phone reads (TT-12e §4.4). After {@code PAIRED} it has the keys, from which the
+	 * phone checks the chain from the root in the QR code to its own two keys.
+	 */
+	private byte[] phoneResult(String pairId, OperatorPairingService.State state) {
+		Map<String, Object> out = new LinkedHashMap<>();
+		out.put("state", state.name());
+		if (state == OperatorPairingService.State.CANCELLED) {
+			try {
+				var reason = pairings.status(pairId).reason();
+				if (reason != null)
+					out.put("reason", reason.name());
+			} catch (OperatorPairingService.EndedException e) {
+				// Gone in the meantime: the state alone is enough.
+			}
+		}
+		if (state == OperatorPairingService.State.PAIRED) {
+			out.put("keys", OperatorRoutes.deviceRows(store.operatorKeys()));
+			out.put("names", store.operatorNames());
+			var voters = getClusterStatus().voters();
+			out.put("machines", voters == null ? List.of() : voters);
+		}
+		try {
+			return mapper.writeValueAsBytes(out);
+		} catch (Exception e) {
+			throw new IllegalStateException("The pairing result could not be written", e);
+		}
+	}
+
+	/**
+	 * {@code GET /api/operator/pair/:pairId} for the console, after the caller has checked the
+	 * signed read. Only the Hub has the pairing.
+	 */
+	Map<String, Object> operatorPairStatus(String pairId) {
+		if (mode == ClusterMode.HUB)
+			return pairStatusLocally(pairId);
+		return callHubRpc("operatorPairStatus", new LinkedHashMap<>(Map.of("pairId", pairId)), MAP_OBJ_TYPE,
+				id -> pairStatusLocally(pairId));
+	}
+
+	private Map<String, Object> pairStatusLocally(String pairId) {
+		try {
+			if (mode != ClusterMode.HUB)
+				throw new OperatorPairingService.EndedException();
+			Map<String, Object> out = new LinkedHashMap<>();
+			out.put("ok", true);
+			out.put("result", mapper.convertValue(pairings.status(pairId), Object.class));
+			return out;
+		} catch (OperatorPairingService.EndedException e) {
+			return refusalAnswer(new OperatorRefusal(410, "pairing_ended", e.getMessage()));
+		}
+	}
+
+	/**
+	 * §2.3.4 step 1: a new browser's passkey. This machine checks the possession proof, then the
+	 * Hub checks it again and keeps the request in memory.
+	 */
+	Map<String, Object> operatorPasskeyRequest(String requestJson, OperatorProofs.Origin localOrigin) {
+		if (mode == ClusterMode.HUB)
+			return passkeyRequestLocally(requestJson, localOrigin);
+		try {
+			passkeyRequest(requestJson, localOrigin, false);
+			if (!checksOperatorRequests(activeHubSupport()))
+				throw new OperatorRefusal(409, "hub_too_old", "The Hub " + activeHubNodeId + " (" + activeHubUrl
+						+ ") runs a TigerTeam that cannot add a " + "passkey. Update it to 0.8.0 or later.");
+		} catch (OperatorRefusal r) {
+			return refusalAnswer(r);
+		}
+		return callHubRpc("operatorPasskeyRequest", new LinkedHashMap<>(Map.of("request", requestJson)), MAP_OBJ_TYPE,
+				id -> passkeyRequestLocally(requestJson, localOrigin));
+	}
+
+	private Map<String, Object> passkeyRequestLocally(String requestJson, OperatorProofs.Origin origin) {
+		try {
+			Map<String, Object> out = new LinkedHashMap<>();
+			out.put("ok", true);
+			out.put("result", mapper.convertValue(passkeyRequest(requestJson, origin, true), Object.class));
+			return out;
+		} catch (OperatorRefusal r) {
+			return refusalAnswer(r);
+		}
+	}
+
+	private static final Set<String> PASSKEY_REQUEST_FIELDS = Set.of("requestId", "deviceId", "deviceName", "key",
+			"possessionProof");
+	private static final Set<String> PASSKEY_KEY_FIELDS = Set.of("keyId", "keyType", "level", "publicKeySpki",
+			"credentialId", "rpId");
+
+	private static void onlyFields(JsonNode node, Set<String> known, String prefix) throws OperatorRefusal {
+		for (String name : node.propertyNames())
+			if (!known.contains(name))
+				throw new OperatorRefusal(400, "bad_request",
+						"The passkey request has an unknown field " + prefix + name + ".");
+	}
+
+	/** @return what waits for the operator, or null where only the proof was checked */
+	private OperatorPasskeyPairingService.Pending passkeyRequest(
+		String requestJson, OperatorProofs.Origin origin, boolean hold) throws OperatorRefusal {
+		JsonNode body;
+		try {
+			body = OperatorProofs.STRICT.readTree(requestJson);
+		} catch (RuntimeException e) {
+			throw new OperatorRefusal(400, "bad_request", "The passkey request is not valid JSON.");
+		}
+		if (body == null || !body.isObject() || !body.path("possessionProof").isObject())
+			throw new OperatorRefusal(400, "bad_request", "The passkey request needs a possessionProof.");
+		// T-122: the contract refuses a field that it does not name, also inside the key.
+		onlyFields(body, PASSKEY_REQUEST_FIELDS, "");
+		if (body.path("key").isObject())
+			onlyFields(body.get("key"), PASSKEY_KEY_FIELDS, "key.");
+		OperatorPasskeyPairingService.Request request;
+		try {
+			var fields = ((tools.jackson.databind.node.ObjectNode) body.deepCopy());
+			fields.remove("possessionProof");
+			request = mapper.convertValue(fields, OperatorPasskeyPairingService.Request.class);
+		} catch (RuntimeException e) {
+			throw new OperatorRefusal(400, "bad_request", "The passkey request has unknown or wrong fields.");
+		}
+		String clusterId = store.clusterId();
+		try {
+			if (!hold) {
+				OperatorPasskeyPairingService.verify(clusterId, request, body.get("possessionProof"), origin);
+				return null;
+			}
+			return passkeys.request(clusterId, request, body.get("possessionProof"), origin, registeredKeys());
+		} catch (OperatorProofs.ProofException e) {
+			throw new OperatorRefusal(403, "bad_proof", e.getMessage());
+		} catch (IllegalArgumentException e) {
+			throw new OperatorRefusal(400, "bad_request", e.getMessage());
+		} catch (IllegalStateException e) {
+			throw new OperatorRefusal(409, "passkey_conflict", e.getMessage());
+		}
+	}
+
+	private OperatorPasskeyPairingService.Registered registeredKeys() {
+		var rows = store.operatorKeys();
+		return new OperatorPasskeyPairingService.Registered() {
+			@Override
+			public boolean device(String deviceId) {
+				return rows.stream().anyMatch(k -> k.deviceId().equals(deviceId));
+			}
+
+			@Override
+			public boolean key(String keyId) {
+				return rows.stream().anyMatch(k -> k.keyId().equals(keyId));
+			}
+		};
+	}
+
+	/** For the status of every console: what waits at the Hub, or null. */
+	OperatorPasskeyPairingService.Pending pendingPasskey() {
+		if (mode == ClusterMode.HUB)
+			return passkeys.pending();
+		try {
+			Map<String, Object> answer = callHubRpc("operatorPasskeyPending", new LinkedHashMap<>(), MAP_OBJ_TYPE,
+					id -> passkeyPendingAnswer());
+			Object pending = answer == null ? null : answer.get("pending");
+			return pending == null ? null : mapper.convertValue(pending, OperatorPasskeyPairingService.Pending.class);
+		} catch (RuntimeException e) {
+			// An older or unreachable Hub: nothing to show.
+			return null;
+		}
+	}
+
+	private Map<String, Object> passkeyPendingAnswer() {
+		Map<String, Object> out = new LinkedHashMap<>();
+		out.put("pending", passkeys.pending());
+		return out;
+	}
+
+	/**
+	 * A signed request from the console of this machine. The Hub runs it; a Spoke checks what it
+	 * can and forwards the request as it came. The answer is {@code ok} with the result, or the
+	 * refusal with its {@code status} and {@code code}, so a Spoke can answer as the Hub did.
+	 */
+	Map<String, Object> operatorSignedAction(String requestJson, OperatorProofs.Origin localOrigin) {
+		if (mode == ClusterMode.HUB)
+			return runSignedLocally(requestJson, localOrigin);
+		try {
+			if (requestJson.getBytes(StandardCharsets.UTF_8).length > OperatorCommandDispatcher.MAX_FORWARDED_BYTES)
+				throw new OperatorRefusal(413, "too_large", "A signed request is forwarded with at most 16 KiB.");
+			precheckSigned(requestJson);
+			if (!checksOperatorRequests(activeHubSupport()))
+				throw new OperatorRefusal(409, "hub_too_old",
+						"The Hub " + activeHubNodeId + " (" + activeHubUrl + ") runs a TigerTeam that cannot check "
+								+ "signed operator requests. Update it to 0.8.0 or later.");
+		} catch (OperatorRefusal r) {
+			return refusalAnswer(r);
+		}
+		// The signed requestId is the operator's; the transport has its own (R-4 #5).
+		return callHubRpc("operatorSignedAction", new LinkedHashMap<>(Map.of("request", requestJson)), MAP_OBJ_TYPE,
+				id -> runSignedLocally(requestJson, localOrigin));
+	}
+
+	private Map<String, Object> runSignedLocally(String requestJson, OperatorProofs.Origin origin) {
+		try {
+			JsonNode request;
+			try {
+				request = OperatorProofs.STRICT.readTree(requestJson);
+			} catch (RuntimeException e) {
+				throw new OperatorRefusal(400, "bad_request", "The signed request is not valid JSON.");
+			}
+			var done = operatorDispatcher().execute(request, origin);
+			Map<String, Object> out = new LinkedHashMap<>();
+			out.put("ok", true);
+			out.put("action", done.action());
+			out.put("replayed", done.replayed());
+			out.put("result", mapper.convertValue(done.result(), Object.class));
+			return out;
+		} catch (OperatorRefusal r) {
+			return refusalAnswer(r);
+		}
+	}
+
+	private static Map<String, Object> refusalAnswer(OperatorRefusal r) {
+		Map<String, Object> out = new LinkedHashMap<>();
+		out.put("ok", false);
+		out.put("status", r.status);
+		out.put("code", r.code);
+		out.put("error", r.getMessage());
+		if (r.details != null) {
+			out.put("details", r.details);
+			// Clients read fields such as nameId at the top (stale_name).
+			if (r.details instanceof Map<?, ?> m)
+				m.forEach((k, v) -> out.putIfAbsent(String.valueOf(k), v));
+		}
+		return out;
+	}
+
+	/**
+	 * §2.4.2 step 1: what a Spoke can refuse at once. A key this machine knows as revoked is
+	 * refused here (403); the Hub checks everything again.
+	 */
+	private void precheckSigned(String requestJson) throws OperatorRefusal {
+		OperatorEnrollment.Signed s;
+		try {
+			s = OperatorEnrollment.signed(OperatorProofs.STRICT.readTree(requestJson), "request");
+		} catch (OperatorProofs.ProofException e) {
+			throw new OperatorRefusal(OperatorRoutes.proofStatus(e.code), e.code, e.getMessage());
+		} catch (RuntimeException e) {
+			throw new OperatorRefusal(400, "bad_request", "The signed request is not valid JSON.");
+		}
+		JsonNode c = s.claims();
+		if (!adoptedClusterId().equals(c.path("clusterId").asString(null)))
+			throw new OperatorRefusal(400, "bad_request", "The request is signed for another cluster.");
+		long ts;
+		try {
+			ts = OperatorProofs.epochMs(c.get("ts"));
+		} catch (OperatorProofs.ProofException e) {
+			throw new OperatorRefusal(400, e.code, e.getMessage());
+		}
+		if (Math.abs(System.currentTimeMillis() - ts) > OperatorProofs.MAX_CLOCK_SKEW_MS)
+			throw new OperatorRefusal(400, "clock_skew", "claims.ts is more than 5 minutes from this machine's clock");
+		var key = OperatorKeyChain.lookup(store.operatorKeys()).find(c.path("keyId").asString(""));
+		if (key != null && key.revokedMs() != null)
+			throw new OperatorRefusal(403, "revoked_key", "The key that signed this request is revoked.");
+	}
+
+	/** The support level of the Hub this Spoke follows now, or null if it does not say. */
+	private Integer activeHubSupport() {
+		String key = activeHubNodeId + "@" + activeHubEpoch;
+		Integer support = hubSupport.get(key);
+		if (support == null && activeHubUrl != null) {
+			HubHealth h = health(activeHubUrl, 1200);
+			if (h != null && h.mode() == ClusterMode.HUB && Objects.equals(h.nodeId(), activeHubNodeId)) {
+				support = h.reconcile() == null ? 0 : h.reconcile().version();
+				if (hubSupport.size() > 64)
+					hubSupport.clear();
+				hubSupport.put(key, support);
+			}
+		}
+		return support;
+	}
+
+	/** A vote refused because the candidate could not check signed operator requests. */
+	static final String OPERATOR_KEYS_NEEDED = "OPERATOR_KEYS_NEEDED";
+
+	/**
+	 * TT-12c #3688 #1: once this machine trusts an operator root, it never helps a store elect
+	 * itself that cannot check signed requests. That Hub would take unsigned writes again.
+	 */
+	private boolean refusesOlderCandidate(Integer candidateSupport) {
+		return !checksOperatorRequests(candidateSupport) && store.operatorLocked();
+	}
+
+	/** Whether a store with this support level checks signed operator requests (TT-12c). */
+	static boolean checksOperatorRequests(Integer support) {
+		return support != null && support >= ClusterMerge.PAIRED_OPERATOR_KEYS;
 	}
 
 	private VoteResponse voteReply(boolean granted, boolean reverse, String reason) {
@@ -6040,6 +6753,7 @@ public class TigerTeamClusterService {
 
 	private ReplicaSync.Result fetchReplica(ReplicaSync.Leader leader, String reason, boolean allowDelta)
 			throws Exception {
+		refuseOlderHubWhenLocked(leader);
 		boolean stamp = true;
 		for (int attempt = 0; attempt < 3; attempt++) {
 			if (!current(leader))
@@ -6051,7 +6765,8 @@ public class TigerTeamClusterService {
 			}
 			if (!allowDelta || !fresh(head, leader) || !head.clusterId().equals(leaderCluster))
 				break;
-			var request = ReplicaDelta.Request.from(head, stamp);
+			var request = ReplicaDelta.Request.from(head, stamp).withOperatorDigest(store.operatorDigest())
+					.withNamesDigest(store.operatorNamesDigest());
 			Download<byte[]> download;
 			try {
 				download = replicaSync.download(leader, () -> downloadReplica(leader, request.path(), byte[].class));
@@ -6124,6 +6839,7 @@ public class TigerTeamClusterService {
 						throw new IOException("Replica changed after delta");
 					}
 					deltaSyncs.incrementAndGet();
+					offerOperatorKeys(leader, delta.operatorKeys());
 				}
 				lastSyncAt = Instant.now().toString();
 			}
@@ -6169,6 +6885,8 @@ public class TigerTeamClusterService {
 				clusterScheduler.execute(this::reconcileLeaderConflict);
 				throw new IOException("Rejected stale snapshot");
 			}
+			if (outcome == SnapshotImportOutcome.APPLIED || outcome == SnapshotImportOutcome.ALREADY_CURRENT)
+				offerOperatorKeys(leader, snapshot.operatorKeys());
 			if (outcome == SnapshotImportOutcome.SHARED_STORAGE) {
 				if (head.localHub() != leader.epoch())
 					throw new IOException("Unexpected shared storage epoch");
@@ -6764,6 +7482,11 @@ public class TigerTeamClusterService {
 			};
 		}
 		case "operatorApprovalAction" -> operatorApprovalAction(a);
+		case "operatorSignedAction" -> runSignedLocally(str(a.get("request")), OperatorProofs.Origin.FORWARDED);
+		case "operatorPasskeyRequest" -> passkeyRequestLocally(str(a.get("request")), OperatorProofs.Origin.FORWARDED);
+		case "operatorPasskeyPending" -> passkeyPendingAnswer();
+		case "operatorPairPhone" -> pairPhoneLocally(str(a.get("op")), str(a.get("body")));
+		case "operatorPairStatus" -> pairStatusLocally(str(a.get("pairId")));
 		case "getApproval" -> store.approvals().get(str(a.get("channel")), str(a.get("approvalId")));
 		case "listApprovals" -> store.approvals().list(str(a.get("channel")), str(a.get("state")),
 				rpcOptionalNonOperatorAgent(a.get("requesterId")));
@@ -7174,7 +7897,7 @@ public class TigerTeamClusterService {
 		return TigerTeamTlsAndAuth.LOOPBACK_CHANNEL_BINDING;
 	}
 
-	private static String rawPathAndQuery(RoutingContext ctx) {
+	static String rawPathAndQuery(RoutingContext ctx) {
 		String path = ctx.request().path();
 		String query = ctx.request().query();
 		return (query != null && !query.isEmpty()) ? (path + "?" + query) : path;

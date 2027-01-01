@@ -401,6 +401,11 @@ final class CarryOver {
 				for (var row : send(null, keys.subList(i, Math.min(keys.size(), i + CarriedItems.MAX_ASKED)), null,
 						null))
 					known.add(row.key());
+			// The Hub ignores those that it has. They are few, and events can refer to every one of them.
+			if (!copy.operatorNames.isEmpty())
+				checked(hub.send(new CarryRequest(store.clusterId(), store.storageInstanceId(), job.id(), node.nodeId(),
+						copy.machine, copy.tail.terms(), copy.tail.seq(), null, null, null, null, null,
+						copy.operatorNames)));
 			for (var work : copy.channels.values()) {
 				var channels = Map.of(work.channel, copy.description(work.channel));
 				List<CarryItem> batch = new ArrayList<>();
@@ -586,6 +591,8 @@ final class CarryOver {
 		final ClusterHistory.Tail tail;
 		final Map<String, Work> channels = new LinkedHashMap<>();
 		final Map<String, TaskWork> tasks = new LinkedHashMap<>();
+		/** All of them, because old events refer to old names. */
+		final List<OperatorNamesStore.ReplicatedOperatorName> operatorNames = new ArrayList<>();
 		private final ClusterHistory.Split split;
 		/** The machine whose Hub wrote the history. */
 		final String machine;
@@ -614,6 +621,9 @@ final class CarryOver {
 						rs -> requests.put(rs.getLong(1), rs.getString(2)));
 				query("SELECT channel,COUNT(*) FROM channel_locks WHERE acquired_seq>" + after + " GROUP BY channel",
 						rs -> locks.put(rs.getString(1), rs.getInt(2)));
+				// An older version made the copy if it has no such table.
+				if (exists(OperatorNamesStore.TABLE))
+					operatorNames.addAll(OperatorNamesStore.exportRows(c));
 				readTasks();
 				readChanges();
 			} catch (SQLException | RuntimeException e) {
@@ -640,6 +650,12 @@ final class CarryOver {
 						row.read(rs);
 				}
 			}
+		}
+
+		private boolean exists(String table) throws SQLException {
+			var found = new boolean[1];
+			query("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", rs -> found[0] = true, table);
+			return found[0];
 		}
 
 		private String machine(String storageId) {

@@ -50,6 +50,8 @@ final class OperatorAuth {
 	static final String NONE = "none";
 
 	private static final ScopedValue<String> METHOD = ScopedValue.newInstance();
+	/** {@code details.operatorProof} of a signed request (§2.4.2 step 5). */
+	private static final ScopedValue<Map<String, Object>> PROOF = ScopedValue.newInstance();
 
 	private OperatorAuth() {
 	}
@@ -59,9 +61,47 @@ final class OperatorAuth {
 		return ScopedValue.where(METHOD, method == null ? NONE : method).call(action::call);
 	}
 
-	/** Adds the two fields to the details of an operator event. A method that is there stays. */
+	/**
+	 * Runs a signed action of the operator. Every operator event that it writes in this thread
+	 * carries {@code operatorProof}, which readers check again (TT-12de §1.3).
+	 */
+	static <T> T signed(String method, Map<String, Object> operatorProof, Callable<T> action) throws Exception {
+		return ScopedValue.where(METHOD, method).where(PROOF, Map.copyOf(operatorProof)).call(action::call);
+	}
+
+	/** Whether this thread runs a signed action. */
+	static boolean signing() {
+		return PROOF.isBound();
+	}
+
+	/**
+	 * Whether these marked details are of an operator write that the console or the token
+	 * authorized without a signature.
+	 */
+	static boolean unsigned(Map<String, Object> details) {
+		return unsigned(details.get(METHOD_FIELD));
+	}
+
+	/**
+	 * Whether this thread runs an operator write that the console or the token authorized without a
+	 * signature, for a write that has no event to check.
+	 */
+	static boolean unsignedRequest() {
+		return unsigned(METHOD.orElse(NONE));
+	}
+
+	private static boolean unsigned(Object method) {
+		return !PROOF.isBound() && (LOOPBACK.equals(method) || TOKEN.equals(method));
+	}
+
+	/**
+	 * Adds the two fields to the details of an operator event. A method that is there stays. In a
+	 * signed action the event also gets its proof, unless it has one.
+	 */
 	static void mark(Map<String, Object> details) {
 		details.putIfAbsent(METHOD_FIELD, METHOD.orElse(details.containsKey(CarriedItems.ORIGIN) ? CARRIED : NONE));
 		details.put(VERIFIED_FIELD, false);
+		if (PROOF.isBound() && !details.containsKey(CarriedItems.ORIGIN))
+			details.putIfAbsent(OperatorEventMatcher.PROOF, PROOF.get());
 	}
 }

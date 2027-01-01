@@ -37,8 +37,9 @@ import se.hirt.mcp.tigerteam.TigerTeamModel.ChannelState;
 import se.hirt.mcp.tigerteam.TigerTeamModel.PollResult;
 
 /**
- * Shapes event responses after filtering. The Hub does this before serialization. A Spoke can
- * safely repeat it in case an older Hub ignored the requested options.
+ * Shapes event responses after filtering. The node of the agent does this last, because the check
+ * of the operator's signature needs the whole event. A Hub still does it for an older Spoke that
+ * asks for it.
  */
 record TigerTeamEventView(boolean includeMessageBodies, Integer maxBodyPreviewChars) {
 	static final TigerTeamEventView FULL = new TigerTeamEventView(true, null);
@@ -47,11 +48,6 @@ record TigerTeamEventView(boolean includeMessageBodies, Integer maxBodyPreviewCh
 		if (maxBodyPreviewChars != null && maxBodyPreviewChars < 0) {
 			throw new IllegalArgumentException("maxBodyPreviewChars must be at least 0");
 		}
-	}
-
-	void addArguments(Map<String, Object> args) {
-		args.put("includeMessageBodies", includeMessageBodies);
-		args.put("maxBodyPreviewChars", maxBodyPreviewChars);
 	}
 
 	PollResult apply(PollResult result) {
@@ -67,10 +63,13 @@ record TigerTeamEventView(boolean includeMessageBodies, Integer maxBodyPreviewCh
 			events = limit == 0 ? List.of() : List.copyOf(events.subList(events.size() - limit, events.size()));
 		}
 		events = apply(events);
-		return events == state.recentEvents() ? state
-				: new ChannelState(state.channel(), state.caller(), state.members(), state.documents(), events,
-						state.locks(), state.locksAvailable(), state.taskSummary(), state.openApprovals(),
-						state.approvalsAvailable());
+		return events == state.recentEvents() ? state : withEvents(state, events);
+	}
+
+	static ChannelState withEvents(ChannelState state, List<ChannelEvent> events) {
+		return new ChannelState(state.channel(), state.caller(), state.members(), state.documents(), events,
+				state.locks(), state.locksAvailable(), state.taskSummary(), state.openApprovals(),
+				state.approvalsAvailable(), state.operatorName(), state.operatorAlias());
 	}
 
 	List<ChannelEvent> apply(List<ChannelEvent> events) {

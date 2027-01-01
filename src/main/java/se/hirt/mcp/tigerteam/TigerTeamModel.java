@@ -628,7 +628,21 @@ public final class TigerTeamModel {
 
 	@RegisterForReflection
 	public record ProcessedRequestRecord(String requestId, String op, String channel, String targetId,
-			long resultVersion, long createdAtMs) {
+			long resultVersion, long createdAtMs, @JsonInclude(JsonInclude.Include.NON_EMPTY) String claimsSha256) {
+		/**
+		 * A receipt of a signed operator request carries the hash of its claims (TT-12c §2.1.3). An
+		 * older store sends none, which reads as empty.
+		 */
+		public ProcessedRequestRecord {
+			if (claimsSha256 == null)
+				claimsSha256 = "";
+		}
+
+		/** An unsigned request, as before TT-12c. */
+		public ProcessedRequestRecord(String requestId, String op, String channel, String targetId, long resultVersion,
+				long createdAtMs) {
+			this(requestId, op, channel, targetId, resultVersion, createdAtMs, "");
+		}
 	}
 
 	@RegisterForReflection
@@ -906,7 +920,17 @@ public final class TigerTeamModel {
 	public record ChannelState(ChannelSummary channel, ChannelMember caller, List<ChannelMember> members,
 			List<DocumentSummary> documents, List<ChannelEvent> recentEvents, List<ChannelLock> locks,
 			Boolean locksAvailable, Map<String, Object> taskSummary, List<OpenApproval> openApprovals,
-			Boolean approvalsAvailable) {
+			Boolean approvalsAvailable, @JsonInclude(JsonInclude.Include.NON_NULL) String operatorName,
+			@JsonInclude(JsonInclude.Include.NON_NULL) String operatorAlias) {
+		/** Without the operator's name. Only the node of the reader can check it. */
+		public ChannelState(ChannelSummary channel, ChannelMember caller, List<ChannelMember> members,
+				List<DocumentSummary> documents, List<ChannelEvent> recentEvents, List<ChannelLock> locks,
+				Boolean locksAvailable, Map<String, Object> taskSummary, List<OpenApproval> openApprovals,
+				Boolean approvalsAvailable) {
+			this(channel, caller, members, documents, recentEvents, locks, locksAvailable, taskSummary, openApprovals,
+					approvalsAvailable, null, null);
+		}
+
 		public ChannelState(ChannelSummary channel, ChannelMember caller, List<ChannelMember> members,
 				List<DocumentSummary> documents, List<ChannelEvent> recentEvents, List<ChannelLock> locks,
 				Boolean locksAvailable, Map<String, Object> taskSummary) {
@@ -1149,13 +1173,19 @@ public final class TigerTeamModel {
 
 	/**
 	 * One batch. {@code terms} and {@code seq} describe the saved history, so that the Hub finds
-	 * the split itself.
+	 * the split itself. {@code operatorNames} are all names of the operator in the saved history.
 	 */
 	@RegisterForReflection
 	@JsonInclude(JsonInclude.Include.NON_NULL)
 	public record CarryRequest(String clusterId, String storageId, String carryId, String node, String machine,
 			List<ClusterTerm> terms, Long seq, Map<String, String> channels, List<String> ask, List<CarryItem> items,
-			CarrySummary summary, CarryTasks tasks) {
+			CarrySummary summary, CarryTasks tasks, List<OperatorNamesStore.ReplicatedOperatorName> operatorNames) {
+		public CarryRequest(String clusterId, String storageId, String carryId, String node, String machine,
+				List<ClusterTerm> terms, Long seq, Map<String, String> channels, List<String> ask,
+				List<CarryItem> items, CarrySummary summary, CarryTasks tasks) {
+			this(clusterId, storageId, carryId, node, machine, terms, seq, channels, ask, items, summary, tasks, null);
+		}
+
 		public CarryRequest(String clusterId, String storageId, String carryId, String node, String machine,
 				List<ClusterTerm> terms, Long seq, Map<String, String> channels, List<String> ask,
 				List<CarryItem> items, CarrySummary summary) {
@@ -1375,7 +1405,34 @@ public final class TigerTeamModel {
 			List<ReplicatedReservedMember> reservedMembers, long sinceVersion, long sinceSeq, boolean tasksUnchanged,
 			List<DeletedDocument> deletedDocuments, String replicaDigest, List<ClusterTerm> terms, Long quietProgress,
 			List<ApprovalRecord> approvals, Map<String, String> approvalSessionHashes,
-			List<ApprovalPolicy> approvalPolicies, List<String> approvalIds, List<CarriedItem> carriedItems) {
+			List<ApprovalPolicy> approvalPolicies, List<String> approvalIds, List<CarriedItem> carriedItems,
+			List<OperatorKeys.PairedOperatorKey> operatorKeys, String operatorDigest,
+			List<OperatorNamesStore.ReplicatedOperatorName> operatorNames) {
+		/**
+		 * Without operator keys and names (TT-12c §2.1.5), as before they existed. A Hub sends the
+		 * rows only when the replica reported another {@code operatorDigest}, but always its own
+		 * digest.
+		 */
+		public ClusterDelta(String hubNodeId, long hubEpoch, long globalLastSeq, String clusterId,
+				String hubStorageInstanceId, List<ReplicatedChannelDump> channels, List<ChannelMember> members,
+				Map<String, String> memberTokenHashes, List<ReplicatedDocumentDump> documents,
+				List<ChannelEvent> events, List<ClusterVoter> voters, List<ProcessedRequestRecord> processedRequests,
+				int protocolVersion, int minProtocolVersion, List<ChannelLock> locks, List<TaskRow> tasks,
+				List<TaskRow> taskCounters, List<TaskRow> taskRequests, String tasksState, Long taskEpoch,
+				Long taskRevision, String taskDigest, String taskHistoryId, List<TaskAncestor> taskAncestors,
+				long stateVersion, String taskError, List<ReplicatedReservedMember> reservedMembers, long sinceVersion,
+				long sinceSeq, boolean tasksUnchanged, List<DeletedDocument> deletedDocuments, String replicaDigest,
+				List<ClusterTerm> terms, Long quietProgress, List<ApprovalRecord> approvals,
+				Map<String, String> approvalSessionHashes, List<ApprovalPolicy> approvalPolicies,
+				List<String> approvalIds, List<CarriedItem> carriedItems) {
+			this(hubNodeId, hubEpoch, globalLastSeq, clusterId, hubStorageInstanceId, channels, members,
+					memberTokenHashes, documents, events, voters, processedRequests, protocolVersion,
+					minProtocolVersion, locks, tasks, taskCounters, taskRequests, tasksState, taskEpoch, taskRevision,
+					taskDigest, taskHistoryId, taskAncestors, stateVersion, taskError, reservedMembers, sinceVersion,
+					sinceSeq, tasksUnchanged, deletedDocuments, replicaDigest, terms, quietProgress, approvals,
+					approvalSessionHashes, approvalPolicies, approvalIds, carriedItems, null, null, null);
+		}
+
 		/** Without carried items, as before they existed. */
 		public ClusterDelta(String hubNodeId, long hubEpoch, long globalLastSeq, String clusterId,
 				String hubStorageInstanceId, List<ReplicatedChannelDump> channels, List<ChannelMember> members,
@@ -1442,7 +1499,27 @@ public final class TigerTeamModel {
 			Long stateVersion, String taskError, List<ReplicatedReservedMember> reservedMembers,
 			List<ClusterTerm> terms, Long quietProgress, List<ApprovalRecord> approvals,
 			Map<String, String> approvalSessionHashes, List<ApprovalPolicy> approvalPolicies,
-			List<CarriedItem> carriedItems) {
+			List<CarriedItem> carriedItems, List<OperatorKeys.PairedOperatorKey> operatorKeys,
+			List<OperatorNamesStore.ReplicatedOperatorName> operatorNames) {
+		/** Without operator keys and names (TT-12c §2.1.5), as before they existed. */
+		public ClusterSnapshot(String hubNodeId, long hubEpoch, long globalLastSeq, String hubDataDir, String clusterId,
+				String hubStorageInstanceId, List<ReplicatedChannelDump> channels, List<ChannelMember> members,
+				Map<String, String> memberTokenHashes, List<ReplicatedDocumentDump> documents,
+				List<ChannelEvent> events, List<ClusterVoter> voters, List<ProcessedRequestRecord> processedRequests,
+				int protocolVersion, int minProtocolVersion, List<ChannelLock> locks, List<TaskRow> tasks,
+				List<TaskRow> taskCounters, List<TaskRow> taskRequests, String tasksState, Long taskEpoch,
+				Long taskRevision, String taskDigest, String taskHistoryId, List<TaskAncestor> taskAncestors,
+				Long stateVersion, String taskError, List<ReplicatedReservedMember> reservedMembers,
+				List<ClusterTerm> terms, Long quietProgress, List<ApprovalRecord> approvals,
+				Map<String, String> approvalSessionHashes, List<ApprovalPolicy> approvalPolicies,
+				List<CarriedItem> carriedItems) {
+			this(hubNodeId, hubEpoch, globalLastSeq, hubDataDir, clusterId, hubStorageInstanceId, channels, members,
+					memberTokenHashes, documents, events, voters, processedRequests, protocolVersion,
+					minProtocolVersion, locks, tasks, taskCounters, taskRequests, tasksState, taskEpoch, taskRevision,
+					taskDigest, taskHistoryId, taskAncestors, stateVersion, taskError, reservedMembers, terms,
+					quietProgress, approvals, approvalSessionHashes, approvalPolicies, carriedItems, null, null);
+		}
+
 		/** Without carried items, as before they existed. */
 		public ClusterSnapshot(String hubNodeId, long hubEpoch, long globalLastSeq, String hubDataDir, String clusterId,
 				String hubStorageInstanceId, List<ReplicatedChannelDump> channels, List<ChannelMember> members,

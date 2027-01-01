@@ -1399,6 +1399,38 @@ class CarryOverTest {
 	}
 
 	@Test
+	void theNamesOfTheOperatorFollow() throws Exception {
+		apart();
+		var key = new OperatorTestKeys.Passkey("mac");
+		var name = OperatorNameInClusterTest.name(key, lone.clusterId(), 1, "Marcus", "marcus", "");
+		lone.signedWrite((conn, emitted) -> {
+			lone.mergeOperatorNames(conn, List.of(name), null);
+			return null;
+		});
+		post(lone, "operator", "signed there");
+		merge();
+		for (var store : List.of(hub, lone))
+			try (var c = store.openConnection()) {
+				assertEquals(List.of(name), OperatorNamesStore.exportRows(c));
+			}
+		assertEquals(1, carried(hub).size());
+	}
+
+	@Test
+	void aCopyOfAnOlderVersionHasNoNames() throws Exception {
+		apart();
+		post(lone, "alice", "older work");
+		follow(lone, hub);
+		try (var c = java.sql.DriverManager.getConnection("jdbc:sqlite:" + Path.of(job(lone).file()));
+				var st = c.createStatement()) {
+			st.execute("DROP TABLE operator_names");
+		}
+		worker(lone, hub).tick();
+		assertEquals(CarryOver.DONE, job(lone).state(), job(lone).reason());
+		assertEquals(1, carried(hub).size());
+	}
+
+	@Test
 	void anUnknownStoreOrHistoryIsRefused() {
 		apart();
 		post(lone, "alice", "text");

@@ -474,8 +474,8 @@ class TigerTeamMcpServerTest {
 		String markdown = """
 				@Coordinator and @Gemini/@claude/@codex-vc please check `@CFunction`, `` `@TempDir` ``, and `@mention` handling.
 				Standalone member code spans like `@ClaudeBot` and `@ALL` wake targets, while `call(@claude)` does not.
-				Ignore @Override, @EnabledOnOs(OS.WINDOWS), @operator, marcus@hirt.se, https://example.com/@claude, and node_modules/@types/pkg.
-				Exact member with trailing dot @agent.dot. works too.
+				Ignore @Override, @EnabledOnOs(OS.WINDOWS), marcus@hirt.se, https://example.com/@claude, and node_modules/@types/pkg.
+				Exact member with trailing dot @agent.dot. works too, and so does @operator.
 				- Bullet one with stray `unclosed backtick
 				- Bullet two must still extract @claude-li!
 
@@ -496,7 +496,7 @@ class TigerTeamMcpServerTest {
 				List.of("explicit-reviewer", "operator"));
 		assertEquals(
 				Set.of("explicit-reviewer", "coordinator", "gemini", "claude", "codex-vc", "agent.dot.", "claude-li",
-						"ClaudeBot", "all"),
+						"ClaudeBot", "all", "operator"),
 				Set.copyOf(ev.mentions()), "Unexpected extracted mentions: " + ev.mentions());
 
 		// Recipient-filtered polling (`relevantToMeOnly=true`) must find mixed-case & slash-chained recipients:

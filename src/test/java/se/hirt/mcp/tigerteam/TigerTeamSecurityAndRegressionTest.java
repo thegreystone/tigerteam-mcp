@@ -160,13 +160,21 @@ class TigerTeamSecurityAndRegressionTest {
 						Map.of("body", "hello"), List.of(), Instant.now().toString());
 				return new TigerTeamModel.PollResult(List.of(event), 1);
 			}
+
+			@Override
+			List<ChannelEvent> forAgents(List<ChannelEvent> events) {
+				// It reads the keys of the operator.
+				polls.add(io.vertx.core.Context.isOnEventLoopThread());
+				return events;
+			}
 		};
+		local.store = local.eventHub.store;
 		var result = new CompletableFuture<ToolResponse>();
 		waitVertx.runOnContext(
 				ignored -> local.waitForEvents("worker-wait", 0, 2, 10, null, false, null, null, null, null, null)
 						.subscribe().with(result::complete, result::completeExceptionally));
 		result.get(5, java.util.concurrent.TimeUnit.SECONDS);
-		assertEquals(List.of(false, false), polls);
+		assertEquals(List.of(false, false, false), polls);
 	}
 
 	@Test

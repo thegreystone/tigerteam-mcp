@@ -438,6 +438,7 @@ final class CarriedItems {
 					return refuse(batch.refusal());
 				}
 				batch.createChannels();
+				store.mergeOperatorNames(tx.connection, req.operatorNames(), null);
 				if (req.items() != null)
 					for (var item : req.items())
 						results.add(batch.decide(item));

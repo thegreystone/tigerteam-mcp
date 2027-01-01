@@ -621,7 +621,8 @@ final class TigerTeamWatch {
 		String role = agent.equals(coordinator) ? "coordinator" : "collaborators";
 		// As on a current server: the coordinator hears the operator's unaddressed top-level messages.
 		if (agent.equals(coordinator) && type.equals("MESSAGE_POSTED")
-				&& "operator".equals(event.path("actorId").asString("")) && event.path("mentions").isEmpty()
+				&& "operator".equals(event.path("actorId").asString(""))
+				&& event.path("mentions").valueStream().allMatch(m -> "operator".equals(m.asString("")))
 				&& event.path("details").path("threadSeq").asLong(0) <= 0
 				&& !event.path("housekeeping").asBoolean(false) && !event.path("details").has("carriedOver")
 				&& !"TASK".equals(event.path("details").path("kind").asString("")))

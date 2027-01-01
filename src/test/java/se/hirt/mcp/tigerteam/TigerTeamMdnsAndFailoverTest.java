@@ -87,7 +87,10 @@ import java.sql.Connection;
 import java.sql.Statement;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.UUID;
+import tools.jackson.databind.node.ObjectNode;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Properties;
@@ -3447,6 +3450,88 @@ class TigerTeamMdnsAndFailoverTest {
 		svc.setTestBoundHttpPortOverride(59999);
 		svc.onStart(null);
 		return svc;
+	}
+
+	/** TT-12c §2.4.2: a Spoke forwards a signed request as it came, and answers as the Hub did. */
+	@Test
+	void aSpokeForwardsASignedRequestToTheHubAsItCame() throws Exception {
+		Path root = Files.createTempDirectory(Files.createDirectories(Path.of("target", "test-data")), "signed-fwd-");
+		String secret = "signed-forward-test";
+		try (TestClusterNode hub = startTestClusterNode(root.resolve("hub"), null, secret, true, 0, 0L);
+				TestClusterNode spoke = startTestClusterNode(root.resolve("spoke"), hub.baseUrl, secret, false, 0,
+						0L)) {
+			String cluster = hub.nodeStore.clusterId();
+			hub.nodeStore.createChannel("fwd", "", "operator", "plan");
+			long now = System.currentTimeMillis();
+			var passkey = new OperatorTestKeys.Passkey("desk");
+			var enroll = OperatorEnrollment.signed(OperatorEnrollmentTest.enrollRequest(passkey, cluster, 1, "", now),
+					"request");
+			var rootRow = OperatorEnrollment.verifiedRoot(enroll, cluster, 8089, now, 1, "");
+			hub.nodeStore.enrollOperatorRoot(rootRow,
+					OperatorEnrollment.operatorProof(rootRow.grantClaims(), enroll.proof()), conn -> {
+					});
+			spoke.nodeCluster.sendOrRecordHeartbeat();
+			spoke.nodeCluster.syncSnapshotFromActiveHub();
+			assertEquals(ClusterMode.SPOKE, spoke.nodeCluster.mode());
+
+			ObjectNode c = OperatorTestKeys.common(passkey.keyId, "postMessage", System.currentTimeMillis());
+			c.put("clusterId", cluster);
+			c.put("channel", "fwd");
+			c.put("kind", "DIRECTIVE");
+			c.put("subject", "");
+			c.put("bodySha256", OperatorProofs.sha256Hex("From the spoke".getBytes(StandardCharsets.UTF_8)));
+			c.put("replyToSeq", 0);
+			c.put("broadcast", false);
+			c.putArray("mentions");
+			ObjectNode request = OperatorEnrollmentTest.signed(passkey, c);
+			request.putObject("payload").put("body", "From the spoke");
+			String json = mapper.writeValueAsString(request);
+
+			var answer = spoke.nodeCluster.operatorSignedAction(json, OperatorProofs.Origin.live(8089));
+			assertEquals(Boolean.TRUE, answer.get("ok"), answer::toString);
+			assertEquals(Boolean.FALSE, answer.get("replayed"));
+			var stored = hub.nodeStore.pollEvents("fwd", 0, 100, null, null).getLast();
+			assertEquals("From the spoke", stored.details().get("body"));
+			assertNotNull(stored.details().get(OperatorEventMatcher.PROOF));
+			// Only the signed receipt: the transport ID of the forwarded call writes none.
+			try (var conn = java.sql.DriverManager
+					.getConnection("jdbc:sqlite:" + root.resolve("hub").resolve("tigerteam.db"));
+					var st = conn.createStatement();
+					var rs = st.executeQuery("SELECT request_id FROM processed_requests WHERE op='postMessage'")) {
+				List<String> ids = new ArrayList<>();
+				while (rs.next())
+					ids.add(rs.getString(1));
+				assertEquals(List.of(c.get("requestId").asString()), ids);
+			}
+
+			// A lost answer: the same request again is answered from the receipt.
+			var again = spoke.nodeCluster.operatorSignedAction(json, OperatorProofs.Origin.live(8089));
+			assertEquals(Boolean.TRUE, again.get("replayed"), again::toString);
+			assertEquals(1, hub.nodeStore.pollEvents("fwd", 0, 100, null, null).stream()
+					.filter(e -> "From the spoke".equals(e.details().get("body"))).count());
+
+			// The Hub's refusal comes back with its status and code. (A copy with the same claims is
+			// answered from the receipt before its payload is looked at.)
+			ObjectNode other = c.deepCopy();
+			other.put("requestId", "req-" + UUID.randomUUID());
+			ObjectNode changed = OperatorEnrollmentTest.signed(passkey, other);
+			changed.putObject("payload").put("body", "Something else");
+			var refused = spoke.nodeCluster.operatorSignedAction(mapper.writeValueAsString(changed),
+					OperatorProofs.Origin.live(8089));
+			assertEquals(Boolean.FALSE, refused.get("ok"));
+			assertEquals(422, ((Number) refused.get("status")).intValue(), refused::toString);
+
+			// What the Spoke can refuse itself never reaches the Hub.
+			ObjectNode foreign = c.deepCopy();
+			foreign.put("clusterId", UUID.randomUUID().toString());
+			var local = spoke.nodeCluster.operatorSignedAction(
+					mapper.writeValueAsString(OperatorEnrollmentTest.signed(passkey, foreign)),
+					OperatorProofs.Origin.live(8089));
+			assertEquals(400, ((Number) local.get("status")).intValue(), local::toString);
+			assertEquals(413,
+					((Number) spoke.nodeCluster.operatorSignedAction("{\"claims\":\"" + "a".repeat(17_000) + "\"}",
+							OperatorProofs.Origin.live(8089)).get("status")).intValue());
+		}
 	}
 
 	private TestClusterNode startTestClusterNode(

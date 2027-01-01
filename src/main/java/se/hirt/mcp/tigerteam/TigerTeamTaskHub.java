@@ -39,6 +39,7 @@ import java.util.List;
 import java.util.Map;
 
 import se.hirt.mcp.tigerteam.TigerTeamModel.TaskStamp;
+import se.hirt.mcp.tigerteam.TigerTeamStore.OperatorRefusal;
 import se.hirt.mcp.tigerteam.TigerTeamStore.StoreMutation;
 import se.hirt.mcp.tigerteam.TigerTeamTaskReplication.State;
 import static se.hirt.mcp.tigerteam.TigerTeamTasks.obj;
@@ -480,5 +481,92 @@ final class TigerTeamTaskHub {
 		if (events.isEmpty() && mutated)
 			signal.run();
 		return result;
+	}
+
+	/** What a signed task change did: the answer, and what to do once it is saved. */
+	record Signed(Map<String, Object> result, Runnable afterCommit) {
+	}
+
+	/**
+	 * A signed change of the operator (§2.4.2), inside the dispatcher's write transaction. A
+	 * conflict is a refusal that carries the board, so the transaction rolls back and saves
+	 * nothing.
+	 */
+	Signed signedInTx(Connection c, List<StoreMutation> events, String op, String channel, Map<String, Object> a)
+			throws OperatorRefusal, SQLException {
+		if (epoch == 0)
+			throw new OperatorRefusal(409, "not_hub", "Task changes require the active Hub");
+		String actor = TigerTeamModel.OPERATOR_ACTOR;
+		long now = System.currentTimeMillis();
+		store.requireChannelSummary(c, channel);
+		var engine = new TigerTeamTasks(store, c, channel, actor, now, events);
+		engine.checkRole(op);
+		var prior = engine.replay(op, a);
+		if (prior != null) {
+			prior.putAll(status(TigerTeamTaskReplication.state(c, store.mapper)));
+			engine.board(prior, str(a, "selected"));
+			return new Signed(prior, () -> {
+			});
+		}
+		State before = TigerTeamTaskReplication.state(c, store.mapper);
+		boolean resolve = op.equals("updateTask") && "USE_HUB_TASKS".equals(str(a, "action"));
+		Map<String, Object> result;
+		if (resolve) {
+			if (waiting)
+				throw new OperatorRefusal(409, "task_conflict",
+						"This Hub has not saved its takeover yet, so its tasks cannot be chosen. Try again later.");
+			assess(c);
+			// As in execute: there must be a conflict to decide (claude-windows #5618).
+			if (established || !enough || conflicts.isEmpty() || !before.history().equals(str(a, "taskHistoryId"))
+					|| TigerTeamTasks.number(a, "expectedRevision") != before.stamp().taskRevision()) {
+				var board = obj("conflict", true, "reason",
+						"Confirm the pending Hub's current task history and revision after a majority reports");
+				board.putAll(status(before));
+				engine.board(board, str(a, "selected"));
+				throw new OperatorRefusal(409, "task_conflict", str(board, "reason"), board);
+			}
+			establish(c, events);
+			engine = new TigerTeamTasks(store, c, channel, actor, now, events);
+			engine.event("USE_HUB_TASKS", "", "The operator chose this Hub's tasks", List.of("coordinator"));
+			result = obj("accepted", true, "taskHistoryId", TigerTeamTaskReplication.state(c, store.mapper).history());
+		} else
+			result = engine.execute(op, a, before, established());
+		if (!store.hasLiveVoterMajority(c, now))
+			result.put("majorityWarning", "No majority. A competing Hub may have another task history.");
+		boolean conflict = Boolean.TRUE.equals(result.get("conflict"));
+		boolean mutated = !conflict && (resolve || engine.flush() || Boolean.TRUE.equals(result.get("claimed"))
+				|| op.equals("reorderTasks"));
+		if (mutated) {
+			engine.remember(op, a, result);
+			TigerTeamTaskReplication.advance(c, store.mapper, epoch, false);
+		}
+		var current = TigerTeamTaskReplication.state(c, store.mapper);
+		result.putAll(status(current));
+		engine.board(result, str(a, "selected"));
+		if (conflict)
+			throw new OperatorRefusal(409, "task_conflict", str(result, "reason"), result);
+		boolean quiet = mutated && events.isEmpty();
+		return new Signed(result, () -> {
+			if (resolve) {
+				established = true;
+				issue = "";
+				conflicts = Map.of();
+				result.putAll(status(current));
+			}
+			if (quiet)
+				signal.run();
+		});
+	}
+
+	/** A copy of a signed change that was done: the engine's own answer, or the board as it is. */
+	Map<String, Object> signedReplayInTx(Connection c, String op, String channel, Map<String, Object> a)
+			throws SQLException {
+		var engine = new TigerTeamTasks(store, c, channel, TigerTeamModel.OPERATOR_ACTOR, System.currentTimeMillis(),
+				new ArrayList<>());
+		var prior = engine.replay(op, a);
+		Map<String, Object> out = prior != null ? prior : obj("replayed", true);
+		out.putAll(status(TigerTeamTaskReplication.state(c, store.mapper)));
+		engine.board(out, str(a, "selected"));
+		return out;
 	}
 }

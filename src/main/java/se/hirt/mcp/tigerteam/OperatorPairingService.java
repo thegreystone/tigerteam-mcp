@@ -62,6 +62,8 @@ final class OperatorPairingService {
 	private static final int CODE_SECONDS = 120;
 	private static final long CLAIMED_MS = 180_000, RESULT_MS = 60_000;
 	private static final int MAX_WRONG_MACS = 3;
+	/** The key type of both keys of a phone. */
+	static final String PHONE_KEY_TYPE = "ios_se_p256";
 
 	enum State {
 		WAITING, CLAIMED, COMPARING, PAIRED, CANCELLED, EXPIRED;
@@ -99,7 +101,7 @@ final class OperatorPairingService {
 	@RegisterForReflection
 	record Key(String keyId, String keyType, String level, String publicKeySpki, String credentialId, String rpId) {
 		private static Key of(byte[] point, String level) {
-			return new Key(OperatorPairingCodec.keyId(point), "ios_se_p256", level,
+			return new Key(OperatorPairingCodec.keyId(point), PHONE_KEY_TYPE, level,
 					base64Url(OperatorPairingCodec.spki(point)), "", "");
 		}
 	}

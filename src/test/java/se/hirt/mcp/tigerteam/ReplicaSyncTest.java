@@ -321,8 +321,8 @@ class ReplicaSyncTest {
 				while (rows.next())
 					triggers.add(rows.getString(1));
 			}
-			// TT-12c adds three for paired_operator_keys.
-			assertEquals(35, triggers.size());
+			// TT-12c adds three for paired_operator_keys, TT-12d three for operator_names.
+			assertEquals(38, triggers.size());
 			for (var trigger : triggers)
 				st.execute("DROP TRIGGER " + trigger);
 			for (var column : List.of("state_version", "replica_tasks_state", "replica_tasks_epoch",
@@ -338,7 +338,7 @@ class ReplicaSyncTest {
 			try (var rows = st
 					.executeQuery("SELECT count(*) FROM sqlite_master WHERE type='trigger' AND name GLOB 'stale_*'")) {
 				assertTrue(rows.next());
-				assertEquals(35, rows.getInt(1));
+				assertEquals(38, rows.getInt(1));
 			}
 			db.setAutoCommit(false);
 			// A fully migrated sibling must start while another connection holds the writer.

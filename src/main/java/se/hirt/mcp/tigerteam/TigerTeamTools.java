@@ -75,7 +75,7 @@ import java.util.Set;
  */
 @ApplicationScoped
 public class TigerTeamTools {
-	private static final String EVENT_HELP = " Only global seq is a cursor. A positive channelSeq or lastChannelSeq counts events in one channel. Zero means empty or unknown (for example on a legacy Hub). To fetch a full body, call pollEvents(channel, afterSeq=event.seq-1, limit=1, knownResets=the historyResets of getClusterStatus on the same server) with default options. If the answer has historyReset, repeat the same call with its historyResets. Threaded replies carry details.threadSeq; call pollEvents(channel, afterSeq=0, threadSeq=N) to read a full thread. historyReset=true means that the history of another Hub replaced events you may have seen: the answer starts again after historyResetAfterSeq, so events there can be new to you. With historyResetTruncated=true, also read the channel state.";
+	private static final String EVENT_HELP = " Only global seq is a cursor. A positive channelSeq or lastChannelSeq counts events in one channel. Zero means empty or unknown (for example on a legacy Hub). To fetch a full body, call pollEvents(channel, afterSeq=event.seq-1, limit=1, knownResets=the historyResets of getClusterStatus on the same server) with default options. If the answer has historyReset, repeat the same call with its historyResets. Threaded replies carry details.threadSeq; call pollEvents(channel, afterSeq=0, threadSeq=N) to read a full thread. historyReset=true means that the history of another Hub replaced events you may have seen: the answer starts again after historyResetAfterSeq, so events there can be new to you. With historyResetTruncated=true, also read the channel state. In events of the operator, details.operatorVerified=true means that this server checked the operator's signature, and details.operatorVerification gives the result or the reason.";
 
 	@Inject
 	TigerTeamClusterService cluster;
@@ -292,7 +292,7 @@ public class TigerTeamTools {
 			return res;
 		ChannelState trimmed = new ChannelState(state.channel(), state.caller(), state.members(), kept,
 				state.recentEvents(), state.locks(), state.locksAvailable(), state.taskSummary(), state.openApprovals(),
-				state.approvalsAvailable());
+				state.approvalsAvailable(), state.operatorName(), state.operatorAlias());
 		return new JoinResult(res.createdChannel(), res.member(), trimmed, res.reconnectToken(), res.workerLoopHint(),
 				res.watchCommand(), res.codexWatchCommand(), res.codexQueueWatchCommand());
 	}
@@ -1376,7 +1376,7 @@ public class TigerTeamTools {
 				() -> io.vertx.core.Context.isOnEventLoopThread() || cluster.mode() == TigerTeamModel.ClusterMode.SPOKE
 						? wait.runSubscriptionOn(Infrastructure.getDefaultWorkerPool()) : wait)
 				.map(page -> {
-					List<ChannelEvent> events = view.apply(page.poll().events());
+					List<ChannelEvent> events = view.apply(store.forAgents(page.poll().events()));
 					eventHub.answered(page.cursor(), page.poll());
 					return ToolResponse.success(toJson(eventPage(page.cursor(), afterSeq, page.poll(), events,
 							events.isEmpty() && !page.cursor().rewound())));

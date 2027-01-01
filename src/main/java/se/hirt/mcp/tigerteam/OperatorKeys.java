@@ -28,6 +28,8 @@
  */
 package se.hirt.mcp.tigerteam;
 
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
@@ -35,7 +37,10 @@ import java.sql.SQLException;
 import java.sql.Statement;
 import java.sql.Types;
 import java.util.ArrayList;
+import java.util.HexFormat;
 import java.util.List;
+
+import io.quarkus.runtime.annotations.RegisterForReflection;
 
 /**
  * The operator's public keys (TT-12c §2.1.1): one row per key, grouped by device. Rows are never
@@ -54,6 +59,7 @@ final class OperatorKeys {
 	/**
 	 * One row of {@code paired_operator_keys}. {@code revokedMs} is null while the key is active.
 	 */
+	@RegisterForReflection
 	record PairedOperatorKey(String keyId, String deviceId, String deviceName, String keyType, String level,
 			String publicKeySpki, String credentialId, String rpId, long rootGeneration, boolean isRoot,
 			String parentKeyId, String grantClaims, String grantProof, long createdMs, long lastUsedMs, Long revokedMs,
@@ -61,6 +67,15 @@ final class OperatorKeys {
 
 		boolean active() {
 			return revokedMs == null;
+		}
+
+		/** Every text column has a value, as SQLite requires. A row from a Hub may lack one. */
+		boolean wellFormed() {
+			for (String v : new String[] {keyId, deviceId, deviceName, keyType, level, publicKeySpki, credentialId,
+					rpId, parentKeyId, grantClaims, grantProof, revokedByKeyId, revocationClaims, revocationProof})
+				if (v == null)
+					return false;
+			return true;
 		}
 
 		OperatorProofs.SignerKey signer() {
@@ -186,6 +201,48 @@ final class OperatorKeys {
 		}
 	}
 
+	/** Replaces everything but the revocation and the last use of a stored row, see #4662. */
+	static boolean replaceGrant(Connection conn, PairedOperatorKey k) throws SQLException {
+		try (PreparedStatement ps = conn.prepareStatement("""
+				UPDATE paired_operator_keys
+				SET device_id=?, device_name=?, key_type=?, level=?, public_key_spki=?, credential_id=?, rp_id=?,
+				    root_generation=?, is_root=?, parent_key_id=?, grant_claims=?, grant_proof=?, created_ms=?
+				WHERE key_id=?
+				""")) {
+			ps.setString(1, k.deviceId());
+			ps.setString(2, k.deviceName());
+			ps.setString(3, k.keyType());
+			ps.setString(4, k.level());
+			ps.setString(5, k.publicKeySpki());
+			ps.setString(6, k.credentialId());
+			ps.setString(7, k.rpId());
+			ps.setLong(8, k.rootGeneration());
+			ps.setInt(9, k.isRoot() ? 1 : 0);
+			ps.setString(10, k.parentKeyId());
+			ps.setString(11, k.grantClaims());
+			ps.setString(12, k.grantProof());
+			ps.setLong(13, k.createdMs());
+			ps.setString(14, k.keyId());
+			return ps.executeUpdate() == 1;
+		}
+	}
+
+	/** Replaces a stored revocation, which stays a revocation, see #4662. */
+	static boolean replaceRevocation(Connection conn, PairedOperatorKey k) throws SQLException {
+		try (PreparedStatement ps = conn.prepareStatement("""
+				UPDATE paired_operator_keys
+				SET revoked_ms=?, revoked_by_key_id=?, revocation_claims=?, revocation_proof=?
+				WHERE key_id=? AND revoked_ms IS NOT NULL
+				""")) {
+			ps.setLong(1, k.revokedMs());
+			ps.setString(2, k.revokedByKeyId());
+			ps.setString(3, k.revocationClaims());
+			ps.setString(4, k.revocationProof());
+			ps.setString(5, k.keyId());
+			return ps.executeUpdate() == 1;
+		}
+	}
+
 	/**
 	 * Marks an active key revoked. A revoked key keeps its first revocation.
 	 *
@@ -205,6 +262,66 @@ final class OperatorKeys {
 			ps.setString(5, keyId);
 			return ps.executeUpdate() == 1;
 		}
+	}
+
+	/**
+	 * Adds rows from a Hub or another history (§2.1.5) without taking anything away: a missing row
+	 * is inserted as it arrived, and a revocation is added to an active key. A stored row and its
+	 * first revocation never change, so a Hub cannot bring back a key that this machine saw revoked
+	 * (N-1). An honest Hub never deletes or un-revokes a row, so both sides still end equal.
+	 *
+	 * @return whether a row was inserted or revoked
+	 */
+	static boolean merge(Connection conn, List<PairedOperatorKey> rows) throws SQLException {
+		boolean changed = false;
+		if (rows != null)
+			for (var k : rows) {
+				if (k == null || !k.wellFormed())
+					continue;
+				changed |= insert(conn, k);
+				if (k.revokedMs() != null)
+					changed |= revoke(conn, k.keyId(), k.revokedMs(), k.revokedByKeyId(), k.revocationClaims(),
+							k.revocationProof());
+			}
+		return changed;
+	}
+
+	/**
+	 * {@code operatorDigest} (§1.4): every column but {@code last_used_ms}, in key order. Each
+	 * value is framed by its length, so no two tables give the same input.
+	 */
+	static String digest(Connection conn) throws SQLException {
+		return digestOfSorted(sorted(conn));
+	}
+
+	/** The same digest over rows such as a Hub's delta carries them. */
+	static String digest(List<PairedOperatorKey> rows) {
+		List<PairedOperatorKey> sorted = new ArrayList<>(rows);
+		sorted.sort(java.util.Comparator.comparing(PairedOperatorKey::keyId));
+		return digestOfSorted(sorted);
+	}
+
+	private static String digestOfSorted(List<PairedOperatorKey> rows) {
+		MessageDigest d = TigerTeamTaskReplication.sha();
+		for (var k : rows)
+			for (String part : new String[] {k.keyId(), k.deviceId(), k.deviceName(), k.keyType(), k.level(),
+					k.publicKeySpki(), k.credentialId(), k.rpId(), Long.toString(k.rootGeneration()),
+					k.isRoot() ? "1" : "0", k.parentKeyId(), k.grantClaims(), k.grantProof(),
+					Long.toString(k.createdMs()), k.revokedMs() == null ? "" : Long.toString(k.revokedMs()),
+					k.revokedByKeyId(), k.revocationClaims(), k.revocationProof()})
+				TigerTeamTaskReplication.feed(d, part.getBytes(StandardCharsets.UTF_8));
+		return HexFormat.of().formatHex(d.digest());
+	}
+
+	private static List<PairedOperatorKey> sorted(Connection conn) throws SQLException {
+		List<PairedOperatorKey> out = new ArrayList<>();
+		try (PreparedStatement ps = conn
+				.prepareStatement("SELECT " + COLUMNS + " FROM paired_operator_keys ORDER BY key_id");
+				ResultSet rs = ps.executeQuery()) {
+			while (rs.next())
+				out.add(read(rs));
+		}
+		return out;
 	}
 
 	/** Advisory only, and left out of the replication digest. */

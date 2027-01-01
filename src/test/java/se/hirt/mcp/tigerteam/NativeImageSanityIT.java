@@ -439,8 +439,16 @@ class NativeImageSanityIT {
 				}
 			}
 
-			HttpResponse<String> consoleResp = http.send(HttpRequest.newBuilder(URI.create(loopbackBaseUrl + "/"))
+			// R-4 #4: the page is served on localhost only; the loopback address is sent there.
+			int consolePort = URI.create(loopbackBaseUrl).getPort();
+			HttpResponse<String> redirectResp = http.send(HttpRequest.newBuilder(URI.create(loopbackBaseUrl + "/"))
 					.timeout(Duration.ofSeconds(5)).GET().build(), HttpResponse.BodyHandlers.ofString());
+			assertEquals(307, redirectResp.statusCode(), "Operator Console on the loopback address must redirect");
+			assertEquals("http://localhost:" + consolePort + "/",
+					redirectResp.headers().firstValue("Location").orElse(""));
+			HttpResponse<String> consoleResp = http
+					.send(HttpRequest.newBuilder(URI.create("http://localhost:" + consolePort + "/"))
+							.timeout(Duration.ofSeconds(5)).GET().build(), HttpResponse.BodyHandlers.ofString());
 			assertEquals(200, consoleResp.statusCode(), "Operator Console / must return 200 in native mode");
 			assertTrue(
 					consoleResp.body().contains("TigerTeam MCP")

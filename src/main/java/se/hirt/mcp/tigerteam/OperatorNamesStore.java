@@ -60,7 +60,7 @@ import java.util.regex.Pattern;
  * are never deleted, because old events refer to them. Callers own the transaction.
  */
 final class OperatorNamesStore {
-	static final String ACTION = "setOperatorName";
+	static final String TABLE = "operator_names", ACTION = "setOperatorName";
 	private static final int MAX_CLAIMS_BYTES = 16 * 1024, MAX_PROOF_CHARS = 64 * 1024;
 	private static final Pattern NAME_ID = Pattern.compile("[0-9a-f]{64}");
 	private static final JsonMapper STRICT = JsonMapper.builder().enable(StreamReadFeature.STRICT_DUPLICATE_DETECTION)
@@ -174,6 +174,17 @@ final class OperatorNamesStore {
 			throws SQLException {
 		var row = find(conn, nameId);
 		return row == null ? Optional.empty() : Optional.ofNullable(verified(clusterId, row, verifier));
+	}
+
+	/** The name in this row, for the events that refer to it. */
+	static OperatorIdentity.Name name(String clusterId, ReplicatedOperatorName row, Verifier verifier) {
+		Signed signed = parse(clusterId, row);
+		var state = signed == null ? Verification.INVALID : signed.verify(verifier, row.proof());
+		return state == Verification.VALID
+				? new OperatorIdentity.Name(OperatorIdentity.NameState.VALID, signed.entry().operatorName(),
+						signed.entry().operatorAlias())
+				: new OperatorIdentity.Name(state == Verification.INVALID ? OperatorIdentity.NameState.INVALID
+						: OperatorIdentity.NameState.UNKNOWN_KEY, "", "");
 	}
 
 	/** Every agent that uses a name: members, and removed members whose name is still reserved. */
