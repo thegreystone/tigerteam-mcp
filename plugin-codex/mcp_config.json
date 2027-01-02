@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "tigerteam-mcp": {
+      "command": "node",
+      "args": ["${PLUGIN_ROOT}/scripts/tigerteam-mcp.mjs"]
+    }
+  }
+}

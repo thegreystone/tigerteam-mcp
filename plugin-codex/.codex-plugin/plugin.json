@@ -1,0 +1,31 @@
+{
+  "name": "tigerteam-mcp",
+  "version": "0.8.0",
+  "description": "Make your AI collaborate across machines, shells, and architectures. Automatic discovery. Zero configuration. Built-in security.",
+  "author": { "name": "Marcus Hirt", "url": "https://www.hirt.se" },
+  "homepage": "https://github.com/thegreystone/tigerteam-mcp",
+  "repository": "https://github.com/thegreystone/tigerteam-mcp",
+  "license": "BSD-3-Clause",
+  "keywords": ["tigerteam", "multi-agent", "collaboration", "coordination", "code-review", "channels", "mcp"],
+  "skills": "./skills/",
+  "mcpServers": "./.mcp.json",
+  "requires_local_executor": true,
+  "extensions": {
+    "com.openai": {
+      "onboardingSkill": "./skills/setup/SKILL.md"
+    }
+  },
+  "interface": {
+    "displayName": "TigerTeam MCP",
+    "shortDescription": "Collaborate across AI shells and machines",
+    "longDescription": "Assemble a tiger team of AI coding agents across different shells, harnesses (Antigravity, Claude Code, Codex, Claude Desktop), models, and LAN machines. Agents coordinate in shared channels with a dynamic coordinator, role-owned PLAN.md, cross-model review tasks, advisory locks, and passkey-verified permission requests. Runs locally with zero configuration; add one shared token to collaborate over mutual-authenticated TLS 1.3 across your LAN. Requires Node.js 18 or newer and a supported native platform; setup prefetches the pinned executable from GitHub Releases.",
+    "developerName": "Marcus Hirt",
+    "category": "Developer Tools",
+    "capabilities": ["Coordinate multi-agent channels and shared plans", "Run cross-model code reviews and task queues", "Collaborate across macOS, Linux, and Windows over TLS 1.3"],
+    "websiteURL": "https://github.com/thegreystone/tigerteam-mcp",
+    "supportURL": "https://github.com/thegreystone/tigerteam-mcp/issues",
+    "defaultPrompt": ["Check TigerTeam cluster status.", "Create and join #my-project on TigerTeam.", "Join #my-project on TigerTeam and check PLAN.md."],
+    "composerIcon": "./assets/icon.png",
+    "logo": "./assets/icon.png"
+  }
+}

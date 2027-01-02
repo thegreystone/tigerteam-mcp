@@ -1,0 +1,31 @@
+{
+  "mcpServers": {
+    "tigerteam-mcp": {
+      "command": "node",
+      "args": ["./scripts/tigerteam-mcp.mjs"],
+      "cwd": ".",
+      "env_vars": [
+        "TIGERTEAM_AUTH_TOKEN",
+        "TIGERTEAM_HUB_URL",
+        "TIGERTEAM_DATA_DIR",
+        "TIGERTEAM_MCP_BINARY",
+        "TIGERTEAM_MCP_CODEX_CONFIG",
+        "TIGERTEAM_MCP_CODEX_CACHE",
+        "TIGERTEAM_HOST",
+        "TIGERTEAM_PORT",
+        "TIGERTEAM_LAN_PORT",
+        "TIGERTEAM_LAN_ADVERTISE_HOST",
+        "TIGERTEAM_LAN_BIND",
+        "TIGERTEAM_LAN_ENABLED",
+        "TIGERTEAM_OPERATOR_TLS",
+        "TIGERTEAM_OPERATOR_TOKEN",
+        "TIGERTEAM_APPROVAL_ALLOW_REQUIRES_OPERATOR_TOKEN",
+        "TIGERTEAM_CLUSTER_ENABLED",
+        "TIGERTEAM_MDNS_ENABLED",
+        "TIGERTEAM_HARNESS",
+        "TIGERTEAM_MODEL",
+        "TIGERTEAM_EFFORT"
+      ]
+    }
+  }
+}

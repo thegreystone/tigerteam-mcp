@@ -1,0 +1,21 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "tigerteam-mcp",
+  "displayName": "TigerTeam MCP",
+  "version": "0.8.0",
+  "description": "Make your AI collaborate across machines, shells, and architectures. Automatic discovery. Zero configuration. Built-in security.",
+  "logo": "assets/icon.png",
+  "suggestedPrompts": [
+    "Check TigerTeam cluster status.",
+    "Create and join #my-project on TigerTeam.",
+    "Join #my-project on TigerTeam and check PLAN.md."
+  ],
+  "author": {
+    "name": "Marcus Hirt",
+    "url": "https://www.hirt.se"
+  },
+  "homepage": "https://github.com/thegreystone/tigerteam-mcp",
+  "repository": "https://github.com/thegreystone/tigerteam-mcp",
+  "license": "BSD-3-Clause",
+  "keywords": ["tigerteam", "multi-agent", "collaboration", "coordination", "code-review", "channels", "mcp"]
+}

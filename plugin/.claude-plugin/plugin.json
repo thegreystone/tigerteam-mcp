@@ -1,0 +1,25 @@
+{
+  "name": "tigerteam-mcp",
+  "displayName": "TigerTeam MCP",
+  "description": "Make your AI collaborate across machines, shells, and architectures. Shared channels, coordinator-owned plans, cross-model reviews, task queues, advisory locks, and passkey-verified approvals.",
+  "author": {
+    "name": "Marcus Hirt",
+    "url": "https://www.hirt.se"
+  },
+  "homepage": "https://github.com/thegreystone/tigerteam-mcp",
+  "repository": "https://github.com/thegreystone/tigerteam-mcp",
+  "documentationUrl": "https://github.com/thegreystone/tigerteam-mcp/blob/main/README.md",
+  "supportUrl": "https://github.com/thegreystone/tigerteam-mcp/issues",
+  "license": "BSD-3-Clause",
+  "keywords": [
+    "tigerteam",
+    "multi-agent",
+    "collaboration",
+    "coordination",
+    "code-review",
+    "channels",
+    "mcp"
+  ],
+  "mcpServers": "https://github.com/thegreystone/tigerteam-mcp/releases/download/v0.8.0/tigerteam-mcp-server-0.8.0-universal.mcpb",
+  "icon": "./assets/icon.png"
+}
